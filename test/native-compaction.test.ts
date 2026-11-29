@@ -36,7 +36,10 @@ import {
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
+  CURSOR_HOST_AGENT_OPTION,
 } from "../src/shared.js"
+import { billingLedger } from "../src/billing.js"
+import { getActiveCursorMode } from "../src/protocol/switch-mode.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
@@ -164,6 +167,14 @@ afterEach(async () => {
 })
 
 const checkpoint = (n: number) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
+/** A Connect end-stream frame carrying `payload` (an error). */
+const connectEndFrame = (payload: string) => {
+  const body = Buffer.from(payload)
+  const header = Buffer.alloc(5)
+  header[0] = 0x02
+  header.writeUInt32BE(body.length, 1)
+  return Buffer.concat([header, body])
+}
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
 const tools = [{ type: "function" as const, name: "bash", description: "Run a shell command", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
@@ -515,6 +526,76 @@ describe("native compaction", () => {
       { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
     expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(peekModelFallbackStop(SESSION)).toBeUndefined()
+  })
+
+  it("keeps the session's own agent across a 1.x history import, so leaving plan mode still works", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Plan it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } } })
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    await compaction([user("Plan it"), assistant("OTHER MODEL PLAN"), user("Summarize the conversation.")],
+      { [CURSOR_HOST_AGENT_OPTION]: "compaction", [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await read({ prompt: [user("Build it")], tools, providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "build" } } })
+    expect(getActiveCursorMode(SESSION)).not.toBe("plan")
+  })
+
+  it("summarizes the imported conversation in place when a compaction is retried after its summary failed", async () => {
+    let failSummary = true
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+    const hookPrompt = [user("Build it"), assistant("OTHER MODEL WORK")]
+    const failed = await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failed).toBeInstanceOf(Error)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+  })
+
+  it("bills nothing for the discarded history-import turn, leaving the session's outstanding cost to its next step", async () => {
+    script = (run, message) => answer(run, message)
+    billingLedger.recordReal(SESSION, 0.25)
+    const billedBefore = billingLedger.totals(SESSION).billedUsd
+    await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(billingLedger.totals(SESSION).billedUsd).toBe(billedBefore)
+  })
+
+  it("retries a lost history-import Run as the import, not as an interrupted turn", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "unavailable" } })))
+        return
+      }
+      answer(run, message)
+    }
+    await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[1]!.request.action.user_message_action)).not.toContain(HISTORY_IMPORT_ACK + "\n</user>")
+  })
+
+  it("keeps the deferred notes of a held Run lost before the compaction for the next turn", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    held.userTurnHostNotes = [{ notes: ["DEFERRED-NOTE-4417"], order: 1 }]
+    sessionManager.close(held, "remote-error")
+    await compaction([
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "error-text", value: "Tool execution was interrupted" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [carrierOnly(), user("Next")], tools })
+    expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("DEFERRED-NOTE-4417")
   })
 
   it("drops a lost request of another checkpoint when it summarizes in place", async () => {

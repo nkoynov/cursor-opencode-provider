@@ -1732,8 +1732,9 @@ export async function summarizeForHostCompaction(input: {
     let unfinished = false
     // Whether the held turn was ended here: only then was the conversation's last turn Cursor's own.
     let endedHeldTurn = false
+    let prepared: Awaited<ReturnType<typeof preparePriorSessionForFreshTurn>> | undefined
     if (held && !rewrite) {
-      const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
+      prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
         sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions),
@@ -1746,11 +1747,15 @@ export async function summarizeForHostCompaction(input: {
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
       endedHeldTurn = prepared !== "none"
-      if (unfinished) {
-        // A held Run that closed while its turn was ended keeps its notes for the next user turn.
-        if (held.closed) appendUndeliveredHostNotes(sessionKey, [...(held.userTurnHostNotes ?? []), ...takeHostNoteInjections(held)])
-        supersedeHeld()
-      }
+      if (unfinished) supersedeHeld()
+    }
+    // A Run gone without ending its turn carried its user turn's notes only live: they wait for the next user turn.
+    if (heldAtStart?.closed && prepared !== "drained") {
+      appendUndeliveredHostNotes(sessionKey, [...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
+    }
+    for (const lostId of new Set(compactionToolResults(callOptions, input.history).map((result) => result.sessionId))) {
+      const lostNotes = sessionManager.lostRun(lostId)?.userTurnHostNotes
+      if (lostNotes?.length) appendUndeliveredHostNotes(sessionKey, lostNotes)
     }
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
@@ -3354,7 +3359,8 @@ async function startSession(
       })
   if (sessionKey && !ephemeralRun) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
-    trackTurnProvenance(sessionKey, bound.conversationId)
+    // A history import's reply is discarded, so it leaves no record to compare the host history with.
+    if (!isCompaction) trackTurnProvenance(sessionKey, bound.conversationId)
   }
   let conversationState = ephemeralRun
     ? undefined
@@ -3423,7 +3429,9 @@ async function startSession(
     return !!text && text !== "." && !text.includes(answeredSummary!)
   })
   const summaryContinuation = continuesSummary ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n") : undefined
-  let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
+  // A history import retried after a lost Run is still the import: its request stays the acknowledgement.
+  const continuesInterruptedTurn = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun && !isCompaction
+  let userText = continuesInterruptedTurn && recovery?.kind === "rebase"
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
     : summaryContinuation ?? ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
@@ -3519,7 +3527,7 @@ async function startSession(
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
   let history = extractPromptHistory(prompt, {
-    preserveTrailingUser: recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun,
+    preserveTrailingUser: continuesInterruptedTurn,
     // A Run without a checkpoint replays every call and result whole, as a
     // resumed Claude Code session does, so the model keeps what it read and does
     // not take its earlier work for undone. A Run with a checkpoint sends no
@@ -3625,7 +3633,8 @@ async function startSession(
     frozenSystemPromptHash = admitted.epoch.baselineHash.trim() || previousIdentity?.systemPromptHash
     if (sessionKey) {
       rememberPromptIdentity(sessionKey, {
-        hostAgent: hostAgent || previousIdentity?.hostAgent,
+        // A 1.x compaction's agent is "compaction"; the session's own agent stays the reference for plan mode.
+        hostAgent: (isCompaction ? undefined : hostAgent) || previousIdentity?.hostAgent,
         systemPromptHash: frozenSystemPromptHash,
       })
     }
@@ -3872,11 +3881,12 @@ async function startSession(
     stoppedWithSessionId: lifecycle ? undefined : sessionKey,
     userTurnHostNotes: userTurnHostNotes.carriedNotes,
     checkpointRebaseEligible: !ephemeralRun && !resuming && !recovery && !!conversationState,
-    hostAgent,
+    hostAgent: isCompaction && sessionKey ? promptIdentityBySession.get(sessionKey)?.hostAgent : hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
     sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
     stableSystemPromptHash: frozenSystemPromptHash,
     postCompactionRebase: false,
+    ...(isCompaction ? { historyImport: true } : {}),
     toolCatalog: sessionKey ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
     knownMcpServers,
     stream,
@@ -6718,7 +6728,7 @@ export async function pump(
       controller.enqueue(part)
       stepOutputChars += streamedOutputChars(part)
       if (part.type === "reasoning-delta") stepReasoningChars += part.delta.length
-      if (session.openCodeSessionId) {
+      if (session.openCodeSessionId && !session.historyImport) {
         recordEmittedPart(
           session.openCodeSessionId,
           session.conversationId,
@@ -7291,7 +7301,7 @@ export async function pump(
       finishEmittedStep(session.openCodeSessionId, session.conversationId)
       if (reason.unified === "tool-calls") scheduleHeldRunSave(session)
     }
-    if (delivered && shaped && occupancyDetails) {
+    if (delivered && shaped && occupancyDetails && !session.historyImport) {
       billingLedger.recordBilled(billing.key, shaped.costUsd, te ? undefined : billing, {
         output: shaped.usage.outputTokens.total ?? 0,
         reasoning: shaped.usage.outputTokens.reasoning ?? 0,
@@ -10407,8 +10417,9 @@ export function measuredContextBudget(cursorModelId: string): number | undefined
   return limit === undefined ? undefined : Math.floor(limit * MEASURED_CONTEXT_SHARE)
 }
 
+/** `system` entries are the system prompt, which the caller counts once in `extraChars`, and are never sent as turns. */
 function seedTokens(history: readonly SeedHistoryMessage[], extraChars: number): number {
-  return estimateTokens(history.reduce((sum, message) => sum + message.content.length, 0) + extraChars)
+  return estimateTokens(history.reduce((sum, message) => sum + (message.role === "system" ? 0 : message.content.length), 0) + extraChars)
 }
 
 /**
@@ -10454,15 +10465,16 @@ export function trimHistoryToMeasuredContext(
 ): SeedHistoryMessage[] {
   const budget = measuredContextBudget(cursorModelId)
   if (budget === undefined || seedTokens(history, extraChars) <= budget) return [...history]
+  const turns = history.filter((message) => message.role !== "system")
   const kept: SeedHistoryMessage[] = []
   let chars = extraChars
-  for (let index = history.length - 1; index >= 0; index--) {
-    const message = history[index]!
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const message = turns[index]!
     if (estimateTokens(chars + message.content.length) > budget) break
     kept.unshift(message)
     chars += message.content.length
   }
-  const omitted = history.length - kept.length
+  const omitted = turns.length - kept.length
   trace(`history import trimmed to measured context: model=${cursorModelId} omitted=${omitted} kept=${kept.length}`)
   return [
     { role: "user", content: `[${omitted} earlier message(s) omitted: over ${cursorModelId}'s measured context]` },

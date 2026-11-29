@@ -348,6 +348,8 @@ export type CursorSession = {
   checkpointRebaseEligible?: boolean
   /** Completed compaction must rebase once before resuming a normal agent. */
   postCompactionRebase?: boolean
+  /** A compaction's history-import turn: its reply is discarded, so nothing it streams is billed to the host. */
+  historyImport?: boolean
   /**
    * Epoch-held host catalog for this OpenCode session. Refreshed on every
    * `doStream` (including held-Run continuation) so exec #36 and permission

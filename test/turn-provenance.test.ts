@@ -349,6 +349,14 @@ describe("foreign-history rebase", () => {
     })).not.toThrow()
   })
 
+  it("counts the system prompt once, not again as a history entry", () => {
+    const system = "s".repeat(60_000)
+    const history = [{ role: "system" as const, content: system }, { role: "user" as const, content: "x".repeat(80_000) }]
+    expect(() => assertMeasuredContextFits({ cursorModelId: "gpt-5.4-mini", history, systemPrompt: system, userText: "next" }))
+      .not.toThrow()
+    expect(trimHistoryToMeasuredContext("gpt-5.4-mini", history, system.length)).toEqual(history)
+  })
+
   it("raises a host-recognised context overflow for a seed over a measured route's budget", () => {
     let thrown: unknown
     try {
