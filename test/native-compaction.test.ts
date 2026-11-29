@@ -456,12 +456,24 @@ describe("native compaction", () => {
     expect(runs.some((run) => run.request.action.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK)).toBe(true)
   })
 
-  it("drops a lost request of the checkpoint the summary replaced", async () => {
+  it("imports the history over a request Cursor never checkpointed, then drops its record", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
     const liveId = runs[0]!.request.conversation_id
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Old request")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Old request")
+    expect(peekLostRequest(SESSION)).toBeUndefined()
+  })
+
+  it("drops a lost request of another checkpoint when it summarizes in place", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: Uint8Array.of(1), text: "Stale", latest: "Stale" })
     await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
     expect(peekLostRequest(SESSION)).toBeUndefined()
   })
 

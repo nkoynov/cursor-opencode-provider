@@ -231,6 +231,7 @@ import {
 } from "./early-tool-rows.js"
 import {
   carryLostRequest,
+  checkpointKey,
   dropLostRequest,
   hasLostRequest,
   noteCheckpoint,
@@ -1752,13 +1753,16 @@ export async function summarizeForHostCompaction(input: {
     const owesResults = !endedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
     // A steer Cursor took but never answered is in the host history, not where the checkpoint has it.
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
+    // A request whose Run failed before Cursor checkpointed it is in the host history only.
+    const lost = peekLostRequest(sessionKey)
+    const lostRequest = !!lost && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer) {
+    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer && !lostRequest) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1769,7 +1773,7 @@ export async function summarizeForHostCompaction(input: {
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
-        : unansweredSteer ? "unanswered-steer" : "no-checkpoint"}`)
+        : unansweredSteer ? "unanswered-steer" : lostRequest ? "lost-request" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
