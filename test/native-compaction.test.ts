@@ -43,8 +43,9 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { announceHostSteer, recordEarlySteer } from "../src/host-steer.js"
-import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
-import { noteHostHistoryRewrite } from "../src/host-history-rewrite.js"
+import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
+import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
+import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-fallback.js"
 import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -156,6 +157,7 @@ afterEach(async () => {
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
   resetCheckpointsForTests()
+  resetLostRequestsForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
@@ -467,6 +469,54 @@ describe("native compaction", () => {
     expect(peekLostRequest(SESSION)).toBeUndefined()
   })
 
+  it("imports the history over a host history rewrite restored after a restart", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetHostHistoryRewritesForTests()
+    await compaction([user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>")],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const imported = runs[1]!.request.conversation_id
+    await read({ prompt: [carrierOnly()], tools })
+    expect(runs[3]!.request.conversation_id).toBe(imported)
+    expect(runs[3]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+  })
+
+  it("summarizes in place again right after a compaction that ended a held turn", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+  })
+
+  it("imports the history over a model-switch stop rolled back past host tools, then forgets the stop", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    rememberModelFallbackStop(SESSION, { requestedModel: "composer-2.5", servedModel: "claude-opus-4-8", userText: "Run make",
+      checkpointHoldsTurn: false, unrecordedTools: [{ toolName: "bash", input: "{\"command\":\"make\"}" }], message: "**Stopped:**" })
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Run make"), assistant("**Stopped:**")],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(peekModelFallbackStop(SESSION)).toBeUndefined()
+  })
+
   it("drops a lost request of another checkpoint when it summarizes in place", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
@@ -645,6 +695,8 @@ describe("native compaction occupancy and a second summary", () => {
       await ensureClient()
       script = runScript
       await read({ prompt: [user("Hello")], tools })
+      // The previous case's snapshot answers this turn with the same checkpoint bytes, so its lost-request record stays.
+      resetLostRequestsForTests()
       const before = Array.from(getCheckpoint(runs[0]!.request.conversation_id) ?? [])
       const opened = runs.length
       const failure = await compaction([user("Summarize.")], extra).then(() => undefined, (error: unknown) => error)

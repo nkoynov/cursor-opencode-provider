@@ -1645,8 +1645,10 @@ async function runSummarizeAction(input: {
     setCheckpoint(conversationId, latestCheckpoint)
     noteCheckpoint(sessionKey, latestCheckpoint)
   }
-  // The summary is the conversation now; a steer its source left unanswered must not rebuild it next turn.
+  // The summary is the conversation now; a steer its source left unanswered must not rebuild it next turn,
+  // and a stopped turn's reply is a new request.
   clearUnansweredEarlySteers(sessionKey)
+  if (sessionKey) forgetModelFallbackStop(sessionKey)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
   if (sessionKey && input.recordStepFor) {
     beginEmittedStep(sessionKey, input.recordStepFor)
@@ -1705,7 +1707,10 @@ export async function summarizeForHostCompaction(input: {
       // that Run.
       throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
     }
+    // A rewrite restored from a snapshot or announced by the host, as a turn's reset reads it.
     const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
+      || postCompactionRebaseBySession.has(sessionKey)
+      || (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)?.[CURSOR_HISTORY_REWRITE_OPTION] === true
     // A Run lost during that wait holds nothing: its checkpoint may predate results the host has.
     const held = heldAtStart && !heldAtStart.closed ? heldAtStart : undefined
     // The import replaces the held Run's history, as a rebase after a rewrite does; a Run with
@@ -1750,19 +1755,24 @@ export async function summarizeForHostCompaction(input: {
     // The provider's last step ended in tool calls but no Run holds them (a
     // restart or a lost Run): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
-    const owesResults = !endedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
+    // A summary made here since that step already holds its results.
+    const summarizedHere = answeredSummaryBySession.get(sessionKey)?.conversationId === liveId
+    const owesResults = !endedHeldTurn && !summarizedHere && step?.conversationId === liveId && step.toolCallIds.length > 0
     // A steer Cursor took but never answered is in the host history, not where the checkpoint has it.
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
     // A request whose Run failed before Cursor checkpointed it is in the host history only.
     const lost = peekLostRequest(sessionKey)
     const lostRequest = !!lost && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
+    // A turn stopped for a model switch after host tools ran was rolled back past them.
+    const stoppedTools = (peekModelFallbackStop(sessionKey)?.unrecordedTools.length ?? 0) > 0
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer && !lostRequest) {
+    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer && !lostRequest
+      && !stoppedTools) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1773,7 +1783,8 @@ export async function summarizeForHostCompaction(input: {
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
-        : unansweredSteer ? "unanswered-steer" : lostRequest ? "lost-request" : "no-checkpoint"}`)
+        : unansweredSteer ? "unanswered-steer" : lostRequest ? "lost-request"
+        : stoppedTools ? "model-switch-stop" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
