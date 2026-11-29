@@ -1640,7 +1640,12 @@ async function runSummarizeAction(input: {
     input.signal?.removeEventListener("abort", stopNow)
   }
   // Only a summary that completed replaces the conversation's checkpoint.
-  if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
+  if (latestCheckpoint) {
+    setCheckpoint(conversationId, latestCheckpoint)
+    noteCheckpoint(sessionKey, latestCheckpoint)
+  }
+  // The summary is the conversation now; a steer its source left unanswered must not rebuild it next turn.
+  clearUnansweredEarlySteers(sessionKey)
   trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
   if (sessionKey && input.recordStepFor) {
     beginEmittedStep(sessionKey, input.recordStepFor)
@@ -1702,20 +1707,23 @@ export async function summarizeForHostCompaction(input: {
     const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
     // A Run lost during that wait holds nothing: its checkpoint may predate results the host has.
     const held = heldAtStart && !heldAtStart.closed ? heldAtStart : undefined
-    if (rewrite) {
-      // The import replaces the held Run's history, as a rebase after a rewrite does; a Run with
-      // pending execs would refuse to be superseded and stay open.
+    // The import replaces the held Run's history, as a rebase after a rewrite does; a Run with
+    // pending execs would refuse to be superseded and stay open.
+    const supersedeHeld = () => {
       for (const stale of sessionManager.openSessionsStoppedWith(sessionKey)) {
         appendUndeliveredHostNotes(sessionKey, [...(stale.userTurnHostNotes ?? []), ...takeHostNoteInjections(stale)])
         sessionManager.close(stale, "superseded-by-new-run")
       }
     }
+    if (rewrite) supersedeHeld()
     // Cursor is inside a turn (the held Run waits on tool results). Neither host
     // continues that Run after compacting, and Cursor CLI never compacts a busy
     // conversation from the client, so end the turn the way a fresh turn would:
     // deliver the results the host has, cancel the rest and drain to
     // `turn_ended`. Then the conversation is idle and summarizes in place.
     let unfinished = false
+    // Whether the held turn was ended here: only then was the conversation's last turn Cursor's own.
+    let endedHeldTurn = false
     if (held && !rewrite) {
       const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
@@ -1729,24 +1737,28 @@ export async function summarizeForHostCompaction(input: {
       }
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
+      endedHeldTurn = prepared !== "none"
+      if (unfinished) supersedeHeld()
     }
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
     // A turn that was held here was Cursor's own: its history is not foreign.
-    const foreign = checkpoint?.length && !rewrite && !held
+    const foreign = checkpoint?.length && !rewrite && !endedHeldTurn
       ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
       : undefined
     // The provider's last step ended in tool calls but no Run holds them (a
     // restart or a lost Run): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
-    const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    const owesResults = !endedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0
+    // A steer Cursor took but never answered is in the host history, not where the checkpoint has it.
+    const unansweredSteer = needsHostHistory(sessionKey, undefined)
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign) {
+    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1756,7 +1768,8 @@ export async function summarizeForHostCompaction(input: {
     }
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
-        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}` : "no-checkpoint"}`)
+        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
+        : unansweredSteer ? "unanswered-steer" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
@@ -3388,12 +3401,11 @@ async function startSession(
     const text = extractUserText(message as unknown as Record<string, unknown>)
     return !!text && text !== "." && !text.includes(answeredSummary!)
   })
+  const summaryContinuation = continuesSummary ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n") : undefined
   let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
-    : continuesSummary
-      ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n")
-      : ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
+    : summaryContinuation ?? ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
   if (answeredSummary) trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   // The reply to a turn stopped on a model switch. That stop already bound the
   // conversation to the checkpoint before the switch, so only the request changes.
@@ -3896,7 +3908,7 @@ async function startSession(
             toolRuns: [],
             userText: fallbackReply?.override
               ? fallbackReply.stop.userText
-              : carriedRequest ?? liveTurn?.text ?? (extractUserText(lastUser) || "."),
+              : carriedRequest ?? summaryContinuation ?? liveTurn?.text ?? (extractUserText(lastUser) || "."),
             epochAtTurnStart,
           },
         }

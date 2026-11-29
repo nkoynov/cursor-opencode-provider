@@ -42,8 +42,8 @@ import { decodeConversationTokenDetails } from "../src/protocol/token-details.js
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { announceHostSteer } from "../src/host-steer.js"
-import { peekLostRequest } from "../src/lost-request.js"
+import { announceHostSteer, recordEarlySteer } from "../src/host-steer.js"
+import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
 import { noteHostHistoryRewrite } from "../src/host-history-rewrite.js"
 import { seedText } from "./seed-text.js"
 
@@ -423,6 +423,46 @@ describe("native compaction", () => {
     await read({ prompt: [carrierOnly()], tools })
     expect(runs[2]!.request.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
     expect(recordWhileOpen).toBeUndefined()
+  })
+
+  it("imports the history over a steer Cursor took but never answered, and the next turn keeps the summary", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_unanswered", text: "Also check the tests", injectionId: "inj_unanswered",
+      run: "run-gone", delivered: true, checkpointed: true, answered: false })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer"), user("Also check the tests")],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const imported = runs[1]!.request.conversation_id
+    await read({ prompt: [carrierOnly()], tools })
+    const next = runs[3]!.request
+    expect(next.conversation_id).toBe(imported)
+    expect(next.conversation_state?.length ?? 0).toBeGreaterThan(0)
+    expect(next.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("imports the history when a host Stop leaves the held turn for the compaction to end", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const stopping = notifyHostInterrupt(SESSION, "host-stop")
+    await compaction([
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await stopping
+    expect(runs.some((run) => run.request.action.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK)).toBe(true)
+  })
+
+  it("drops a lost request of the checkpoint the summary replaced", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(peekLostRequest(SESSION)).toBeUndefined()
   })
 
   it("imports the history when the held Run is lost while the compaction starts", async () => {

@@ -25,7 +25,8 @@ import {
   serializeModelFallbackStop,
   type ModelFallbackStop,
 } from "../src/model-fallback.js"
-import { pump, resetTurnStateForTests, settleRunSavesForTests, settleTerminalCheckpointSavesForTests } from "../src/language-model.js"
+import { COMPACTION_CONTINUE_TEXT, pump, resetTurnStateForTests, settleRunSavesForTests, settleTerminalCheckpointSavesForTests } from "../src/language-model.js"
+import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { getPersistedConversation } from "../src/protocol/conversation-persistence.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { decodeFramePayload, encodeFrame } from "../src/protocol/framing.js"
@@ -702,7 +703,7 @@ describe("the turn after a stop", () => {
     { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } },
   ]
 
-  async function step(sessionKey: string, prompt: Prompt): Promise<string> {
+  async function step(sessionKey: string, prompt: Prompt, extra: Partial<LanguageModelV3CallOptions> = {}): Promise<string> {
     const realFetch = globalThis.fetch
     globalThis.fetch = (async () => { throw new Error("no network in this test") }) as unknown as typeof fetch
     try {
@@ -716,6 +717,7 @@ describe("the turn after a stop", () => {
         prompt,
         headers: { "x-opencode-session-id": sessionKey },
         tools: [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
+        ...extra,
       } as LanguageModelV3CallOptions)
       const reader = result.stream.getReader()
       let text = ""
@@ -927,6 +929,30 @@ describe("the turn after a stop", () => {
       expect(cursor.runs[0].action.user_message_action.user_message.selected_context?.selected_images ?? []).toHaveLength(1)
       await step(sessionKey, [SYSTEM, flagged, assistant(stopped), user("What is in README.md?")] as Prompt)
       expect(cursor.runs[1].action.user_message_action.user_message.selected_context?.selected_images ?? []).toHaveLength(0)
+    } finally {
+      cursor.restore()
+    }
+  })
+
+  it("keeps the compaction continue text as the request of a turn stopped at step 1", async () => {
+    const summaryTurn = [
+      { interaction_update: { summary_started: {} } },
+      { interaction_update: { summary: { summary: "THE SUMMARY" } } },
+      { interaction_update: { summary_completed: {} } },
+      { conversation_checkpoint_update: encodeMessage("ConversationStateStructure", { token_details: { used_tokens: 500, max_tokens: 1_000_000 } }) },
+      { interaction_update: { turn_ended: {} } },
+    ]
+    const cursor = fakeCursorRuns([cleanTurn("hi"), summaryTurn, switchedTurn("4.8 answer")])
+    try {
+      const sessionKey = `ses_e2e_${++seq}`
+      await step(sessionKey, [SYSTEM, user("hello")] as Prompt)
+      await step(sessionKey, [SYSTEM, user("hello"), assistant("hi")] as Prompt, {
+        tools: [], providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+      })
+      expect(cursor.runs[1].action.summarize_action).toEqual({})
+      await step(sessionKey, [SYSTEM, user("<conversation-checkpoint>\n<summary>\nTHE SUMMARY\n</summary>\n</conversation-checkpoint>")] as Prompt)
+      expect(runText(cursor.runs[2])).toContain(COMPACTION_CONTINUE_TEXT)
+      expect(peekModelFallbackStop(sessionKey)?.userText).toBe(COMPACTION_CONTINUE_TEXT)
     } finally {
       cursor.restore()
     }
