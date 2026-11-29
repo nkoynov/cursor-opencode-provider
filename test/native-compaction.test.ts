@@ -696,7 +696,7 @@ describe("native compaction", () => {
     expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain(COMPACTION_CONTINUE_TEXT)
   })
 
-  it("approves no staged plan when a compaction ends the held turn", async () => {
+  it.each([true, false])("applies the held turn's edit rule to a staged plan a compaction delivers (edits denied: %p)", async (denied) => {
     const stageTools = [...tools, { type: "function" as const, name: "cursor_plan_stage", description: "Stage the plan", inputSchema: { type: "object", properties: {} } }]
     script = (run, message) => {
       if (runs.indexOf(run) === 0) {
@@ -713,7 +713,7 @@ describe("native compaction", () => {
       answer(run, message)
     }
     const first = await read({ prompt: [user("Plan the change")], tools: stageTools,
-      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan", [CURSOR_SESSION_EDITS_DENIED_OPTION]: true } } })
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan", [CURSOR_SESSION_EDITS_DENIED_OPTION]: denied } } })
     const call = first.find((part) => part.type === "tool-call")
     expect(call?.type === "tool-call" ? call.toolName : "").toBe("cursor_plan_stage")
     expect(getActiveCursorMode(SESSION)).toBe("plan")
@@ -723,7 +723,7 @@ describe("native compaction", () => {
       { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "cursor_plan_stage", input: {} }] },
       { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "cursor_plan_stage", output: { type: "text", value: "Approved" } }] },
     ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
-    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    expect(getActiveCursorMode(SESSION)).toBe(denied ? "plan" : "agent")
   })
 
   it("imports the history over a model-switch stop whose checkpoint lacks the stopped request", async () => {
