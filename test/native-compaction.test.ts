@@ -598,6 +598,67 @@ describe("native compaction", () => {
     expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("DEFERRED-NOTE-4417")
   })
 
+  it("does not send a lost Run's notes again after the rebuild delivered them", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    held.userTurnHostNotes = [{ notes: ["DEFERRED-NOTE-9911"], order: 1 }]
+    sessionManager.close(held, "remote-error")
+    const step: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "ok" } }] },
+    ]
+    await read({ prompt: step, tools })
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("DEFERRED-NOTE-9911")
+    await compaction([...step, assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [carrierOnly(), user("Next")], tools })
+    expect(runs.at(-1)!.request.action.user_message_action.user_message.text).not.toContain("DEFERRED-NOTE-9911")
+  })
+
+  it("still notices another model's answer after an OpenCode 2.x import compaction", async () => {
+    script = (run, message) => answer(run, message)
+    await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const imported = runs[0]!.request.conversation_id
+    await read({ prompt: [carrierOnly(), user("Ask the other model"), assistant("FOREIGN MODEL DID IMPORTANT WORK"), user("Now Cursor continues")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).not.toBe(imported)
+    expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
+  })
+
+  it("keeps a drained held turn's deferred notes when the compaction still imports", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    sessionManager.findOpenByOpenCodeSessionId(SESSION)!.userTurnHostNotes = [{ notes: ["HELD-NOTE-5512"], order: 1 }]
+    const step: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    await compaction([...step, user("Summarize the conversation.")], { [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "unknown" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await read({ prompt: [...step, assistant("CURSOR SUMMARY"), user("Next")], tools })
+    expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("HELD-NOTE-5512")
+  })
+
+  it("retries a history-import Run lost after it streamed reasoning", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0 && message.run_request) {
+        run.send({ interaction_update: { thinking_delta: { text: "Reading the history" } } })
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "unavailable" } })))
+        return
+      }
+      answer(run, message)
+    }
+    expect(textOf(await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
+
   it("drops a lost request of another checkpoint when it summarizes in place", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

@@ -1654,6 +1654,9 @@ async function runSummarizeAction(input: {
     beginEmittedStep(sessionKey, input.recordStepFor)
     recordEmittedPart(sessionKey, input.recordStepFor, { type: "text-delta", delta: result.summary })
     finishEmittedStep(sessionKey, input.recordStepFor)
+  } else if (sessionKey) {
+    // OpenCode 2.x replays no summary step; a record for this conversation still tells a later foreign answer apart.
+    trackTurnProvenance(sessionKey, conversationId)
   }
   if (sessionKey) {
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
@@ -1754,8 +1757,8 @@ export async function summarizeForHostCompaction(input: {
       appendUndeliveredHostNotes(sessionKey, [...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
     }
     for (const lostId of new Set(compactionToolResults(callOptions, input.history).map((result) => result.sessionId))) {
-      const lostNotes = sessionManager.lostRun(lostId)?.userTurnHostNotes
-      if (lostNotes?.length) appendUndeliveredHostNotes(sessionKey, lostNotes)
+      const lost = sessionManager.lostRun(lostId)
+      if (lost) appendUndeliveredHostNotes(sessionKey, takeLostRunNotes(lost))
     }
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
@@ -1791,6 +1794,8 @@ export async function summarizeForHostCompaction(input: {
       rememberAnsweredSummary(sessionKey, liveId, summary)
       return { summary, mode: "live", conversationId: liveId }
     }
+    // The import replaces the conversation the held turn carried its notes in.
+    if (heldAtStart) appendUndeliveredHostNotes(sessionKey, [...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
@@ -1825,6 +1830,7 @@ export async function summarizeForHostCompaction(input: {
     initialSession: session,
     controller: discardingController(),
     abortSignal: signal,
+    retryPolicy: resolveRetryPolicy(options.retry),
     ignoreSteers: true,
     recover: (recovery) => openImport(recovery),
     onSession: (next) => { session = next },
@@ -2176,7 +2182,7 @@ async function doStreamImpl(
       const completedToolResults = new Set(extractToolResults(prompt).map((result) => `${result.sessionId}:${result.execId}`))
       const keepLostRunNotes = () => {
         for (const run of lostRuns) {
-          if (sessionKey && run.userTurnHostNotes?.length) appendUndeliveredHostNotes(sessionKey, run.userTurnHostNotes)
+          if (sessionKey && run.userTurnHostNotes?.length) appendUndeliveredHostNotes(sessionKey, takeLostRunNotes(run))
         }
       }
       // Delivery itself may have lost the held Run. Do not rebase that failed
@@ -5877,6 +5883,13 @@ function releaseHostNoteInjections(sessionKey: string, reason: string, owner?: C
   if (entries.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
 }
 
+/** A lost Run's notes, once: its record outlives the rebuild that delivers them. */
+function takeLostRunNotes(run: LostRun): HostNoteBatch[] {
+  const notes = run.userTurnHostNotes ?? []
+  run.userTurnHostNotes = undefined
+  return notes
+}
+
 /** Remove and return `owner`'s unacknowledged injections, oldest first. */
 function takeHostNoteInjections(owner: CursorSession): HostNoteBatch[] {
   const sessionKey = owner.openCodeSessionId
@@ -7018,8 +7031,11 @@ export async function pump(
     const text = withParagraphBreak(assistantText, textSeparator + input)
     textSeparator = ""
     assistantText += text
-    replaySafety.markBarrier("visible-text")
-    replaySafety.recordShownText(text)
+    // A history import's reply is discarded, so nothing it streams was shown.
+    if (!session.historyImport) {
+      replaySafety.markBarrier("visible-text")
+      replaySafety.recordShownText(text)
+    }
     // Close reasoning before text (hosts expect reasoning-end before text-start).
     if (reasoningStarted && !textStarted) {
       safeEnqueue({ type: "reasoning-end", id: reasoningId } as V3Part)
@@ -7050,7 +7066,7 @@ export async function pump(
   const emitReasoning = (text: string) => {
     if (!text) return
     openModelStep()
-    replaySafety.markBarrier("visible-reasoning")
+    if (!session.historyImport) replaySafety.markBarrier("visible-reasoning")
     // Reasoning after text (a Cursor-side tool ran in between) gets its own spans.
     if (textStarted) {
       safeEnqueue({ type: "text-end", id: textId } as V3Part)
