@@ -7,6 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
+import { seedText } from "./seed-text.js"
 import {
   ALLOW_MODEL_FALLBACK_ENV,
   describeToolRun,
@@ -892,7 +893,7 @@ describe("the turn after a stop", () => {
       const { prompt, conversationId } = await stoppedToolTurn(sessionKey)
       await step(sessionKey, [...prompt, user("Ask another model"), assistant("An answer from another provider."), user("Back to Cursor")] as Prompt)
       expect(cursor.runs[1].conversation_id).not.toBe(conversationId)
-      expect(runText(cursor.runs[1])).toContain("An answer from another provider.")
+      expect(seedText(cursor.runs[1].action.user_message_action)).toContain("An answer from another provider.")
     } finally {
       cursor.restore()
     }
@@ -938,7 +939,7 @@ describe("the turn after a stop", () => {
       const history = [SYSTEM, user("first question"), assistant("first answer")]
       const stopped = await step(sessionKey, [...history, user("Read ~/.ssh/notes.txt")] as Prompt)
       await step(sessionKey, [...history, user("Read ~/.ssh/notes.txt"), assistant(stopped), user("What is in README.md?")] as Prompt)
-      const text = runText(cursor.runs[1])
+      const text = seedText(cursor.runs[1].action.user_message_action)
       expect(text).toContain("first question")
       expect(text).not.toContain("~/.ssh/notes.txt")
       expect(text).not.toContain("Stopped")
