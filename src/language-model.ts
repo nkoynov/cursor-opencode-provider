@@ -1,4 +1,5 @@
 import { acknowledgeHostHistoryRewrite, awaitHostHistoryRewrite } from "./host-history-rewrite.js"
+import { processShared } from "./process-shared.js"
 import fs from "node:fs"
 import path from "node:path"
 import { createHash } from "node:crypto"
@@ -49,7 +50,7 @@ import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVe
 import { TOOL_RESULT_STATUS_KEY, toolResultFailure, type ToolRefusal } from "./opencode2/tool-results.js"
 import { isExchangeableApiKey } from "./auth.js"
 import { resolveBearerToken } from "./auth-renewal.js"
-import { buildRunRequest, buildHeartbeat, buildExecHeartbeat, buildCancelAction, renderHistoryTranscript } from "./protocol/request.js"
+import { buildRunRequest, buildHeartbeat, buildExecHeartbeat, buildCancelAction } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
 import {
   hostToolErrorText,
@@ -250,6 +251,8 @@ import {
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
 } from "./protocol/blob-store.js"
+import { CursorSummarizeError, pumpSummarizeRun } from "./compaction-run.js"
+import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
   hasConversationBinding,
@@ -263,6 +266,7 @@ import {
   finishEmittedStep,
   recordEmittedPart,
   resumeEmittedStep,
+  getTurnProvenance,
   trackTurnProvenance,
   type ForeignHistoryReason,
 } from "./protocol/turn-provenance.js"
@@ -336,8 +340,8 @@ import {
   toCursorProviderError,
   type CursorErrorDetails,
 } from "./errors.js"
-import { readCache, cacheFilePath, resolveVariantParameters, resolveVariantMaxMode, extractCursorVariantParameters, resolveCursorWireModelId, parseCursorContextLimit, type ModelInfo, type ModelParameterValue } from "./models.js"
-import { getFrozenRequestContext, getOrBuildRequestContext, resetFrozenRequestContextsForTests } from "./context/frozen.js"
+import { readCache, cacheFilePath, resolveVariantParameters, resolveVariantMaxMode, extractCursorVariantParameters, resolveCursorWireModelId, type ModelInfo, type ModelParameterValue } from "./models.js"
+import { getFrozenRequestContext, getLatestRequestContext, getOrBuildRequestContext, resetFrozenRequestContextsForTests } from "./context/frozen.js"
 import { systemInstructionsRuleText, type SystemInstructions } from "./context/build.js"
 import { loadMergedConfig, type OpencodeJson } from "./context/rules.js"
 import {
@@ -363,6 +367,9 @@ import {
 import { resolveAgentUrl } from "./agent-url.js"
 import {
   CURSOR_API_HOST,
+  CURSOR_COMPACTION_HOOK_OPTION,
+  CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HISTORY_REWRITE_OPTION,
   CURSOR_HOST_AGENT_OPTION,
@@ -380,7 +387,6 @@ import {
   MAX_CURSOR_IMAGE_INPUT_BYTES,
   type CursorImageInput,
 } from "./image-input.js"
-import { getDocumentedCursorModelContext } from "./model-metadata.js"
 import {
   CURSOR_TIMEOUT_BACKGROUND,
   consumeCursorShellResult,
@@ -501,6 +507,45 @@ const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
 // suppresses OpenCode's compacted prompt/system seed and makes Cursor narrate
 // tool use instead of emitting exec requests. Rebase once on the next turn.
 const postCompactionRebaseBySession = new Set<string>()
+/**
+ * The summary each session's last compaction returned to the host, with the
+ * conversation it summarized in place: sessionKey → { conversationId, summary }.
+ * OpenCode 2 opens its next request with that summary as a user message
+ * (upstream 2.4.2 `session/runner/to-llm-message.ts`, `<conversation-checkpoint>`);
+ * Cursor's checkpoint already holds the summary, so the next Run that resumes
+ * it leaves that message out. Plain data shared by every copy of this module,
+ * since OpenCode 2 can load one per Location. Held in memory only: after a
+ * restart the next turn sends the host's copy, which is redundant, not wrong.
+ */
+const answeredSummaryBySession = processShared("answered-compaction-summary.v1",
+  () => new Map<string, { conversationId: string; summary: string }>())
+
+function rememberAnsweredSummary(sessionKey: string, conversationId: string, summary: string): void {
+  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary })
+}
+
+/**
+ * The summary to leave out of the next Run that resumes `conversationId`'s
+ * checkpoint; consumed by that Run. A Run on another conversation (an isolated
+ * helper, a rebase) leaves it for the next compaction to replace.
+ */
+function takeAnsweredSummary(sessionKey: string, conversationId: string): string | undefined {
+  const answered = answeredSummaryBySession.get(sessionKey)
+  if (answered?.conversationId !== conversationId) return undefined
+  answeredSummaryBySession.delete(sessionKey)
+  return answered.summary.trim() ? answered.summary : undefined
+}
+
+/** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
+function rememberBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_TURN_STATE_SESSIONS) {
+    const oldest = map.keys().next().value as string | undefined
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
 type PromptIdentity = { hostAgent?: string; systemPromptHash?: string }
 const promptIdentityBySession = new Map<string, PromptIdentity>()
 // Tool calls handed to the host in the pass that stopped on a model switch: their
@@ -931,13 +976,7 @@ export function connectFrameError(payload: string): CursorProviderError {
 }
 
 function rememberToolCatalog(sessionKey: string, tools: OpencodeToolDef[]): void {
-  toolCatalogBySession.delete(sessionKey)
-  toolCatalogBySession.set(sessionKey, structuredClone(tools))
-  while (toolCatalogBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = toolCatalogBySession.keys().next().value as string | undefined
-    if (!oldest) break
-    toolCatalogBySession.delete(oldest)
-  }
+  rememberBounded(toolCatalogBySession, sessionKey, structuredClone(tools))
 }
 
 /** Restore the epoch catalog for the next nonempty host turn. */
@@ -1412,6 +1451,18 @@ export function createCursorLanguageModel(
   }
 }
 
+/**
+ * The region-specific Run stream origin, resolved once per process (memoized
+ * in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
+ * still go through the Cursor agent-host allowlist.
+ */
+async function resolveRunAgentBaseUrl(token: string, options: CreateCursorOptions): Promise<string> {
+  return resolveExplicitAgentBaseURL(options) ?? await resolveAgentUrl(token, {
+    apiBaseURL: resolveApiBaseURL(options),
+    telemetryEnabled: resolveTelemetryEnabled(options),
+  })
+}
+
 /** Bearer token for a new Run from whichever single credential source `options` carries. */
 function resolveRunBearerToken(options: CreateCursorOptions, forceRefresh = false): Promise<string> {
   return resolveBearerToken({
@@ -1423,6 +1474,435 @@ function resolveRunBearerToken(options: CreateCursorOptions, forceRefresh = fals
   })
 }
 
+// ── Native compaction (Cursor CLI `/summarize`) ──
+//
+// A host compaction never sends its transcript to Cursor as a prompt. Cursor
+// summarizes the session's own conversation with `summarize_action`, under
+// the same conversation id (issue 203; private live run 2026-11-28):
+// - idle conversation that holds the host history → summarize it in place;
+// - a Run held mid-turn (Cursor waits on tool results) → finish that turn
+//   with the results the host has, as a fresh turn would, then summarize in
+//   place. Cursor CLI never compacts a busy conversation from the client, and
+//   neither host continues the held Run after compacting: OpenCode 1.x adds a
+//   synthetic user message, OpenCode 2 a `<conversation-checkpoint>` one;
+// - Cursor does not hold the host history (no checkpoint, another model
+//   answered, a pending host-history rewrite) → import the host history as
+//   earlier user turns into a fresh conversation, then summarize that.
+
+/** The user text of a history-import turn; its reply is discarded. */
+export const HISTORY_IMPORT_ACK = "The earlier turns above are this session's conversation so far, imported from OpenCode. Reply only: OK"
+
+export type CompactionMode = "live" | "import"
+
+/**
+ * The cancel result for an exec still pending when a compaction ends its turn
+ * without a result for it. The host may have run the tool, so it is no claim
+ * either way.
+ */
+export const COMPACTION_PENDING_CANCEL_REASON =
+  "OpenCode compacted the conversation before this tool result reached you; the tool may have run. " +
+  "Re-check the state it changes before relying on it."
+
+/**
+ * The user text of the first Run after a compaction when the host's request
+ * carries only its copy of the summary (OpenCode 2 mid-turn): the turn goes on.
+ */
+export const COMPACTION_CONTINUE_TEXT =
+  "Continue the task from the conversation summary. Do not repeat completed work."
+
+type CompactionTarget = {
+  token: string
+  agentBaseUrl: string
+  cursorModelId: string
+  parameterValues: ModelParameterValue[]
+  maxMode: boolean
+}
+
+async function resolveCompactionTarget(
+  modelId: string,
+  options: CreateCursorOptions,
+  callOptions: LanguageModelV3CallOptions,
+): Promise<CompactionTarget> {
+  const token = await resolveRunBearerToken(options)
+  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
+  const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
+  const picked = extractCursorVariantParameters(providerOptions)
+  const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
+  const hintMaxMode = !!(providerOptions?.maxMode ?? false)
+  const modelInfo = (await loadAvailableModels(opencodeGlobalCacheDir()))?.find((m) => m.id === cursorModelId)
+  const parameterValues = resolveVariantParameters(modelInfo, {
+    reasoningEffort: typeof providerOptions?.reasoningEffort === "string" ? providerOptions.reasoningEffort : undefined,
+    maxMode: hintMaxMode,
+    picked,
+  })
+  const maxMode = resolveVariantMaxMode(parameterValues, { picked, maxMode: hintMaxMode, model: modelInfo })
+  return { token, agentBaseUrl, cursorModelId, parameterValues, maxMode }
+}
+
+/**
+ * Inbound silence limit for a summarize Run. Production leaves this unset so
+ * the Run uses the transport's read-idle default. Tests set a short limit for
+ * a stream that never sends a frame.
+ */
+let summarizeReadIdleMsForTests: number | undefined
+
+export function setSummarizeReadIdleMsForTests(ms: number | undefined): void {
+  summarizeReadIdleMsForTests = ms
+}
+
+/**
+ * One `summarize_action` Run on a conversation the provider holds. A completed
+ * summary's checkpoint becomes the conversation's own, and the snapshot is saved.
+ */
+async function runSummarizeAction(input: {
+  target: CompactionTarget
+  options: CreateCursorOptions
+  sessionKey: string | undefined
+  conversationId: string
+  checkpoint: Uint8Array
+  /**
+   * OpenCode 1.x replays the summary as the latest assistant message: record
+   * it as this provider's step on this conversation id, before the snapshot
+   * save, so another copy or a restart does not take it for foreign history.
+   */
+  recordStepFor?: string
+  signal?: AbortSignal
+  requestedAt: number
+}): Promise<string> {
+  const { target, sessionKey, conversationId } = input
+  const requestContext = getLatestRequestContext(conversationId) ?? {}
+  const request = buildRunRequest({
+    text: "",
+    modelId: target.cursorModelId,
+    conversationId,
+    conversationGroupId: resolveConversationGroupId(sessionKey, conversationId),
+    conversationState: input.checkpoint,
+    parameterValues: target.parameterValues,
+    maxMode: target.maxMode,
+    action: "summarize",
+  })
+  trace(`summarize: conversationId=${conversationId} model=${target.cursorModelId} ` +
+    `checkpointBytes=${input.checkpoint.length}`)
+  // The whole Run follows a host Stop, not only its upload: OpenCode 2's
+  // compaction hook has no abort signal, and this Run is not in sessionManager,
+  // whose Stop handling covers turn Runs. A Stop before or during the summary
+  // cancels it, and nothing it returned is kept.
+  const stop = new AbortController()
+  const stopNow = () => { if (!stop.signal.aborted) stop.abort() }
+  const previousStop = sessionKey ? hostInterrupts.get(sessionKey) : undefined
+  if (input.signal?.aborted || (previousStop && previousStop.reason !== "shutdown" && input.requestedAt < previousStop.at)) {
+    stopNow()
+  }
+  input.signal?.addEventListener("abort", stopNow, { once: true })
+  const unsubscribe = onHostInterrupt((stoppedSessionId, reason, at) => {
+    if (reason !== "shutdown" && stoppedSessionId && stoppedSessionId === sessionKey && input.requestedAt < at) stopNow()
+  })
+  let latestCheckpoint: Uint8Array | undefined
+  let result: Awaited<ReturnType<typeof pumpSummarizeRun>>
+  try {
+    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+    const stream = await openRunWithRequest(target.token, {
+      baseURL: target.agentBaseUrl,
+      headers: input.options.headers,
+    }, request, "summarize", {
+      signal: stop.signal,
+      stoppedWithSessionId: sessionKey,
+      requestedAt: input.requestedAt,
+      ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+    })
+    result = await pumpSummarizeRun(stream, {
+      conversationId,
+      blobs: { conversationId },
+      requestContext,
+      heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+      signal: stop.signal,
+      cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
+      onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+    }, { endStreamError: connectFrameError })
+    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+  } catch (error) {
+    // A failed summary ends the compaction. Replay-safe offline failures still
+    // wait in doStream; every other failure, including a Connect end-stream and
+    // a stream that never sends a frame, is final. OpenCode must not retry it
+    // or treat it as a context overflow.
+    // A Stop can race a transport failure. The pump reports that failure as it
+    // happened; this is the layer that keeps it a cancellation.
+    if (stop.signal.aborted || error instanceof CursorLocalCancellationError) {
+      throw error instanceof CursorLocalCancellationError
+        ? error
+        : new CursorLocalCancellationError("Cursor summary cancelled", error)
+    }
+    if (error instanceof CursorSummarizeError || isOfflineFailure(error)) throw error
+    const message = error instanceof Error ? error.message : "Cursor summary failed"
+    throw new CursorSummarizeError(message, { cause: error })
+  } finally {
+    unsubscribe()
+    input.signal?.removeEventListener("abort", stopNow)
+  }
+  // Only a summary that completed replaces the conversation's checkpoint.
+  if (latestCheckpoint) setCheckpoint(conversationId, latestCheckpoint)
+  trace(`summarize: done conversationId=${conversationId} source=${result.source} chars=${result.summary.length}`)
+  if (sessionKey && input.recordStepFor) {
+    beginEmittedStep(sessionKey, input.recordStepFor)
+    recordEmittedPart(sessionKey, input.recordStepFor, { type: "text-delta", delta: result.summary })
+    finishEmittedStep(sessionKey, input.recordStepFor)
+  }
+  if (sessionKey) {
+    // Summarized images are no longer in Cursor's context; the host's tail resends its own.
+    forgetHeldHistoryImages(sessionKey)
+    const identity = promptIdentityBySession.get(sessionKey)
+    await persistConversationState(opencodeGlobalCacheDir(), {
+      sessionKey,
+      conversationId,
+      requestContext,
+      toolCatalog: snapshotToolCatalog(sessionKey),
+      hostAgent: identity?.hostAgent,
+      systemPromptHash: identity?.systemPromptHash,
+      hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+    }).catch((error) => {
+      trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
+    })
+  }
+  return result.summary
+}
+
+/** A stream controller that drops every part: the history-import turn's reply is not shown. */
+function discardingController(): ReadableStreamDefaultController<V3Part> {
+  const ignore = () => {}
+  return { desiredSize: 1, enqueue: ignore, close: ignore, error: ignore } as unknown as ReadableStreamDefaultController<V3Part>
+}
+
+/**
+ * Summarize the session's Cursor conversation for a host compaction. `history`
+ * is the host transcript to import when Cursor does not hold it (Decision B).
+ */
+export async function summarizeForHostCompaction(input: {
+  modelId: string
+  options: CreateCursorOptions
+  callOptions: LanguageModelV3CallOptions
+  history: LanguageModelV3CallOptions["prompt"]
+  /** The host replays the summary as an assistant message (OpenCode 1.x). */
+  recordStep: boolean
+  requestedAt: number
+}): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
+  const { modelId, options, callOptions, requestedAt } = input
+  const sessionKey = opencodeSessionKey(callOptions)
+  const cacheDir = opencodeGlobalCacheDir()
+  const target = await resolveCompactionTarget(modelId, options, callOptions)
+  const signal = callOptions.abortSignal
+
+  if (sessionKey) {
+    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    if (!held && sessionManager.hasOpenRunElsewhere(sessionKey)) {
+      // Another OpenCode Location's copy holds this session's Run; its
+      // checkpoint and blobs are not here, and summarizing in place would race
+      // that Run.
+      throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
+    }
+    const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
+    // Cursor is inside a turn (the held Run waits on tool results). Neither host
+    // continues that Run after compacting, and Cursor CLI never compacts a busy
+    // conversation from the client, so end the turn the way a fresh turn would:
+    // deliver the results the host has, cancel the rest and drain to
+    // `turn_ended`. Then the conversation is idle and summarizes in place.
+    let unfinished = false
+    if (held && !held.closed && !rewrite) {
+      const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
+        toolResults: compactionToolResults(callOptions, input.history),
+        cancelReason: COMPACTION_PENDING_CANCEL_REASON,
+        sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions),
+        sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
+      })
+      trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
+      if (prepared === "busy") {
+        throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
+      }
+      // Without `turn_ended` the checkpoint may predate side effects: import.
+      unfinished = prepared === "settled-only"
+    }
+    const liveId = peekConversationId(sessionKey)
+    const checkpoint = getCheckpoint(liveId)
+    // A turn that was held here was Cursor's own: its history is not foreign.
+    const foreign = checkpoint?.length && !rewrite && !held
+      ? detectForeignHistory({ sessionKey, conversationId: liveId, prompt: input.history })
+      : undefined
+    // The provider's last step ended in tool calls but no Run holds them (a
+    // restart or a lost Run): the checkpoint predates results the host has.
+    const step = getTurnProvenance(sessionKey)
+    const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    // OpenCode 1.x sends a serialized transcript with no assistant messages, so
+    // its plugin reports whether the latest answer was Cursor's. Another model's
+    // answer, or not knowing, means the checkpoint may miss turns: import.
+    const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
+      ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
+    const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
+    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign) {
+      const summary = await runSummarizeAction({
+        target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
+        ...(input.recordStep ? { recordStepFor: liveId } : {}),
+      })
+      rememberAnsweredSummary(sessionKey, liveId, summary)
+      return { summary, mode: "live", conversationId: liveId }
+    }
+    trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
+      `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
+        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}` : "no-checkpoint"}`)
+  }
+
+  const history = input.history.filter((message) => message.role !== "system")
+  if (!history.some((message) => message.role === "user" || message.role === "assistant")) {
+    throw new CursorSummarizeError("Nothing to compact yet")
+  }
+  const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
+  const importCall: LanguageModelV3CallOptions = {
+    ...callOptions,
+    prompt: [
+      ...input.history,
+      { role: "user", content: [{ type: "text", text: HISTORY_IMPORT_ACK }] },
+    ],
+    tools: callOptions.tools ?? [],
+    toolChoice: { type: "none" },
+    providerOptions: {
+      ...callOptions.providerOptions,
+      cursor: { ...cursorOptions, [CURSOR_COMPACTION_OPTION]: false, [CURSOR_COMPACTION_HOOK_OPTION]: undefined },
+    },
+  }
+  const openImport = async (recovery?: CursorRunRecovery) =>
+    startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
+      recovery, importHistory: true, requestedAt,
+    })
+  let session = await openImport()
+  session = await pumpWithRecovery({
+    initialSession: session,
+    controller: discardingController(),
+    abortSignal: signal,
+    recover: (recovery) => openImport(recovery),
+    onSession: (next) => { session = next },
+  })
+  const conversationId = session.conversationId
+  const checkpoint = getCheckpoint(conversationId)
+  if (!checkpoint?.length) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
+  const summary = await runSummarizeAction({
+    target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+    ...(input.recordStep ? { recordStepFor: conversationId } : {}),
+  })
+  if (sessionKey) rememberAnsweredSummary(sessionKey, conversationId, summary)
+  return { summary, mode: "import", conversationId }
+}
+
+/**
+ * The tool results a compaction call carries for the held Run's pending execs.
+ * OpenCode 2's hook passes its messages, results included. OpenCode 1.x's
+ * prompt is a serialized transcript without result parts, so its plugin reads
+ * the latest step's results from the session (`opencodeCompactionToolResults`).
+ */
+function compactionToolResults(
+  callOptions: LanguageModelV3CallOptions,
+  history: LanguageModelV3CallOptions["prompt"],
+): ExtractedToolResult[] {
+  const fromPrompt = extractToolResults(history)
+  const supplied = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
+    ?.[CURSOR_COMPACTION_TOOL_RESULTS_OPTION]
+  if (!Array.isArray(supplied) || supplied.length === 0) return fromPrompt
+  const content = supplied.flatMap((entry) => {
+    const result = entry as Record<string, unknown> | null
+    const output = result?.output as Record<string, unknown> | undefined
+    if (typeof result?.toolCallId !== "string" || typeof result.toolName !== "string") return []
+    if ((output?.type !== "text" && output?.type !== "error-text") || typeof output.value !== "string") return []
+    return [{ type: "tool-result" as const, toolCallId: result.toolCallId, toolName: result.toolName,
+      output: { type: output.type, value: output.value } }]
+  })
+  const seen = new Set(fromPrompt.map((result) => result.toolCallId))
+  const fromSession = extractToolResults([{ role: "tool", content } as LanguageModelV3CallOptions["prompt"][number]])
+  return [...fromPrompt, ...fromSession.filter((result) => !seen.has(result.toolCallId))]
+}
+
+/**
+ * The host history a compaction call carries, for the import (Decision B),
+ * without the host's own summary instructions. OpenCode 1.x sends one user
+ * message: its serialized transcript inside `<conversation>` (upstream 1.19.6
+ * `buildPrompt`), an optional `<prior-summary>`, then its template; the
+ * transcript is split at each `[User]:` entry so it fills the 5 prepended
+ * turns. A host that sends the conversation as messages gets them all but its
+ * final user message (the summary request). Any other single message (a
+ * plugin's custom `experimental.session.compacting` prompt) imports whole.
+ */
+export function compactionCallHistory(prompt: LanguageModelV3CallOptions["prompt"]): LanguageModelV3CallOptions["prompt"] {
+  const turns = prompt.filter((message) => message.role !== "system")
+  let lastIndex = prompt.length - 1
+  while (lastIndex >= 0 && prompt[lastIndex]!.role !== "user") lastIndex--
+  if (turns.length > 1 && lastIndex >= 0) return prompt.slice(0, lastIndex)
+  const last = lastIndex >= 0 ? prompt[lastIndex] : undefined
+  const text = last ? extractUserText(last as unknown as Record<string, unknown>) : ""
+  if (!text || text === ".") return []
+  const block = (tag: string) => {
+    const open = text.indexOf(`<${tag}>\n`)
+    const close = text.lastIndexOf(`\n</${tag}>`)
+    return open >= 0 && close > open ? text.slice(open + tag.length + 3, close) : undefined
+  }
+  const conversation = block("conversation")
+  const user = (body: string) => ({ role: "user" as const, content: [{ type: "text" as const, text: body }] })
+  if (conversation === undefined) return [user(text)]
+  const prior = block("prior-summary")
+  const entries = conversation.split(/\n\n(?=\[User\]: )/).map((entry) => entry.trim()).filter(Boolean)
+  return [...(prior ? [user(`[Summary of the conversation before these turns]\n${prior}`)] : []), ...entries.map(user)]
+}
+
+/** The stream a compaction call returns: the summary as text, nothing billed. */
+function compactionSummaryStream(summary: string, mode: CompactionMode): ReadableStream<V3Part> {
+  return new ReadableStream<V3Part>({
+    start(controller) {
+      controller.enqueue({ type: "stream-start", warnings: [] } as V3Part)
+      controller.enqueue({ type: "text-start", id: "cursor-summary" })
+      controller.enqueue({ type: "text-delta", id: "cursor-summary", delta: summary })
+      controller.enqueue({ type: "text-end", id: "cursor-summary" })
+      controller.enqueue({
+        type: "finish",
+        finishReason: { unified: "stop", raw: undefined },
+        usage: emptyLanguageModelV3Usage(),
+        providerMetadata: {
+          copilot: { totalNanoAiu: 0 },
+          cursor: { usageVersion: 3, occupancyOnly: true, compactionMode: mode },
+        },
+      } as V3Part)
+      controller.close()
+    },
+  })
+}
+
+/**
+ * A compaction call (1.x: the compaction agent's doStream; 2.x: only the
+ * hook's own call, since the hook answers the host before its model call).
+ */
+async function compactionStream(
+  modelId: string,
+  options: CreateCursorOptions,
+  callOptions: LanguageModelV3CallOptions,
+  requestedAt: number,
+): Promise<LanguageModelV3StreamResult> {
+  const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
+  const hookMark = cursorOptions?.[CURSOR_COMPACTION_HOOK_OPTION]
+  if (typeof hookMark === "string" && hookMark !== "hook") {
+    // 2.x: the compaction hook declined (background precompute) or failed. A
+    // final error, never a 413 or an overflow phrase, so OpenCode neither
+    // shrinks nor retries and records `compaction.failed`.
+    trace(`compaction: host model call after hook=${hookMark} — failing without a Run`)
+    throw new CursorSummarizeError(`Cursor compaction ${hookMark}`)
+  }
+  // Failures reject like any Run setup failure (doStream's wrapper): host-shaped,
+  // final unless replay-safe and offline, and a Stop is a local cancellation.
+  const { summary, mode } = await summarizeForHostCompaction({
+    modelId,
+    options,
+    callOptions,
+    history: hookMark === "hook" ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
+    // 2.x opens its next request with the summary as a checkpoint message, not an assistant turn.
+    recordStep: hookMark !== "hook",
+    requestedAt,
+  })
+  return { stream: compactionSummaryStream(summary, mode) }
+}
+
 async function doStreamImpl(
   modelId: string,
   options: CreateCursorOptions,
@@ -1432,6 +1912,9 @@ async function doStreamImpl(
   requestedAt: number,
 ): Promise<LanguageModelV3StreamResult> {
   await restoreSessionState(opencodeSessionKey(callOptions), opencodeGlobalCacheDir())
+  if (isCompactionCall(callOptions, opencodeSessionKey(callOptions))) {
+    return compactionStream(modelId, options, callOptions, requestedAt)
+  }
   const rewriteSessionKey = opencodeSessionKey(callOptions)
   const rewriteTools = extractTools(callOptions)
   const hostHistoryRewrite = rewriteSessionKey
@@ -1732,7 +2215,7 @@ async function doStreamImpl(
         // Without TurnEnded, the checkpoint may predate completed side effects.
         // Include their host results instead of resuming that model step.
         const newUserTurn = humanUserTurn(prompt)
-        if (!lifecycleCall && !isCompactionCall(callOptions, sessionKey) && newUserTurn && newUserTurn.text !== ".") {
+        if (!lifecycleCall && newUserTurn && newUserTurn.text !== ".") {
           clearPlanOperations(sessionKey)
         }
         session = await openSession(unfinishedPrior
@@ -2663,7 +3146,7 @@ async function openRunWithRequest(
   options: { baseURL: string; headers?: Record<string, string> },
   request: Uint8Array,
   operation: string,
-  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number },
+  owner: { signal?: AbortSignal; stoppedWithSessionId?: string; requestedAt: number; readIdleMs?: number },
 ): Promise<BidiStream> {
   let stream: BidiStream | undefined
   let cancelled = false
@@ -2684,7 +3167,7 @@ async function openRunWithRequest(
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     await compressRunRequestAhead(request)
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
-    stream = await bidiRunStream(token, options)
+    stream = await bidiRunStream(token, { ...options, readIdleMs: owner.readIdleMs })
     if (cancelled) throw new CursorLocalCancellationError(`Cursor ${operation} cancelled`)
     return stream
   }
@@ -2710,7 +3193,19 @@ async function startSession(
   token: string,
   callOptions: LanguageModelV3CallOptions,
   options: CreateCursorOptions,
-  startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean; requestedAt?: number; unsent?: UnsentRunUndo },
+  startOptions?: {
+    recovery?: CursorRunRecovery
+    isolate?: boolean
+    requestedAt?: number
+    unsent?: UnsentRunUndo
+    /**
+     * A history-import turn (compaction, Decision B): reseed the host history
+     * into a fresh conversation as earlier user turns, refuse every exec, and
+     * deliver no host notes or reminders. Its reply is discarded; the caller
+     * then summarizes the new conversation with `summarize_action`.
+     */
+    importHistory?: boolean
+  },
 ): Promise<CursorSession> {
   const continuationPolicy = resolveContinuationPolicy(options.continuation)
   const prompt = callOptions.prompt
@@ -2721,7 +3216,9 @@ async function startSession(
   const providerOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const hostAgent = hostAgentFromCallOptions(callOptions)
   const sessionEditsDenied = sessionEditsDeniedFromCallOptions(callOptions)
-  const isCompaction = isCompactionCall(callOptions, sessionKey)
+  // A compaction call never opens a turn Run (see `compactionStream`); only
+  // the provider's own history-import turn takes these branches.
+  const isCompaction = startOptions?.importHistory === true
   const toolState = await resolveTurnToolState({
     sessionKey,
     incomingTools,
@@ -2765,9 +3262,11 @@ async function startSession(
   // and warm turns must not pay for a second disk read.
   const mergedConfig = await loadMergedConfig(workspaceRoot)
   const knownMcpServers = Object.keys(mergedConfig.mcp ?? {})
-  const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, isCompaction, workspaceRoot, {
+  // An import turn starts the conversation the next turns continue, so its
+  // frozen baseline carries the ordinary guidance.
+  const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
     knownMcpServers,
-    allowTools,
+    allowTools: allowTools || isCompaction,
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
   // (baseline hash is the epoch baseline, not a per-turn host hash).
@@ -2775,7 +3274,7 @@ async function startSession(
   const resetState = resolveTurnConversationReset({
     // Title/helpers cannot consume the durable main conversation's rebase.
     sessionKey: ephemeralRun ? undefined : sessionKey,
-    isCompaction,
+    historyImport: isCompaction,
     historyRewrite: !ephemeralRun && (providerOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
       || (!!sessionKey && await awaitHostHistoryRewrite(cacheDir, sessionKey))),
   })
@@ -2855,11 +3354,21 @@ async function startSession(
 
   const lastUser = [...prompt].reverse().find((message) => message.role === "user")
   // Title, summary and helper calls end with their own instruction, so only it is their request.
-  const liveTurn = allowTools && !isCompaction && !isolateHelper ? liveUserTurn(prompt) : undefined
+  const computesLiveTurn = allowTools && !isCompaction && !isolateHelper
+  // The first Run on a checkpoint this provider summarized for the host: the
+  // host's copy of that summary is a user message here, and Cursor holds it.
+  const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
+    ? takeAnsweredSummary(sessionKey, conversationId) : undefined
+  const liveTurn = computesLiveTurn
+    ? liveUserTurn(prompt, answeredSummary ? { omit: (text) => text.includes(answeredSummary) } : undefined)
+    : undefined
   let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
-    : ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
+    : answeredSummary && !liveTurn?.text
+      ? COMPACTION_CONTINUE_TEXT
+      : ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
+  if (answeredSummary) trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   // The reply to a turn stopped on a model switch. That stop already bound the
   // conversation to the checkpoint before the switch, so only the request changes.
   const fallbackReply: ModelFallbackReply | undefined = liveTurn && sessionKey && !recovery
@@ -2947,19 +3456,18 @@ async function startSession(
     && !cursorTools.some((tool) => tool.name === CURSOR_PLAN_STAGE_TOOL)
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
-  const historyOptions: PromptHistoryOptions = {
+  let history = extractPromptHistory(prompt, {
     preserveTrailingUser: recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun,
     // A Run without a checkpoint replays every call and result whole, as a
     // resumed Claude Code session does, so the model keeps what it read and does
-    // not take its earlier work for undone. Only a replay over the context
-    // budget shortens its oldest inputs and results. A Run with a checkpoint
-    // sends no history, so it skips the tool results.
+    // not take its earlier work for undone. A Run with a checkpoint sends no
+    // history, so it skips the tool results.
     toolResults: conversationState ? "omit" : isCompaction ? "all" : "transcript",
     trailingSteer: recovery?.kind === "rebase" && recovery.steer === true,
     ...(recovery?.kind === "rebase" && recovery.toolCallIds ? { keepToolCallIds: recovery.toolCallIds } : {}),
     ...(liveTurn ? { liveTurnStart: liveTurn.start } : {}),
     ...(fallbackReply ? { omit: { start: fallbackReply.turnStart, end: fallbackReply.stopIndex } } : {}),
-  }
+  })
   const userTurnHostNotes = prepareUserTurnHostNotes({
     sessionKey,
     prompt,
@@ -2967,7 +3475,7 @@ async function startSession(
     isCompaction,
     ephemeralRun,
     resuming,
-    ...(startedWithCheckpoint || isCompaction || ephemeralRun || resuming ? {} : { seedHistory: extractPromptHistory(prompt, historyOptions) }),
+    ...(startedWithCheckpoint || isCompaction || ephemeralRun || resuming ? {} : { seedHistory: history }),
     turnText: userText,
     ...(liveTurn ? { liveTurnStart: liveTurn.start } : {}),
   })
@@ -3008,8 +3516,8 @@ async function startSession(
   let systemPrompt: string | undefined
   let systemInstructions: SystemInstructions | undefined
   let epochAtTurnStart: ContextEpoch | undefined
-  if (isCompaction || lifecycle) {
-    // Ephemeral summary/title Runs — do not initialize a sticky Context Epoch.
+  if (lifecycle) {
+    // Ephemeral title/helper Runs — do not initialize a sticky Context Epoch.
     systemPrompt = startedWithCheckpoint
       ? undefined
       : [baseSystemPrompt, interactionGuidance, ...oneShotReminders].filter(Boolean).join("\n\n")
@@ -3030,6 +3538,9 @@ async function startSession(
       workspaceRoot,
       oneShotReminders,
       recoveredBaseline: systemInstructionsRuleText(getFrozenRequestContext(conversationId) ?? {}),
+      // A compaction's history import carries the compaction call's prompt (OpenCode 2:
+      // the compaction agent's; a 1.x transcript: none), not the session agent's.
+      provisional: isCompaction,
     })
     const epochBefore = epochAtTurnStart
     if (startOptions?.unsent) {
@@ -3059,15 +3570,7 @@ async function startSession(
   }
   const availableModels = await loadAvailableModels(cacheDir)
 
-  // Resolve the region-specific Run stream origin once per process (memoized
-  // in agent-url.ts). Explicit agent host overrides skip GetServerConfig but
-  // still go through the Cursor agent-host allowlist.
-  const agentBaseUrl =
-    resolveExplicitAgentBaseURL(options) ??
-    (await resolveAgentUrl(token, {
-      apiBaseURL: resolveApiBaseURL(options),
-      telemetryEnabled: resolveTelemetryEnabled(options),
-    }))
+  const agentBaseUrl = await resolveRunAgentBaseUrl(token, options)
 
   // OpenCode merges model, agent, and selected-variant options before placing
   // them under providerOptions.cursor. Read only the plugin's dedicated nested
@@ -3123,32 +3626,12 @@ async function startSession(
     model: modelInfo,
   })
 
-  const history = extractPromptHistory(prompt, {
-    ...historyOptions,
-    maxChars: replayContextBudget({ modelInfo, cursorModelId, maxMode, parameters: parameterValues }).budget * REPLAY_CHARS_PER_TOKEN
-      - (systemPrompt?.length ?? 0) - userText.length,
-  })
-  if (userTurnHostNotes.seededNotes.length > 0) {
-    // The replay budget can shorten the result that carried a note.
-    const replayedText = history.filter((message) => message.role === "user").map((message) => message.content).join("\n\n")
-    const cut = userTurnHostNotes.seededNotes.filter((note) => !replayedText.includes(note.trim()))
-    if (cut.length > 0) userText = appendMidConversationMessage(userText, wrapHostNotesForCursor(cut).join("\n\n"))
-  }
-
-  if (
-    foreignHistory || checkpointUnusable || unfinishedPriorRun || completedResultsRebase
-    || (!conversationState && !ephemeralRun && history.some((entry) => entry.role !== "system"))
-  ) {
-    assertForeignHistoryRebaseFits({
-      modelInfo,
-      cursorModelId,
-      maxMode,
-      parameters: parameterValues,
-      history,
-      systemPrompt,
-      userText,
-      isCompaction,
-    })
+  if (!conversationState?.length && !ephemeralRun && history.length > 0) {
+    if (isCompaction) {
+      history = trimHistoryToMeasuredContext(cursorModelId, history, (systemPrompt?.length ?? 0) + userText.length)
+    } else {
+      assertMeasuredContextFits({ cursorModelId, history, systemPrompt, userText })
+    }
   }
 
   // Freeze RequestContext per conversation_id (CLI parity). Rebuilding every
@@ -3241,7 +3724,7 @@ async function startSession(
       `conversationId=${conversationId} conversationGroupId=${conversationGroupId} ` +
       `params=${JSON.stringify(parameterValues ?? [])} ` +
       `maxMode=${maxMode} cursorMode=${cursorMode ?? "-"} systemPromptLen=${systemPrompt?.length ?? 0} ` +
-      `tools=${tools.length} incomingTools=${incomingTools.length} compaction=${isCompaction} ` +
+      `tools=${tools.length} incomingTools=${incomingTools.length} historyImport=${isCompaction} ` +
       `hooks=${hooksCtx ? hooksCtx.split("\n").length : 0} ` +
       `availableModels=${availableModels?.length ?? 0} userTextLen=${userText.length} ` +
       `images=${images.length} imageBytes=${images.reduce((total, image) => total + image.data.length, 0)} ` +
@@ -3331,7 +3814,7 @@ async function startSession(
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
     sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
     stableSystemPromptHash: frozenSystemPromptHash,
-    postCompactionRebase: isCompaction,
+    postCompactionRebase: false,
     toolCatalog: sessionKey ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
     knownMcpServers,
     stream,
@@ -3597,6 +4080,8 @@ export async function preparePriorSessionForFreshTurn(
     timeoutMs?: number
     /** Tool results already in this prompt; deliver any that match held pendings before cancel. */
     toolResults?: ExtractedToolResult[]
+    /** The result text for pendings without one (default: a new user turn started). */
+    cancelReason?: string
     hostAgent?: string
     sessionEditsDenied?: boolean
     sessionPermissionsUnavailable?: boolean
@@ -3675,7 +4160,7 @@ export async function preparePriorSessionForFreshTurn(
     await persistPlanOperations(prior)
   }
 
-  const cancelled = await cancelPendingExecsForFreshTurn(prior)
+  const cancelled = await cancelPendingExecsForFreshTurn(prior, opts?.cancelReason ?? FRESH_TURN_PENDING_CANCEL_REASON)
   if (cancelled > 0) {
     trace(
       `fresh turn: cancelled ${cancelled} pending exec(s) on prior session ${prior.sessionId} ` +
@@ -3727,7 +4212,10 @@ export async function preparePriorSessionForFreshTurn(
  *
  * @returns number of pendings successfully cancelled
  */
-export async function cancelPendingExecsForFreshTurn(session: CursorSession): Promise<number> {
+export async function cancelPendingExecsForFreshTurn(
+  session: CursorSession,
+  reason: string = FRESH_TURN_PENDING_CANCEL_REASON,
+): Promise<number> {
   if (session.closed || session.pending.size === 0) return 0
   const synthetic: ExtractedToolResult[] = []
   for (const [execId, pending] of session.pending.entries()) {
@@ -3744,8 +4232,8 @@ export async function cancelPendingExecsForFreshTurn(session: CursorSession): Pr
       sessionId: session.sessionId,
       execId,
       toolName: pending.toolName ?? "unknown",
-      output: FRESH_TURN_PENDING_CANCEL_REASON,
-      error: FRESH_TURN_PENDING_CANCEL_REASON,
+      output: reason,
+      error: reason,
     })
   }
   if (synthetic.length === 0) return 0
@@ -5371,7 +5859,7 @@ export function prepareUserTurnHostNotes(input: {
   turnText?: string
   /** Where `turnText`'s messages start in the prompt. */
   liveTurnStart?: number
-}): { reminders: string[]; seededNotes: string[]; carriedNotes: HostNoteBatch[]; sent: () => void } {
+}): { reminders: string[]; carriedNotes: HostNoteBatch[]; sent: () => void } {
   const { sessionKey, startedWithCheckpoint, isCompaction, ephemeralRun, resuming } = input
   // Notes injected into a Run that closed without acknowledging them can no
   // longer be delivered there; a still-open Run keeps its own.
@@ -5419,7 +5907,6 @@ export function prepareUserTurnHostNotes(input: {
       ...(turnNotes.length ? [{ notes: turnNotes, order: nextHostNoteOrder++ }] : []),
     ],
     reminders: wrapHostNotesForCursor(deferred),
-    seededNotes: pending.filter((note) => seededText.includes(note.trim())),
     sent: () => {
       if (sessionKey && interruptedRunHostNotesBySession.get(sessionKey) === interrupted) {
         interruptedRunHostNotesBySession.delete(sessionKey)
@@ -9631,8 +10118,7 @@ export function retryTurnKey(prompt: LanguageModelV3CallOptions["prompt"], witho
   return createHash("sha256").update(JSON.stringify(messages.slice(0, end))).digest("hex")
 }
 
-/** Characters a shortened tool call input or result keeps in a history transcript. */
-export const TRANSCRIPT_TOOL_RESULT_CHARS = 2_000
+/** Characters a shortened tool call input keeps in a compaction import's history. */
 const TRANSCRIPT_TOOL_INPUT_CHARS = 2_000
 
 type PromptHistoryOptions = {
@@ -9640,69 +10126,31 @@ type PromptHistoryOptions = {
   toolResults?: "omit" | "all" | "trailing" | "transcript"
   /** The step's results are followed by mid-turn user messages as well as host notes. */
   trailingSteer?: boolean
-  /** With `trailing` or `transcript`, earlier results of the step that are never shortened either. */
+  /** With `trailing`, earlier results of the step that are kept as well. */
   keepToolCallIds?: ReadonlySet<string>
   /** First message of the Run's user turn (`liveUserTurn`); it and the rest are not history. */
   liveTurnStart?: number
   /** Prompt indices left out entirely (a turn stopped on a model switch, through its stop text). */
   omit?: { start: number; end: number }
-  /** With `transcript`, the characters the non-system history may take; the oldest inputs and results are shortened to fit. */
-  maxChars?: number
 }
-
-/** A transcript tool input or result that may be shortened, keyed `messageIndex:partIndex`. */
-type ShortenableHistoryPart = { key: string; savedChars: number }
 
 /**
  * Prior prompt turns for a Run without a checkpoint. Tool results must
  * never be replayed as assistant-authored prose: that teaches the model to
  * counterfeit `Tool result (...)` text instead of emitting a real tool call.
  * They are user-role OpenCode-host observations. `all` keeps every result
- * whole (compaction) and `transcript` keeps every call input and result whole
- * until the history exceeds `maxChars`, then shortens the oldest ones before the
- * trailing live results until it fits; both name each call in its assistant
+ * whole and shortens long call inputs (compaction import), `transcript` keeps
+ * every call input and result whole; both name each call in its assistant
  * entry. `trailing` keeps only the trailing results, `omit` none.
  */
 export function extractPromptHistory(
   prompt: LanguageModelV3CallOptions["prompt"],
   options?: PromptHistoryOptions,
 ): SeedHistoryMessage[] {
-  if (options?.toolResults !== "transcript") return collectPromptHistory(prompt, options)
-  const shortenable: ShortenableHistoryPart[] = []
-  const full = collectPromptHistory(prompt, options, undefined, shortenable)
-  const chars = seedHistoryChars(full)
-  const excess = chars - (options.maxChars ?? Number.POSITIVE_INFINITY)
-  if (excess <= 0) return full
-  const shorten = new Set<string>()
-  let saved = 0
-  for (const part of shortenable) {
-    if (saved >= excess) break
-    shorten.add(part.key)
-    saved += part.savedChars
-  }
-  trace(
-    `history transcript: ${chars} chars over the ${options.maxChars} budget — shortened the oldest ` +
-      `${shorten.size} of ${shortenable.length} long tool inputs/results (${saved} chars)`,
-  )
-  return collectPromptHistory(prompt, options, shorten)
-}
-
-/** Characters the history takes in the Run's user message, as `buildRunRequest` renders it. */
-function seedHistoryChars(history: readonly SeedHistoryMessage[]): number {
-  const transcript = renderHistoryTranscript(history)
-  return transcript ? transcript.length + 2 : 0
-}
-
-function collectPromptHistory(
-  prompt: LanguageModelV3CallOptions["prompt"],
-  options: PromptHistoryOptions | undefined,
-  shorten?: ReadonlySet<string>,
-  shortenable?: ShortenableHistoryPart[],
-): SeedHistoryMessage[] {
   const out: SeedHistoryMessage[] = []
   const toolResults = options?.toolResults ?? "omit"
   let trailingToolStart = prompt.length
-  if (toolResults === "trailing" || toolResults === "transcript") {
+  if (toolResults === "trailing") {
     // A rebased continuation may end with host notes (or a steer's messages) after the step's results.
     let notesStart = prompt.length
     while (
@@ -9721,7 +10169,6 @@ function collectPromptHistory(
     if (trailingToolStart === notesStart) trailingToolStart = prompt.length
   }
   const liveTurnStart = options?.preserveTrailingUser ? undefined : options?.liveTurnStart
-  const liveUserStart = liveTurnStart ?? liveUserMessageStart(prompt, options?.trailingSteer === true)
   for (let messageIndex = 0; messageIndex < prompt.length; messageIndex++) {
     if (liveTurnStart !== undefined && messageIndex >= liveTurnStart) continue
     if (options?.omit && messageIndex >= options.omit.start && messageIndex <= options.omit.end) continue
@@ -9735,8 +10182,7 @@ function collectPromptHistory(
     if (m.role === "user") {
       const text = extractUserText(m as unknown as Record<string, unknown>)
       if (!text || text === ".") continue
-      const unanswered = messageIndex < liveUserStart && !hostTailNote(m) && !repliedAfter(prompt, messageIndex)
-      out.push(unanswered ? { role: "user", content: text, unanswered } : { role: "user", content: text })
+      out.push({ role: "user", content: text })
       continue
     }
     if (m.role === "assistant") {
@@ -9744,11 +10190,7 @@ function collectPromptHistory(
       const text = extractAssistantHistoryText(
         m as unknown as Record<string, unknown>,
         toolResults === "all" || transcript,
-        (partIndex, input) => {
-          if (!transcript) return shortenForTranscript(input, TRANSCRIPT_TOOL_INPUT_CHARS)
-          const key = `${messageIndex}:${partIndex}`
-          return shortenTranscriptPart(key, input, TRANSCRIPT_TOOL_INPUT_CHARS, shorten, shortenable)
-        },
+        (input) => transcript ? input : shortenForTranscript(input, TRANSCRIPT_TOOL_INPUT_CHARS),
       )
       if (text) appendSeedHistory(out, "assistant", text)
       continue
@@ -9757,9 +10199,8 @@ function collectPromptHistory(
       if (toolResults === "omit") continue
       const keptOnly = toolResults === "trailing" && messageIndex < trailingToolStart
       if (keptOnly && !options?.keepToolCallIds?.size) continue
-      const earlier = toolResults === "transcript" && messageIndex < trailingToolStart
       const results: string[] = []
-      for (const [partIndex, part] of m.content.entries()) {
+      for (const part of m.content) {
         const p = part as unknown as Record<string, unknown>
         if (p.type !== "tool-result") continue
         const toolName = typeof p.toolName === "string" && p.toolName ? p.toolName : "tool"
@@ -9769,13 +10210,10 @@ function collectPromptHistory(
         const result = failure
           ? { text: failure.text, isError: true }
           : toolResultOutputToText(p.output, toolName, hasNativeToolStatus(p.providerOptions, toolCallId))
-        const output = earlier && !options?.keepToolCallIds?.has(toolCallId)
-          ? shortenTranscriptPart(`${messageIndex}:${partIndex}`, result.text, TRANSCRIPT_TOOL_RESULT_CHARS, shorten, shortenable)
-          : result.text
         results.push(formatSeedToolObservation({
           toolName,
           toolCallId,
-          output,
+          output: result.text,
           isError: result.isError,
         }))
       }
@@ -9789,29 +10227,6 @@ function collectPromptHistory(
   return out
 }
 
-/** First message of the request this Run answers: the last user message, or a steered step's trailing ones. */
-function liveUserMessageStart(prompt: LanguageModelV3CallOptions["prompt"], trailingSteer: boolean): number {
-  let start = prompt.length
-  while (start > 0 && hostTailNote(prompt[start - 1]!)) start--
-  if (!trailingSteer) return prompt[start - 1]?.role === "user" ? start - 1 : start
-  while (start > 0 && (hostTailNote(prompt[start - 1]!) || plainUserText(prompt[start - 1]!) !== undefined)) start--
-  return start
-}
-
-/** Whether the model answered after this message, skipping host notes and empty assistant messages. */
-function repliedAfter(prompt: LanguageModelV3CallOptions["prompt"], index: number): boolean {
-  for (let i = index + 1; i < prompt.length; i++) {
-    const m = prompt[i]!
-    if (hostTailNote(m)) continue
-    if (m.role === "tool") return true
-    if (m.role !== "assistant") return false
-    if (extractAssistantHistoryText(m as unknown as Record<string, unknown>, true)) return true
-    // A closed early row is left out of the text but is still the model acting on the request.
-    if (Array.isArray(m.content) && m.content.some((part) => part.type === "tool-call")) return true
-  }
-  return false
-}
-
 function userTurnStart(prompt: LanguageModelV3CallOptions["prompt"]): number {
   let start = prompt.length
   while (start > 0 && prompt[start - 1]!.role === "user") start--
@@ -9821,6 +10236,7 @@ function userTurnStart(prompt: LanguageModelV3CallOptions["prompt"]): number {
 /** All user messages since the model's last output: OpenCode 2 sends host notes as user messages, promoted along with the user's own. */
 export function liveUserTurn(
   prompt: LanguageModelV3CallOptions["prompt"],
+  opts?: { /** Leave out user messages whose text matches. */ omit?: (text: string) => boolean },
 ): { start: number; text: string } | undefined {
   if (prompt.at(-1)?.role !== "user") return undefined
   const start = userTurnStart(prompt)
@@ -9829,7 +10245,7 @@ export function liveUserTurn(
     const note = hostTailNote(message)
     if (note && note.text === undefined) return []
     const text = extractUserText(message as unknown as Record<string, unknown>)
-    return text && text !== "." ? [text] : []
+    return text && text !== "." && !opts?.omit?.(text) ? [text] : []
   })
   return { start, text: texts.join("\n\n") }
 }
@@ -9885,31 +10301,16 @@ function shortenForTranscript(text: string, max: number): string {
   return `${text.slice(0, max)}\n[… ${text.length - max} more characters]`
 }
 
-/** Whole unless `shorten` names it; a long part is offered to `shortenable` either way. */
-function shortenTranscriptPart(
-  key: string,
-  text: string,
-  max: number,
-  shorten: ReadonlySet<string> | undefined,
-  shortenable: ShortenableHistoryPart[] | undefined,
-): string {
-  if (text.length <= max) return text
-  const short = `${text.slice(0, max)}\n[… ${text.length - max} more characters left out of this replay to fit the context window]`
-  if (short.length >= text.length) return text
-  shortenable?.push({ key, savedChars: text.length - short.length })
-  return shorten?.has(key) ? short : text
-}
-
 function extractAssistantHistoryText(
   msg: Record<string, unknown>,
   withToolCalls = false,
-  formatInput: (partIndex: number, input: string) => string = (_, input) => shortenForTranscript(input, TRANSCRIPT_TOOL_INPUT_CHARS),
+  formatInput: (input: string) => string = (input) => shortenForTranscript(input, TRANSCRIPT_TOOL_INPUT_CHARS),
 ): string {
   const content = msg.content
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
   const texts: string[] = []
-  for (const [partIndex, part] of content.entries()) {
+  for (const part of content) {
     const p = part as Record<string, unknown>
     if (p.type === "text" && typeof p.text === "string" && p.text.length > 0) {
       texts.push(p.text)
@@ -9918,7 +10319,7 @@ function extractAssistantHistoryText(
       if (p.providerExecuted === true && typeof p.toolCallId === "string" && parseEarlyRowToolCallId(p.toolCallId)) continue
       const name = typeof p.toolName === "string" && p.toolName ? p.toolName : "tool"
       const input = typeof p.input === "string" ? p.input : (JSON.stringify(p.input) ?? "")
-      texts.push(`[called ${name}] ${formatInput(partIndex, input)}`)
+      texts.push(`[called ${name}] ${formatInput(input)}`)
     }
   }
   return texts.join("\n")
@@ -9938,81 +10339,73 @@ function appendSeedHistory(
   out.push({ role, content })
 }
 
-/** Share of the target context a Run without a checkpoint may fill with its replay before compaction. */
-export const FOREIGN_HISTORY_REBASE_CONTEXT_SHARE = 0.8
+/** The seed budget of a route with a measured silent cutoff, or undefined (no check, like Cursor CLI). */
+export function measuredContextBudget(cursorModelId: string): number | undefined {
+  const limit = CURSOR_EFFECTIVE_CONTEXT[cursorModelId]
+  return limit === undefined ? undefined : Math.floor(limit * MEASURED_CONTEXT_SHARE)
+}
 
-/**
- * Cursor counts about two characters per token of a coding session's context
- * (median 2.1, 1st percentile 1.73, lowest 1.45 over 18,514 context
- * breakdowns), half of what `estimateTokens` assumes. A replay is sized at the
- * 1st percentile, so even the densest session seen fits the window.
- */
-export const REPLAY_CHARS_PER_TOKEN = 1.75
-
-/** Tokens a Run without a checkpoint may fill with its replay, of the target context `limit`. */
-export function replayContextBudget(input: {
-  modelInfo: ModelInfo | undefined
-  cursorModelId: string
-  maxMode: boolean
-  /** Resolved variant tuple; its `context` is the Run's window when present. */
-  parameters?: ModelParameterValue[]
-}): { limit: number; budget: number } {
-  const documented = getDocumentedCursorModelContext(input.cursorModelId)
-  // Max mode does not imply the model's largest tier: Opus 300k Fast is a
-  // max-mode variant with a 300k window.
-  const variantContext = parseCursorContextLimit(
-    input.parameters?.find((parameter) => parameter.id === "context")?.value,
-  )
-  const limit = variantContext ?? (input.maxMode
-    ? (input.modelInfo?.maxContextForMaxMode ?? documented?.maxContextForMaxMode ?? 1_000_000)
-    : (input.modelInfo?.maxContext ?? documented?.maxContext ?? 200_000))
-  return { limit, budget: Math.floor(limit * FOREIGN_HISTORY_REBASE_CONTEXT_SHARE) }
+function seedTokens(history: readonly SeedHistoryMessage[], extraChars: number): number {
+  return estimateTokens(history.reduce((sum, message) => sum + message.content.length, 0) + extraChars)
 }
 
 /**
- * A Run without a checkpoint replays the host history. When that cannot fit
- * even with its oldest tool inputs and results shortened, fail before opening
- * a Run with an error hosts classify as context overflow (HTTP 413 + "prompt
- * is too long"), so the host compacts and retries. Cursor does not reject an
- * oversized message but cuts it, so a compaction Run would summarize without
- * its history or instructions. It fails as a payload-too-large rejection
- * instead (HTTP 413 without an overflow phrase), which OpenCode 2 answers by
- * resending the history as a shortened transcript before it drops any of it.
+ * Cursor CLI sends history without a size check and Cursor's harness
+ * summarizes what does not fit. A route measured to drop older input silently
+ * instead (`src/effective-context-data.ts`) would lose the oldest turns
+ * without notice, so a seed over its budget fails before opening a Run with
+ * the error hosts classify as context overflow (HTTP 413 + "prompt is too
+ * long"), and the host compacts. Other models are not checked.
  */
-export function assertForeignHistoryRebaseFits(input: {
-  modelInfo: ModelInfo | undefined
+export function assertMeasuredContextFits(input: {
   cursorModelId: string
-  maxMode: boolean
-  /** Resolved variant tuple; its `context` is the Run's window when present. */
-  parameters?: ModelParameterValue[]
-  history: SeedHistoryMessage[]
+  history: readonly SeedHistoryMessage[]
   systemPrompt: string | undefined
   userText: string
-  isCompaction?: boolean
 }): void {
-  const { limit, budget } = replayContextBudget(input)
-  // `system` entries are the system prompt itself, which is counted once below.
-  const chars = seedHistoryChars(input.history)
-    + (input.systemPrompt?.length ?? 0)
-    + input.userText.length
-  const tokens = Math.ceil(chars / REPLAY_CHARS_PER_TOKEN)
+  const budget = measuredContextBudget(input.cursorModelId)
+  if (budget === undefined) return
+  const tokens = seedTokens(input.history, (input.systemPrompt?.length ?? 0) + input.userText.length)
   if (tokens <= budget) return
-  trace(
-    `${input.isCompaction ? "compaction request" : "foreign-history rebase"} too large: ` +
-      `model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} limit=${limit} → ` +
-      `${input.isCompaction ? "requesting a smaller compaction request" : "requesting host compaction"}`,
-  )
+  trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
+    "→ requesting host compaction")
   throw new APICallError({
-    message: input.isCompaction
-      ? `request too large: this compaction request needs ~${tokens} tokens, over ${budget} of the ` +
-        `${limit}-token Cursor window`
-      : `prompt is too long: rebasing this session onto Cursor needs ~${tokens} tokens, ` +
-        `over ${budget} of the ${limit}-token context`,
+    message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+      `over the ${budget} its route reliably keeps`,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: 413,
     isRetryable: false,
   })
+}
+
+/**
+ * The history-import turn of a compaction cannot refuse on size: compaction is
+ * what has to shrink. On a route with a measured cutoff it keeps the newest
+ * messages that fit and says, like Cursor's summarizer, how many it left out,
+ * so the loss is explicit instead of silent.
+ */
+export function trimHistoryToMeasuredContext(
+  cursorModelId: string,
+  history: readonly SeedHistoryMessage[],
+  extraChars: number,
+): SeedHistoryMessage[] {
+  const budget = measuredContextBudget(cursorModelId)
+  if (budget === undefined || seedTokens(history, extraChars) <= budget) return [...history]
+  const kept: SeedHistoryMessage[] = []
+  let chars = extraChars
+  for (let index = history.length - 1; index >= 0; index--) {
+    const message = history[index]!
+    if (estimateTokens(chars + message.content.length) > budget) break
+    kept.unshift(message)
+    chars += message.content.length
+  }
+  const omitted = history.length - kept.length
+  trace(`history import trimmed to measured context: model=${cursorModelId} omitted=${omitted} kept=${kept.length}`)
+  return [
+    { role: "user", content: `[${omitted} earlier message(s) omitted: over ${cursorModelId}'s measured context]` },
+    ...kept,
+  ]
 }
 
 /** OpenCode session id header, if present. */
@@ -10059,12 +10452,11 @@ export async function refreshHeldSessionToolCatalog(
   const sessionKey = session.openCodeSessionId
   const previousAdvertised = session.toolCatalog?.length ?? 0
   const incomingTools = extractTools(callOptions)
-  const isCompaction = isCompactionCall(callOptions, sessionKey)
   const toolState = await resolveTurnToolState({
     sessionKey,
     incomingTools,
     toolChoice: callOptions.toolChoice,
-    isCompaction,
+    isCompaction: false,
     abortSignal: callOptions.abortSignal,
   })
   // A standalone caller has no host session key for the process catalog cache.
@@ -10308,18 +10700,19 @@ export async function resolveTurnToolState(input: {
 
 export function resolveTurnConversationReset(input: {
   sessionKey?: string
-  isCompaction: boolean
+  /** The provider's history-import turn always starts a fresh conversation. */
+  historyImport?: boolean
   historyRewrite?: boolean
   /** @deprecated Ignored — prompt identity never remints. Kept for call-site compat. */
   promptIdentity?: PromptIdentity
 }): {
   reset: boolean
-  reason?: "compaction" | "post-compaction-rebase" | "history-rewrite"
+  reason?: "history-import" | "post-compaction-rebase" | "history-rewrite"
 } {
-  const { sessionKey, isCompaction } = input
-  if (isCompaction) {
-    if (sessionKey) rememberPostCompactionRebase(sessionKey)
-    return { reset: true, reason: "compaction" }
+  const { sessionKey } = input
+  if (input.historyImport) {
+    if (sessionKey) postCompactionRebaseBySession.delete(sessionKey)
+    return { reset: true, reason: "history-import" }
   }
   if (input.historyRewrite) {
     if (sessionKey) postCompactionRebaseBySession.delete(sessionKey)
@@ -10342,9 +10735,11 @@ export function resolveTurnConversationReset(input: {
 }
 
 export function resetTurnStateForTests(): void {
+  summarizeReadIdleMsForTests = undefined
   resetRetryBudgetsForTests()
   toolCatalogBySession.clear()
   postCompactionRebaseBySession.clear()
+  answeredSummaryBySession.clear()
   promptIdentityBySession.clear()
   mirroredTodosBySession.clear()
   resetHeldHistoryImagesForTests()

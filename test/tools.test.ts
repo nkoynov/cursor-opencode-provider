@@ -3469,7 +3469,7 @@ describe("exec safety net (unmapped variants)", () => {
       [51, "pi_ls_result"],
     ] as const
 
-    expect(cases.map(([requestField, resultField]) => {
+    expect(cases.map(([requestField]) => {
       const payload = asmWithExec(requestField)
       const decoded = decodeMessage<any>("AgentServerMessage", payload)
       const parsed = parseExecServerMessage(decoded.exec_server_message)

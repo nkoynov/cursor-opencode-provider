@@ -1798,7 +1798,7 @@ describe("review publication", () => {
       expect(body.body).not.toMatch(/PRRT_/)
       expect(body.comments.every((comment) => !comment.body.includes("GitHub actions after approval (replies remain proposals):") && !/PRRT_/.test(comment.body))).toBe(true)
       expect(callsOf(state)).toEqual([])
-      const again = renderReview(source, path.join(directory, "second.json"), env)
+      renderReview(source, path.join(directory, "second.json"), env)
       expect(fs.readFileSync(payload, "utf8")).toBe(fs.readFileSync(path.join(directory, "second.json"), "utf8"))
       expect(run(["stamp", payload], env).status).toBe(0)
       const shown = run(["show", payload], env)
@@ -3084,8 +3084,9 @@ print(json.dumps({"body":body,"comments":comments}))
     } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
   })
 
-  it("refuses a changed body, changed author, missing target or wrong state without creating another post", () => {
-    for (const change of ["body", "author", "missing", "state", "unstamped"]) {
+  it.each(["body", "author", "missing", "state", "unstamped"])(
+    "refuses an invalid update target (%s) without creating another post",
+    (change) => {
       const f = fixture()
       try {
         const review = { ...f.original }
@@ -3098,11 +3099,12 @@ print(json.dumps({"body":body,"comments":comments}))
         expect(postsOf(f.state)).toBe(0)
         expect(puts(f.state)).toBe(0)
       } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
-    }
-  })
+    },
+  )
 
-  it("pins the update target in the approved bytes and rechecks the remote body immediately before sending", () => {
-    for (const mode of ["target", "head", "denial", "concurrent"]) {
+  it.each(["target", "head", "denial", "concurrent"])(
+    "pins the approved update target and refuses changes before sending (%s)",
+    (mode) => {
       const f = fixture()
       try {
         if (mode === "target") {
@@ -3118,8 +3120,8 @@ print(json.dumps({"body":body,"comments":comments}))
         expect(postsOf(f.state)).toBe(0)
         expect(puts(f.state)).toBe(0)
       } finally { fs.rmSync(f.directory, { recursive: true, force: true }) }
-    }
-  })
+    },
+  )
 
   it("recovers a delivered update whose response was lost without sending it again", () => {
     const f = fixture()
@@ -3715,7 +3717,7 @@ describe("review thread resolution", () => {
   it("requires both a matching mutation receipt and resolved readback", () => {
     for (const flag of ["GH_RESOLVE_WRONG_RECEIPT", "GH_RESOLVE_NOT_APPLIED"]) {
       const fixture = freshReview("review-resolution-receipt-")
-      const { directory, payload, approval, state } = fixture
+      const { directory, payload, approval } = fixture
       try {
         const { env } = resolutionDraft(fixture)
         expect(approve(payload, approval, env).status).toBe(0)

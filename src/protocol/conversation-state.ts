@@ -17,7 +17,14 @@ import {
   setFrozenRequestContext,
   transferFrozenRequestContext,
 } from "../context/frozen.js"
-import { attachContextEpoch, detachContextEpoch, type ContextEpoch } from "../context/epoch.js"
+import {
+  attachContextEpoch,
+  clearContextEpoch,
+  detachContextEpoch,
+  isProvisionalContextEpoch,
+  markProvisionalContextEpoch,
+  type ContextEpoch,
+} from "../context/epoch.js"
 import {
   boundConversationId,
   isActiveConversationBinding,
@@ -319,6 +326,7 @@ export async function hydrateConversationState(
   restoreConversationBlobs(persisted.conversationId, persisted.blobs)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
+  if (persisted.provisionalBaseline) markProvisionalContextEpoch(persisted.conversationId)
   const provenance = persisted.turnProvenance ? parseTurnProvenance(persisted.turnProvenance) : undefined
   if (provenance?.conversationId === persisted.conversationId) restoreTurnProvenance(sessionKey, provenance)
   restoreHeldHistoryImages(sessionKey, persisted.conversationId, {
@@ -435,6 +443,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
     planOperations: serializePlanOperations(input.sessionKey),
     ...(heldImages ? { sentImageHashes: heldImages.hashes, sentImagesCheckpoint: heldImages.checkpoint } : {}),
     ...(sessionEditsDenySent(input.conversationId) ? { sessionEditsDenySent: true } : {}),
+    ...(isProvisionalContextEpoch(input.conversationId) ? { provisionalBaseline: true } : {}),
     ...(provenance?.conversationId === input.conversationId
       ? { turnProvenance: serializeTurnProvenance(provenance) }
       : {}),
@@ -512,7 +521,9 @@ export function rekeyConversation(
   checkpointEpoch?: ContextEpoch | null,
 ): string {
   const toId = crypto.randomUUID()
+  const restoredProvisional = isProvisionalContextEpoch(fromId)
   const epoch = detachContextEpoch(fromId)
+  clearContextEpoch(fromId)
   transferFrozenRequestContext(fromId, toId)
   if (checkpoint?.length) {
     restoreConversationBlobs(toId, snapshotConversationBlobs(fromId))
@@ -526,6 +537,7 @@ export function rekeyConversation(
     // The checkpoint already holds the system context; keep its rule instead of reasserting it.
     const kept = checkpointEpoch === undefined ? epoch : checkpointEpoch
     if (kept) attachContextEpoch(toId, kept)
+    else if (!epoch && restoredProvisional && checkpointEpoch === undefined) markProvisionalContextEpoch(toId)
   }
   clearCheckpoint(fromId)
   clearConversationBlobs(fromId)

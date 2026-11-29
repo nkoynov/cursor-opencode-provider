@@ -163,13 +163,10 @@ describe("the user turn of a fresh Run", () => {
   }
 
   const userText = (run: any): string => run.action.user_message_action.user_message.text
-  /** A Run without a checkpoint opens its user message with the replayed history. */
+  /** A Run without a checkpoint carries the replayed history as earlier user turns. */
   const splitTranscript = (run: any): { transcript: string; live: string } => {
-    const text = userText(run)
-    const end = text.indexOf("</conversation_history>")
-    if (end === -1) return { transcript: "", live: text }
-    const close = end + "</conversation_history>".length
-    return { transcript: text.slice(0, close), live: text.slice(close).replace(/^\n\n/, "") }
+    const parts = (run.action.user_message_action.prepend_user_messages ?? []) as Array<{ text: string }>
+    return { transcript: parts.map((part) => part.text).join("\n\n"), live: userText(run) }
   }
   const occurrences = (text: string, part: string) => text.split(part).length - 1
   const answeredEarly = (sessionKey: string, text: string) => recordEarlySteer({
@@ -226,7 +223,6 @@ describe("the user turn of a fresh Run", () => {
     expect(transcript).toContain("<assistant>\nHi.\n</assistant>")
     expect(transcript).not.toContain(QUESTION)
     expect(transcript).not.toContain("task_result")
-    expect(transcript).not.toContain("no reply")
   })
 
   /** Two reads whose results are `earlyChars` and `laterChars` long, then the user's question. */
@@ -248,14 +244,11 @@ describe("the user turn of a fresh Run", () => {
     expect(transcript).not.toContain("left out of this replay")
   })
 
-  it("shortens only the oldest tool result when the replay would exceed the context budget", async () => {
-    // cursor-test has the 200K default context, so the replay may take 80% of it: ~280K characters.
-    const { transcript } = splitTranscript(await step(newSession({ bound: true }), readsPrompt(200_000, 150_000)))
-    expect(transcript).toContain("a-start")
-    expect(transcript).not.toContain("a-end")
-    expect(transcript).toContain("more characters left out of this replay to fit the context window]")
+  it("replays the whole history past the window of a model without a measured cutoff", async () => {
+    // cursor-test has the 200K default context; Cursor summarizes earlier turns that do not fit.
+    const { transcript } = splitTranscript(await step(newSession({ bound: true }), readsPrompt(400_000, 400_000)))
+    expect(transcript).toContain("a-end")
     expect(transcript).toContain("b-end")
-    expect(transcript.length).toBeLessThan(280_000)
   })
 
   it("leaves a call without tools, such as a title, to its own last message", async () => {

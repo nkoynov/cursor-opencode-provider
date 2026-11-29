@@ -28,6 +28,7 @@ import {
   settleRunSavesForTests,
 } from "../src/language-model.js"
 import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/protocol/host-notes.js"
+import { seedText } from "./seed-text.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { peekConversationId, resetConversationBindingsForTests, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
@@ -373,7 +374,7 @@ describe("seeded Runs through a full provider Run", () => {
     } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
   })
 
-  it("rebuilds a closed Run with the history in the user text and the system-instructions rule intact", async () => {
+  it("rebuilds a closed Run with the history in earlier user turns and the system-instructions rule intact", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-seed-run-"))
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
@@ -404,9 +405,11 @@ describe("seeded Runs through a full provider Run", () => {
       const request = runs[1]!.received.find((message) => message.run_request)!.run_request
       const state = decodeMessage<Record<string, any>>("ConversationStateStructure", request.conversation_state)
       expect(state.root_prompt_messages_json ?? []).toEqual([])
-      const text = request.action.user_message_action.user_message.text as string
-      expect(text).toStartWith("<conversation_history>\n")
-      expect(text).toContain("<user>\nRead probe.txt.\n</user>\n\n<assistant>\n[called read] ")
+      const action = request.action.user_message_action
+      expect(action.user_message.text).toStartWith("Continue the interrupted turn")
+      const text = seedText(action)
+      expect(text).toStartWith("[Earlier conversation, part 1 of 3]\n<conversation_history>\n<user>\nRead probe.txt.\n</user>")
+      expect(text).toContain("<assistant>\n[called read] ")
       expect(text).toContain("<user>\nOpenCode host observation ")
       expect(text).toContain("alpha\n</user>\n</conversation_history>\n\nContinue the interrupted turn")
       const rules = request.action.user_message_action.request_context.rules as Array<{ content: string }>
@@ -741,7 +744,19 @@ describe("history images through a full provider Run", () => {
 
   it("sends every image again after a compaction", () => withRoot(async (root) => {
     const sessionKey = "ses_images_compaction"
-    onRun = (run, message) => { if (message.run_request) endTurnOn(run, checkpoint(runs.indexOf(run) + 1)) }
+    onRun = (run, message) => {
+      if (!message.run_request) return
+      if (message.run_request.action.summarize_action) {
+        // Cursor's answer to summarize_action (live 2026-11-28): summary, checkpoint, empty turn_ended.
+        run.send({ interaction_update: { summary_started: {} } })
+        run.send({ interaction_update: { summary: { summary: "Summary: a screenshot." } } })
+        run.send({ interaction_update: { summary_completed: {} } })
+        run.send({ conversation_checkpoint_update: checkpoint(40) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        return
+      }
+      endTurnOn(run, checkpoint(runs.indexOf(run) + 1))
+    }
     const turn1: Prompt = [user("Here is the screenshot.", IMAGE_A)]
     await collect(model(root), turn1, sessionKey)
     const { stream } = await model(root).doStream({
@@ -751,11 +766,20 @@ describe("history images through a full provider Run", () => {
       headers: { "x-opencode-session-id": sessionKey },
     } as LanguageModelV3CallOptions)
     for (const reader = stream.getReader(); !(await reader.read()).done;);
-    await collect(model(root), [...turn1, assistant("Done."), user("Summary: a screenshot."), user("Next question.")], sessionKey)
+    // OpenCode 1.x after a compaction: the kept tail, its compaction request, the
+    // summary as the latest assistant message, then the next user message.
+    await collect(model(root), [
+      ...turn1, assistant("Done."), user("Summarize the conversation."), assistant("Summary: a screenshot."), user("Next question."),
+    ], sessionKey)
 
-    expect(sentCheckpoint(1)).toBeUndefined()
-    expect(sentImages(1)).toEqual([IMAGE_A])
-    expect(sentCheckpoint(2)).toBeUndefined()
+    // The compaction summarized the live conversation in place, on its checkpoint.
+    expect(request(1).action.summarize_action).toEqual({})
+    expect(request(1).conversation_id).toBe(request(0).conversation_id)
+    expect(sentCheckpoint(1)).toEqual(checkpoint(1))
+    // The next turn continues on the summary's checkpoint and sends the image again:
+    // a summarized image is no longer in Cursor's context.
+    expect(request(2).conversation_id).toBe(request(0).conversation_id)
+    expect(sentCheckpoint(2)).toEqual(checkpoint(40))
     expect(sentImages(2)).toEqual([IMAGE_A])
   }), 30_000)
 
@@ -886,79 +910,6 @@ describe("history images through a full provider Run", () => {
     expect(Buffer.from(result.exec_client_message.read_result.success.data).toString("base64")).toBe(IMAGE_B)
     expect(contextOf(third)).toMatchObject(heldAfterMedia)
   }), 30_000)
-})
-
-describe("compaction Runs through a full provider Run", () => {
-  const SUMMARY_PROMPT = "Summarize only what the user and the assistant said. Use the template headings."
-  const NUDGE = "The previous response did not fill in the required summary template."
-
-  async function compact(model: ReturnType<ReturnType<typeof createCursor>["languageModel"]>, prompt: Prompt, sessionKey: string) {
-    const { stream } = await model.doStream({
-      prompt,
-      tools: [],
-      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true } },
-      headers: { "x-opencode-session-id": sessionKey },
-    } as LanguageModelV3CallOptions)
-    const parts: LanguageModelV3StreamPart[] = []
-    const reader = stream.getReader()
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      parts.push(value)
-    }
-    return parts
-  }
-
-  const history = (output: string): Prompt => [
-    { role: "system", content: "Host system prompt." },
-    { role: "user", content: [{ type: "text", text: "Read probe.txt." }] },
-    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_read", toolName: "read", input: { filePath: "probe.txt" } }] },
-    { role: "tool", content: [{ type: "tool-result", toolCallId: "call_read", toolName: "read", output: { type: "text", value: output } }] },
-    { role: "assistant", content: [{ type: "text", text: "Read it." }] },
-  ] as Prompt
-
-  it("rejects a compaction request over the window as too large before opening a Run, the nudge included", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-compaction-size-"))
-    cacheHttp2SessionForTests(ORIGIN, client)
-    try {
-      const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
-      onRun = (run, message) => {
-        if (message.run_request) endTurn(run, "Done.")
-      }
-      const prompted: Prompt = [...history("x".repeat(400_000)), { role: "user", content: [{ type: "text", text: SUMMARY_PROMPT }] }]
-      for (const prompt of [prompted, [...prompted, { role: "user", content: [{ type: "text", text: NUDGE }] }] as Prompt]) {
-        const error = await compact(model, prompt, "ses_compaction_too_large").then(() => undefined, (thrown: unknown) => thrown)
-        expect(APICallError.isInstance(error)).toBe(true)
-        expect((error as APICallError).statusCode).toBe(413)
-        expect((error as APICallError).message).toStartWith("request too large: this compaction request needs ~")
-        expect((error as APICallError).message).not.toMatch(/prompt is too long/i)
-      }
-      expect(runs).toHaveLength(0)
-    } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
-  }, 30_000)
-
-  it("sends a compaction request that fits, with the history and the summary prompt last", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-compaction-fits-"))
-    cacheHttp2SessionForTests(ORIGIN, client)
-    try {
-      const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
-      onRun = (run, message) => {
-        if (message.run_request) endTurn(run, "## Objective\nRead probe.txt.")
-      }
-      const transcript = `[user] Read probe.txt.\n[assistant] read probe.txt\n[tool] ${"x".repeat(1_250)}`
-      const parts = await compact(model, [
-        { role: "system", content: "Host system prompt." },
-        { role: "user", content: [{ type: "text", text: transcript }] },
-        { role: "user", content: [{ type: "text", text: SUMMARY_PROMPT }] },
-      ], "ses_compaction_fits")
-      expect(textOf(parts)).toBe("## Objective\nRead probe.txt.")
-      expect(runs).toHaveLength(1)
-      const text = runs[0]!.received.find((message) => message.run_request)!.run_request
-        .action.user_message_action.user_message.text as string
-      expect(text).toContain(transcript)
-      expect(text).toEndWith(SUMMARY_PROMPT)
-    } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
-  }, 30_000)
 })
 
 describe("host notes through a full provider Run", () => {
@@ -1278,10 +1229,11 @@ describe("host notes through a full provider Run", () => {
       const previous = runs[0]!.received[0]!.run_request
       const request = runs[1]!.received[0]!.run_request
       expect(request.conversation_id).not.toBe(previous.conversation_id)
-      const text = request.action.user_message_action.user_message.text as string
+      const text = seedText(request.action.user_message_action)
       expect(text).toContain("already-read")
       expect(text).toContain("OpenCode host observation")
       expect(text).toEndWith("Summarize the completed read; do not read it again.")
+      expect(request.action.user_message_action.user_message.text).toBe("Summarize the completed read; do not read it again.")
       // A tool-less lifecycle Run remains ephemeral and cannot rotate the
       // owning conversation's binding merely because preparation was busy.
       if (!toolsEnabled) expect(peekConversationId(sessionKey)).toBe(previous.conversation_id)
@@ -1343,39 +1295,10 @@ describe("host notes through a full provider Run", () => {
         { role: "assistant", content: [{ type: "text", text: "It says alpha." }] },
         { role: "user", content: [{ type: "text", text: "Which build tool?" }] },
       ] as Prompt, sessionKey)
-      const text = runs[0]!.received.find((message) => message.run_request)!.run_request.action.user_message_action.user_message.text as string
-      expect(text).toStartWith("<conversation_history>\n")
+      const text = seedText(runs[0]!.received.find((message) => message.run_request)!.run_request.action.user_message_action)
+      expect(text).toStartWith("[Earlier conversation, part 1 of ")
       expect(text.split("Use bazel.")).toHaveLength(2)
       expect(text).not.toContain("<system_reminder>")
-    } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
-  }, 30_000)
-
-  it("still sends a deferred read instruction when the replay budget cuts the result that carried it", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-replay-cut-"))
-    cacheHttp2SessionForTests(ORIGIN, client)
-    try {
-      const sessionKey = `ses_replay_cut_${Date.now()}`
-      const instruction = `Instructions from: ${path.join(root, "pkg", "AGENTS.md")}\nUse bazel.`
-      restorePersistedHostNotes(sessionKey, encodePersistedHostNotes([instruction]))
-      const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
-      onRun = (run, message) => {
-        if (message.run_request) endTurn(run, "Use bazel.")
-      }
-      const callId = "call_cut_read"
-      await collect(model, [
-        { role: "system", content: "Host system prompt." },
-        { role: "user", content: [{ type: "text", text: "Read pkg/big.txt." }] },
-        { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "read", input: { filePath: "pkg/big.txt" } }] },
-        { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "read", output: {
-          type: "text", value: `<path>pkg/big.txt</path>\n<content>\n${"x".repeat(2_500_000)}\n</content>\n<system-reminder>\n${instruction}\n</system-reminder>`,
-        } }] },
-        { role: "assistant", content: [{ type: "text", text: "It is long." }] },
-        { role: "user", content: [{ type: "text", text: "Which build tool?" }] },
-      ] as Prompt, sessionKey)
-      const text = runs[0]!.received.find((message) => message.run_request)!.run_request.action.user_message_action.user_message.text as string
-      expect(text).toContain("more characters left out of this replay")
-      expect(text.split("Use bazel.")).toHaveLength(2)
-      expect(text).toContain("<system_reminder>")
     } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
   }, 30_000)
 
@@ -1667,7 +1590,7 @@ describe("host notes through a full provider Run", () => {
       ] as Prompt, sessionKey)
       expect(runs).toHaveLength(2)
       const request = runs[1]!.received[0]!.run_request
-      expect((request.action.user_message_action.user_message.text as string).split("BAZEL-77").length - 1).toBe(1)
+      expect(seedText(request.action.user_message_action).split("BAZEL-77").length - 1).toBe(1)
     } finally {
       sessionManager.dispose()
       await settleRunSavesForTests()

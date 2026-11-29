@@ -247,11 +247,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Forward the host system prompt plus provider guidance as one `global`
   system-instructions rule. Never read instruction/skill bodies yourself,
   seed `root_prompt_messages_json`, or use `system_prompt_override` as a carrier.
-  History for an uncheckpointed Run goes in `seedHistoryUserText`.
-- Fork: that `<conversation_history>` transcript keeps every tool call input
-  and result whole; only past 80% of the context are the oldest shortened, with
-  a note in place, and a seed that still does not fit fails with 413 so the host
-  compacts. Size replays at 1.75 characters per token (`REPLAY_CHARS_PER_TOKEN`).
+  History for an uncheckpointed Run goes in `seedHistoryParts`.
+- Fork: that history keeps every tool call input and result whole. Only a route
+  with a measured cutoff checks its size (`assertMeasuredContextFits`).
 - Fork: a zero-tool Run (title, plugin `generate`) opens its user turn with that
   prompt as the task and the host message as `<input>`; as a rule alone it
   loses to Cursor's agent prompt.
@@ -259,6 +257,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved
   baseline after restart. Deduplicate concurrent builds and reuse equal bytes.
+  One exception: a compaction's history-import Run carries the compaction
+  call's prompt, so its baseline is provisional (snapshot field 23) and the
+  conversation's first ordinary Run replaces it once, with no update.
 - Rediscover tools, subagents and plugin metadata, then retain epoch order and
   append new ids. Advertisement is separate from current execution permission:
   a shrinking nonempty catalog keeps frozen advertisement but restricts exec;

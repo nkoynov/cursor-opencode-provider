@@ -28,6 +28,11 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Observe races while active.** Completed-file checks missed transient growth;
   a shell trace disproved a lost-TERM diagnosis. Stress the producer and inspect
   its actual wait/state transitions (`test/terminal-runner.test.ts`).
+- **A provider completion trace can precede durable host state.** The compaction
+  eval could stop OpenCode before it stored the summary, or read the previous
+  summary after a failed second compaction. Pin the host session, require a new
+  compaction row, and check the summary's identifiers apart from later replies
+  (`test/compaction-eval-score.test.ts`).
 
 ## Boundaries and tool contracts
 
@@ -606,8 +611,32 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/frozen-request-context.test.ts`).
 - **Hold an epoch without freezing capability truth.** Equal name sets retain
   descriptors/order; new names append. Permission is independently current.
-  Compaction rotates state but transfers workspace context
+  A reminted conversation (history import, rebase) transfers workspace context
   (`test/context-epoch.test.ts`, `test/prompt-history.test.ts`).
+- **Freeze a baseline only from the conversation's own sources.** A compaction's
+  import Run froze the compaction agent's prompt (1.x: none), and the next turn
+  resent the agent's ~44k-char prompt as an update in Cursor's `conversation`
+  category, where a later summary could drop it. That baseline is provisional
+  and the first ordinary Run replaces it; Cursor follows a replaced rule on a
+  resumed checkpoint (`test/native-compaction.test.ts`, import baseline).
+- **Never put history inside the request.** When a seed overflows the window,
+  Cursor's harness summarizes the live user message, request included, and the
+  model answers something else (#203: OpenCode's "did not match the required
+  template"). Earlier turns (`prepend_user_messages`, at most 5: Cursor keeps the
+  last 5 silently) are summarized while the request is kept. Compaction is
+  Cursor's `summarize_action`, not a remint plus seed. `conversation_history`
+  is ignored by Cursor's cloud. Verify protocol claims live: the CLI's own
+  import path looked right in source and did nothing on the wire
+  (`test/native-compaction.test.ts`, `test/compaction-run.test.ts`).
+- **Read the host's next request before designing what continues.** A fork
+  summary assumed the held Run would go on after a mid-turn compaction; both
+  hosts open the next request as a new user turn (1.x a synthetic "Continue",
+  2.4 a `<conversation-checkpoint>` user message), so every compaction ran two
+  summaries and resent OpenCode's copy to Cursor. Trace the host's
+  post-compaction prompt in its source, and where Cursor CLI refuses a primitive
+  while busy (`/fork`), do not use it mid-turn. A direct hook call into the
+  model also skips what the host's route adds (variant settings)
+  (`test/native-compaction.test.ts`, `test/plugin-opencode2.test.ts`).
 - **Do not seed Cursor's rendered root prompt.** Client entries suppressed rules
   and subagents. Rebuilt history belongs in the user transcript; host instructions
   need the typed `global` rule, not a seeded system message, untyped rule or
@@ -830,6 +859,9 @@ These are failure lessons shared by both hosts, not a replacement for
   for a text-only model without an error. Advertise images only from the live
   probe record (`generate:images`), never Cursor's flag or a hardcoded guess
   (`test/image-input-probe.test.ts`, `test/model-selection-review.test.ts`).
+  Kimi K3 later transcribed the probe after previously dropping images. Retest
+  a specific wire id when backend behavior changes. A client forwarding images
+  unconditionally does not establish that an untested model can read them.
   When a first probe fails only on transient capacity (`capacity_limit`) and
   blocks the release gate, models.dev may seed the record for that wire id if
   its matching entry has `attachment: true` and `modalities.input` includes

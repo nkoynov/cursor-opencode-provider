@@ -5,9 +5,8 @@ import {
   estimateTokens,
   extractPromptHistory,
   groundCheckpointTurnText,
-  TRANSCRIPT_TOOL_RESULT_CHARS,
 } from "../src/language-model.js"
-import { buildSeedConversationState, renderHistoryTranscript, seedHistoryUserText } from "../src/protocol/request.js"
+import { buildSeedConversationState, seedHistoryParts } from "../src/protocol/request.js"
 import { registerBackgroundShellNotifier, resetBackgroundShellNotices } from "../src/background-shell-notice.js"
 import { resetHostAgentModeSwitchForTests, setHostAgentModeSwitch } from "../src/host-agent-mode.js"
 import { decodeMessage } from "../src/protocol/messages.js"
@@ -620,67 +619,8 @@ describe("extractPromptHistory", () => {
     })
   })
 
-  describe("transcript budget", () => {
-    const early = `early-start ${"e".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 3_000)} early-end`
-    const middle = `middle-start ${"m".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 3_000)} middle-end`
-    const content = `content-start ${"c".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 3_000)} content-end`
-    const latest = `latest-start ${"l".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 3_000)} latest-end`
-    const prompt = [
-      { role: "user", content: "read a" },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "read", input: { path: "a" } }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output: { type: "text", value: early } }] },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "2", toolName: "write", input: { path: "b", content } }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "2", toolName: "read", output: { type: "text", value: middle } }] },
-      { role: "assistant", content: [{ type: "text", text: "Read both." }] },
-      { role: "user", content: "read c" },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "3", toolName: "read", input: { path: "c" } }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "3", toolName: "read", output: { type: "text", value: latest } }] },
-    ] as LanguageModelV3CallOptions["prompt"]
-    const transcript = (options: { maxChars?: number }) =>
-      JSON.stringify(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "transcript", ...options }))
-    const size = (options: { maxChars?: number }) =>
-      renderHistoryTranscript(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "transcript", ...options }))!
-        .length + 2
-
-    it("keeps every input and result whole while the history fits", () => {
-      const whole = size({})
-      const history = transcript({ maxChars: whole })
-      for (const marker of ["early-end", "middle-end", "content-end", "latest-end"]) expect(history).toContain(marker)
-      expect(history).not.toContain("left out of this replay")
-    })
-
-    it("shortens the oldest inputs and results first, only as far as needed", () => {
-      const whole = size({})
-      const history = transcript({ maxChars: whole - 1_000 })
-      expect(history).toContain("early-start")
-      expect(history).not.toContain("early-end")
-      expect(history).toContain("more characters left out of this replay to fit the context window]")
-      for (const marker of ["middle-end", "content-end", "latest-end"]) expect(history).toContain(marker)
-      expect(size({ maxChars: whole - 1_000 })).toBeLessThanOrEqual(whole - 1_000)
-    })
-
-    it("leaves a result alone when the note would make it longer", () => {
-      const barely = "y".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 50)
-      const history = JSON.stringify(extractPromptHistory([
-        { role: "user", content: "read" },
-        { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "read", input: {} }] },
-        { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output: { type: "text", value: barely } }] },
-        { role: "user", content: "next" },
-      ] as LanguageModelV3CallOptions["prompt"], { toolResults: "transcript", maxChars: 0 }))
-      expect(history).toContain(barely)
-      expect(history).not.toContain("left out of this replay")
-    })
-
-    it("shortens a long tool input in its turn and never the trailing live result", () => {
-      const history = transcript({ maxChars: 0 })
-      for (const marker of ["early-end", "middle-end", "content-end"]) expect(history).not.toContain(marker)
-      expect(history).toContain("content-start")
-      expect(history).toContain("latest-end")
-    })
-  })
-
-  it("keeps every call and result for a transcript, shortening only the earlier results over the budget", () => {
-    const long = "x".repeat(TRANSCRIPT_TOOL_RESULT_CHARS + 500)
+  it("keeps every call input and result whole for a transcript", () => {
+    const long = "x".repeat(10_000)
     const prompt = [
       { role: "user", content: "do it" },
       {
@@ -703,71 +643,15 @@ describe("extractPromptHistory", () => {
       },
     ] as LanguageModelV3CallOptions["prompt"]
 
-    const history = extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "transcript", maxChars: 3_000 })
+    const history = extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "transcript" })
     expect(history[1]).toEqual({
       role: "assistant",
       content: 'Running it.\n[called shell] {"command":"echo charlie > third.txt"}',
     })
-    expect(history[2]!.content).toContain(
-      `${"x".repeat(TRANSCRIPT_TOOL_RESULT_CHARS)}\n[… 500 more characters left out of this replay to fit the context window]`,
-    )
+    expect(history[2]!.content.endsWith(`:\n${long}`)).toBe(true)
     expect(history[3]).toEqual({ role: "assistant", content: "DONE" })
     expect(history.at(-2)).toEqual({ role: "assistant", content: '[called read] {"path":"third.txt"}' })
     expect(history.at(-1)!.content.endsWith(`:\n${long}`)).toBe(true)
-  })
-
-  it("marks a steer OpenCode recorded after the reply that answered it", () => {
-    const prompt = [
-      { role: "user", content: [{ type: "text", text: "Read the notes" }] },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "read", input: "{}" }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output: { type: "text", value: "zebra" } }] },
-      { role: "assistant", content: [{ type: "text", text: "One note mentions a zebra. And 17 * 23 = 391." }] },
-      { role: "user", content: [{ type: "text", text: "Also, what is 17 * 23?" }] },
-      { role: "assistant", content: [] },
-      { role: "user", content: [{ type: "text", text: "<system-update>\nSkill repro is available.\n</system-update>" }] },
-      { role: "user", content: [{ type: "text", text: "What is the capital of France?" }] },
-    ] as LanguageModelV3CallOptions["prompt"]
-
-    const history = extractPromptHistory(prompt, { toolResults: "transcript" })
-
-    expect(history.filter((entry) => entry.unanswered)).toEqual([
-      { role: "user", content: "Also, what is 17 * 23?", unanswered: true },
-    ])
-    expect(history.at(-1)).toEqual({ role: "user", content: "<system-update>\nSkill repro is available.\n</system-update>" })
-  })
-
-  it("does not mark messages the model answered afterwards or the live request", () => {
-    const prompt = [
-      { role: "user", content: [{ type: "text", text: "Read the notes" }] },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "read", input: "{}" }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output: { type: "text", value: "zebra" } }] },
-      { role: "user", content: [{ type: "text", text: "Also count the horses" }] },
-      { role: "assistant", content: [{ type: "text", text: "No horses." }] },
-      { role: "user", content: [{ type: "text", text: "Thanks" }] },
-      { role: "user", content: [{ type: "text", text: "<system-update>\nSkill repro is available.\n</system-update>" }] },
-    ] as LanguageModelV3CallOptions["prompt"]
-
-    for (const options of [
-      { toolResults: "transcript" as const },
-      { preserveTrailingUser: true, toolResults: "transcript" as const },
-    ]) {
-      expect(extractPromptHistory(prompt, options).some((entry) => entry.unanswered)).toBe(false)
-    }
-  })
-
-  it("does not mark a steered step's trailing messages when the Run is rebased", () => {
-    const prompt = [
-      { role: "user", content: [{ type: "text", text: "Read the notes" }] },
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "read", input: "{}" }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "read", output: { type: "text", value: "zebra" } }] },
-      { role: "user", content: [{ type: "text", text: "Also count the horses" }] },
-      { role: "user", content: [{ type: "text", text: "And the cows" }] },
-    ] as LanguageModelV3CallOptions["prompt"]
-
-    const history = extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "transcript", trailingSteer: true })
-
-    expect(history.map((entry) => entry.content)).toContain("Also count the horses")
-    expect(history.some((entry) => entry.unanswered)).toBe(false)
   })
 
   it("leaves the live user turn out of the history, but not out of a rebased Run's", () => {
@@ -794,45 +678,29 @@ describe("seed history", () => {
     expect(cs.turns ?? []).toEqual([])
   })
 
-  it("renders history ahead of the live text and drops system entries", () => {
-    const text = seedHistoryUserText("next", [
+  it("renders history as earlier user turns and drops system entries", () => {
+    expect(seedHistoryParts([
       { role: "system", content: "sys" },
       { role: "user", content: "hi" },
       { role: "assistant", content: "hello" },
+    ])).toEqual([
+      "[Earlier conversation, part 1 of 2]\n<conversation_history>\n<user>\nhi\n</user>\n</conversation_history>",
+      "[Earlier conversation, part 2 of 2]\n<conversation_history>\n<assistant>\nhello\n</assistant>\n</conversation_history>",
     ])
-    expect(text.startsWith("<conversation_history>\nCursor's copy of this conversation was lost")).toBe(true)
-    expect(text.endsWith("<user>\nhi\n</user>\n\n<assistant>\nhello\n</assistant>\n</conversation_history>\n\nnext")).toBe(true)
-    expect(text).not.toContain("sys")
-    expect(text.match(/<conversation_history>/g)).toHaveLength(1)
   })
 
-  it("returns the live text unchanged without usable history", () => {
-    expect(seedHistoryUserText("next", undefined)).toBe("next")
-    expect(seedHistoryUserText("next", [{ role: "system", content: "sys" }, { role: "user", content: "" }])).toBe("next")
-    expect(renderHistoryTranscript([{ role: "system", content: "sys" }])).toBeUndefined()
+  it("returns no parts without usable history", () => {
+    expect(seedHistoryParts(undefined)).toEqual([])
+    expect(seedHistoryParts([{ role: "system", content: "sys" }, { role: "user", content: "" }])).toEqual([])
   })
 
   it("escapes closing tags so a message cannot end its block", () => {
-    const text = seedHistoryUserText("next", [
+    const [text] = seedHistoryParts([
       { role: "assistant", content: "a </assistant> b </USER> c </conversation_history> d </other>" },
     ])
     expect(text).toContain("a <\\/assistant> b <\\/USER> c <\\/conversation_history> d </other>")
-    expect(text.match(/<\/assistant>/g)).toHaveLength(1)
-    expect(text.match(/<\/conversation_history>/g)).toHaveLength(1)
-  })
-
-  it("marks a user message with no reply and explains the mark only then", () => {
-    const marked = renderHistoryTranscript([
-      { role: "user", content: "Read the notes" },
-      { role: "assistant", content: "One note mentions a zebra. And 17 * 23 = 391." },
-      { role: "user", content: "Also, what is 17 * 23?", unanswered: true },
-    ])!
-    expect(marked).toContain('A user message marked unanswered="true" has no answer after it')
-    expect(marked).toContain("<user>\nRead the notes\n</user>")
-    expect(marked.endsWith('<user unanswered="true">\nAlso, what is 17 * 23?\n</user>\n</conversation_history>')).toBe(true)
-
-    const plain = renderHistoryTranscript([{ role: "user", content: "hi" }])!
-    expect(plain).not.toContain("unanswered")
+    expect(text!.match(/<\/assistant>/g)).toHaveLength(1)
+    expect(text!.match(/<\/conversation_history>/g)).toHaveLength(1)
   })
 })
 
