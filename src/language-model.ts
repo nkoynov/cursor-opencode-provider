@@ -1658,6 +1658,8 @@ async function runSummarizeAction(input: {
   if (sessionKey) {
     // Summarized images are no longer in Cursor's context; the host's tail resends its own.
     forgetHeldHistoryImages(sessionKey)
+    // Notes a closed Run never acknowledged replace that Run's in-progress save; this snapshot must carry them.
+    releaseHostNoteInjections(sessionKey, "run-closed")
     const identity = promptIdentityBySession.get(sessionKey)
     await persistConversationState(opencodeGlobalCacheDir(), {
       sessionKey,
@@ -1744,7 +1746,11 @@ export async function summarizeForHostCompaction(input: {
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
       endedHeldTurn = prepared !== "none"
-      if (unfinished) supersedeHeld()
+      if (unfinished) {
+        // A held Run that closed while its turn was ended keeps its notes for the next user turn.
+        if (held.closed) appendUndeliveredHostNotes(sessionKey, [...(held.userTurnHostNotes ?? []), ...takeHostNoteInjections(held)])
+        supersedeHeld()
+      }
     }
     const liveId = peekConversationId(sessionKey)
     const checkpoint = getCheckpoint(liveId)
