@@ -1740,8 +1740,12 @@ export async function summarizeForHostCompaction(input: {
       prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
-        sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions),
-        sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions),
+        // A compaction call carries no session permissions (both plugins skip them), so it approves nothing:
+        // the held Run's own state applies, and without evidence a plan or mode approval is refused.
+        sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions) ?? held.sessionEditsDenied,
+        sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions)
+          || held.sessionPermissionsUnavailable === true
+          || sessionEditsDeniedFromCallOptions(callOptions) === undefined,
       })
       trace(`summarize: ended the held turn sessionKey=${sessionKey} outcome=${prepared}`)
       if (prepared === "busy") {
@@ -1777,8 +1781,9 @@ export async function summarizeForHostCompaction(input: {
     // A request whose Run failed before Cursor checkpointed it is in the host history only.
     const lost = peekLostRequest(sessionKey)
     const lostRequest = !!lost && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
-    // A turn stopped for a model switch after host tools ran was rolled back past them.
-    const stoppedTools = (peekModelFallbackStop(sessionKey)?.unrecordedTools.length ?? 0) > 0
+    // A turn stopped for a model switch was rolled back past host tools it ran, or past its own request.
+    const stop = peekModelFallbackStop(sessionKey)
+    const stoppedTools = !!stop && (stop.unrecordedTools.length > 0 || !stop.checkpointHoldsTurn)
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.

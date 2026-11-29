@@ -37,6 +37,7 @@ import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_SESSION_EDITS_DENIED_OPTION,
 } from "../src/shared.js"
 import { billingLedger } from "../src/billing.js"
 import { getActiveCursorMode } from "../src/protocol/switch-mode.js"
@@ -49,6 +50,7 @@ import { announceHostSteer, recordEarlySteer } from "../src/host-steer.js"
 import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-fallback.js"
+import { beginEmittedStep, finishEmittedStep, recordEmittedPart } from "../src/protocol/turn-provenance.js"
 import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -692,6 +694,52 @@ describe("native compaction", () => {
     await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
     await read({ prompt: [user("<system-update>\nTools updated.\n</system-update>")], tools })
     expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("approves no staged plan when a compaction ends the held turn", async () => {
+    const stageTools = [...tools, { type: "function" as const, name: "cursor_plan_stage", description: "Stage the plan", inputSchema: { type: "object", properties: {} } }]
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0) {
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(1) })
+          run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-cursor_plan_stage", args: [], tool_call_id: "stage" } } })
+        } else if (message.exec_client_message) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        }
+        return
+      }
+      answer(run, message)
+    }
+    const first = await read({ prompt: [user("Plan the change")], tools: stageTools,
+      providerOptions: { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan", [CURSOR_SESSION_EDITS_DENIED_OPTION]: true } } })
+    const call = first.find((part) => part.type === "tool-call")
+    expect(call?.type === "tool-call" ? call.toolName : "").toBe("cursor_plan_stage")
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    await compaction([
+      user("Plan the change"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "cursor_plan_stage", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "cursor_plan_stage", output: { type: "text", value: "Approved" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+  })
+
+  it("imports the history over a model-switch stop whose checkpoint lacks the stopped request", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    rememberModelFallbackStop(SESSION, { requestedModel: "composer-2.5", servedModel: "claude-opus-4-8", userText: "Explain it",
+      checkpointHoldsTurn: false, unrecordedTools: [], message: "**Stopped:**" })
+    // The stop text is this provider's latest step, as `stopForModelSwitch` emits it.
+    const liveId = runs[0]!.request.conversation_id
+    beginEmittedStep(SESSION, liveId)
+    recordEmittedPart(SESSION, liveId, { type: "text-delta", delta: "**Stopped:**" })
+    finishEmittedStep(SESSION, liveId)
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Explain it"), assistant("**Stopped:**")],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("Explain it")
   })
 
   it("drops a lost request of another checkpoint when it summarizes in place", async () => {
