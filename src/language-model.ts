@@ -1791,7 +1791,8 @@ export async function summarizeForHostCompaction(input: {
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
       })
-      rememberAnsweredSummary(sessionKey, liveId, summary)
+      // Only OpenCode 2.x replays the summary as a user message; 1.x replays it as this provider's step.
+      if (!input.recordStep) rememberAnsweredSummary(sessionKey, liveId, summary)
       return { summary, mode: "live", conversationId: liveId }
     }
     // The import replaces the conversation the held turn carried its notes in.
@@ -1842,7 +1843,7 @@ export async function summarizeForHostCompaction(input: {
     target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
     ...(input.recordStep ? { recordStepFor: conversationId } : {}),
   })
-  if (sessionKey) rememberAnsweredSummary(sessionKey, conversationId, summary)
+  if (sessionKey && !input.recordStep) rememberAnsweredSummary(sessionKey, conversationId, summary)
   return { summary, mode: "import", conversationId }
 }
 
@@ -3428,12 +3429,15 @@ async function startSession(
     ? liveUserTurn(prompt, answeredSummary ? { omit: (text) => text.includes(answeredSummary) } : undefined)
     : undefined
   // Only the summary copy and host notes: the turn goes on, the notes ride along.
-  const continuesSummary = !!answeredSummary && !prompt.slice(liveTurn?.start ?? prompt.length).some((message) => {
-    if (message.role !== "user" || hostTailNote(message)) return false
-    if (Array.isArray(message.content) && message.content.some((part) => part.type === "file")) return true
-    const text = extractUserText(message as unknown as Record<string, unknown>)
-    return !!text && text !== "." && !text.includes(answeredSummary!)
-  })
+  const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) => message.role === "user" && !hostTailNote(message)) : []
+  const messageText = (message: (typeof prompt)[number]) => extractUserText(message as unknown as Record<string, unknown>)
+  const continuesSummary = !!answeredSummary
+    && turnMessages.some((message) => messageText(message).includes(answeredSummary))
+    && !turnMessages.some((message) => {
+      if (Array.isArray(message.content) && message.content.some((part) => part.type === "file")) return true
+      const text = messageText(message)
+      return !!text && text !== "." && !text.includes(answeredSummary)
+    })
   const summaryContinuation = continuesSummary ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n") : undefined
   // A history import retried after a lost Run is still the import: its request stays the acknowledgement.
   const continuesInterruptedTurn = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun && !isCompaction

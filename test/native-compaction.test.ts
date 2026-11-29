@@ -659,6 +659,41 @@ describe("native compaction", () => {
     expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 
+  it("retries a history-import Run lost after Cursor summarized its oversized seed", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0 && message.run_request) {
+        run.send({ interaction_update: { summary_started: {} } })
+        run.send({ interaction_update: { summary: { summary: "Cursor's own seed summary" } } })
+        run.send({ interaction_update: { summary_completed: {} } })
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "unavailable" } })))
+        return
+      }
+      answer(run, message)
+    }
+    expect(textOf(await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
+
+  it("keeps an OpenCode 1.x request that quotes the summary", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Summarize the conversation.")])
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await read({ prompt: [user("Hello"), assistant("CURSOR SUMMARY"), user("You wrote CURSOR SUMMARY. What comes next?")], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("You wrote CURSOR SUMMARY. What comes next?")
+    expect(text).not.toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
+  it("does not add the continue text to a turn without OpenCode 2's summary copy", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [user("<system-update>\nTools updated.\n</system-update>")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain(COMPACTION_CONTINUE_TEXT)
+  })
+
   it("drops a lost request of another checkpoint when it summarizes in place", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
