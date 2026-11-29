@@ -23,6 +23,7 @@ import {
   detachContextEpoch,
   isProvisionalContextEpoch,
   markProvisionalContextEpoch,
+  replacedRestoredProvisionalBaseline,
   type ContextEpoch,
 } from "../context/epoch.js"
 import {
@@ -537,7 +538,10 @@ export function rekeyConversation(
     // The checkpoint already holds the system context; keep its rule instead of reasserting it.
     const kept = checkpointEpoch === undefined ? epoch : checkpointEpoch
     if (kept) attachContextEpoch(toId, kept)
-    else if (!epoch && restoredProvisional && checkpointEpoch === undefined) markProvisionalContextEpoch(toId)
+    // A first Run that replaced a restored import baseline is undone with its checkpoint: the mark comes back.
+    else if (restoredProvisional || (checkpointEpoch === null && epoch && replacedRestoredProvisionalBaseline(epoch))) {
+      markProvisionalContextEpoch(toId)
+    }
   }
   clearCheckpoint(fromId)
   clearConversationBlobs(fromId)

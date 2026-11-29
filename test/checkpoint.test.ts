@@ -11,6 +11,12 @@ import {
 } from "../src/protocol/checkpoint.js"
 import { parseOccupancyGuard } from "../src/checkpoint-occupancy.js"
 import { rekeyConversation } from "../src/protocol/conversation-state.js"
+import {
+  admitContextEpoch,
+  isProvisionalContextEpoch,
+  markProvisionalContextEpoch,
+  resetContextEpochsForTests,
+} from "../src/context/epoch.js"
 import { recordSessionEditsGuidance, sessionEditsDenySent, sessionEditsGuidance } from "../src/protocol/session-edits.js"
 import { buildRunRequest } from "../src/protocol/request.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -109,6 +115,17 @@ describe("checkpoint token details", () => {
     setCheckpoint("conv-rollback", withTokens(50_000))
     const toId = rekeyConversation("ses_rekey_rollback", "conv-rollback", rollback)
     expect(checkpointTokenDetails(toId, withTokens(0))).toEqual({ usedTokens: 40_000, maxTokens: 256_000 })
+  })
+
+  it("keeps a restored import baseline provisional across a rekey that undoes the first Run", () => {
+    resetContextEpochsForTests()
+    setCheckpoint("conv-imported", withTokens(1_000))
+    markProvisionalContextEpoch("conv-imported")
+    admitContextEpoch({ conversationId: "conv-imported", hasCheckpoint: true, hostSystem: "Build agent.", workspaceRoot: "/w" })
+    expect(isProvisionalContextEpoch("conv-imported")).toBe(false)
+    const toId = rekeyConversation("ses_rekey_provisional", "conv-imported", getCheckpoint("conv-imported"), null)
+    expect(isProvisionalContextEpoch(toId)).toBe(true)
+    expect(isProvisionalContextEpoch("conv-imported")).toBe(false)
   })
 
   it("keeps whether an edit deny was ever sent across a rekey", () => {

@@ -638,7 +638,7 @@ These are failure lessons shared by both hosts, not a replacement for
   model also skips what the host's route adds (variant settings)
   (`test/native-compaction.test.ts`, `test/plugin-opencode2.test.ts`).
 - **Do not seed Cursor's rendered root prompt.** Client entries suppressed rules
-  and subagents. Rebuilt history belongs in the user transcript; host instructions
+  and subagents. Rebuilt history belongs in prepended earlier user turns; host instructions
   need the typed `global` rule, not a seeded system message, untyped rule or
   `system_prompt_override`. Checkpoint category drops expose lost context
   (`test/prompt-history.test.ts`, `src/context/build.ts`).

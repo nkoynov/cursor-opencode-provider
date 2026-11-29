@@ -320,4 +320,19 @@ describe("provisional context epoch (history import)", () => {
     clearContextEpoch(`conv-${MAX_CONTEXT_EPOCHS}`)
     expect(isProvisionalContextEpoch(`conv-${MAX_CONTEXT_EPOCHS}`)).toBe(false)
   })
+
+  it("keeps a restored provisional mark when no Run took the first ordinary request", () => {
+    const id = "conv-restored-unsent"
+    markProvisionalContextEpoch(id)
+    const before = peekContextEpoch(id)
+    const input = { conversationId: id, hasCheckpoint: true, hostSystem: "You are the build agent.", workspaceRoot: "/w",
+      recoveredBaseline: "You summarize." }
+    const admitted = admitContextEpoch(input)
+    expect(isProvisionalContextEpoch(id)).toBe(false)
+    restoreContextEpoch(admitted.epoch, before)
+    expect(isProvisionalContextEpoch(id)).toBe(true)
+    const retry = admitContextEpoch(input)
+    expect(retry.action).toBe("initialize")
+    expect(retry.epoch.baselineSystemPrompt).toContain("You are the build agent.")
+  })
 })

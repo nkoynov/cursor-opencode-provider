@@ -276,11 +276,12 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Fork: `x-opencode-session` is never a session key. OpenCode 2's stateless
   `generate.text` sends only a freshly minted one, so keying on it made that
   no-tool call wait forever for a sibling catalog.
-- Compaction/rebase discards old checkpoints/blobs, transfers stable workspace
-  context/comparison state and admits a new baseline. Direct Cursor model
-  switches keep the conversation. Foreign-provider history rebuilds with every
-  tool result; oversized foreign or completed-result seeds fail before opening
-  with a host-shaped 413 so the host compacts.
+- Compaction summarizes the conversation in place (`summarize_action`); a
+  history import or rebase discards old checkpoints/blobs, transfers stable
+  workspace context/comparison state and admits a new baseline. Direct Cursor
+  model switches keep the conversation. Foreign-provider history rebuilds with
+  every tool result; only a route with a measured cutoff fails an oversized seed
+  before opening with a host-shaped 413 so the host compacts.
 - Persist atomic per-session gzip protobuf snapshots under the native/bridged
   host cache: checkpoint, reachable blobs, baseline, catalogs, provenance, notes,
   lost requests and steer receipts. Keep all blobs if reachability is uncertain.

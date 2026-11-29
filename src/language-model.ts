@@ -1692,21 +1692,31 @@ export async function summarizeForHostCompaction(input: {
   const signal = callOptions.abortSignal
 
   if (sessionKey) {
-    const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
-    if (!held && sessionManager.hasOpenRunElsewhere(sessionKey)) {
+    const heldAtStart = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+    if (!heldAtStart && sessionManager.hasOpenRunElsewhere(sessionKey)) {
       // Another OpenCode Location's copy holds this session's Run; its
       // checkpoint and blobs are not here, and summarizing in place would race
       // that Run.
       throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
     }
     const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
+    // A Run lost during that wait holds nothing: its checkpoint may predate results the host has.
+    const held = heldAtStart && !heldAtStart.closed ? heldAtStart : undefined
+    if (rewrite) {
+      // The import replaces the held Run's history, as a rebase after a rewrite does; a Run with
+      // pending execs would refuse to be superseded and stay open.
+      for (const stale of sessionManager.openSessionsStoppedWith(sessionKey)) {
+        appendUndeliveredHostNotes(sessionKey, [...(stale.userTurnHostNotes ?? []), ...takeHostNoteInjections(stale)])
+        sessionManager.close(stale, "superseded-by-new-run")
+      }
+    }
     // Cursor is inside a turn (the held Run waits on tool results). Neither host
     // continues that Run after compacting, and Cursor CLI never compacts a busy
     // conversation from the client, so end the turn the way a fresh turn would:
     // deliver the results the host has, cancel the rest and drain to
     // `turn_ended`. Then the conversation is idle and summarizes in place.
     let unfinished = false
-    if (held && !held.closed && !rewrite) {
+    if (held && !rewrite) {
       const prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
@@ -1776,6 +1786,7 @@ export async function summarizeForHostCompaction(input: {
     initialSession: session,
     controller: discardingController(),
     abortSignal: signal,
+    ignoreSteers: true,
     recover: (recovery) => openImport(recovery),
     onSession: (next) => { session = next },
   })
@@ -1983,6 +1994,7 @@ async function doStreamImpl(
         // and context updates.
         restoreModeDelivery()
         unsent.restoreContextEpoch?.()
+        unsent.restoreAnsweredSummary?.()
         // A rejection that reaches the open (a long upload) means Cursor took no Run.
         if (!credentialRenewable || credentialRenewed || callOptions.abortSignal?.aborted
           || !isRejectedCredentialError(error) || !error.replaySafe) throw error
@@ -2386,6 +2398,8 @@ export async function pumpWithRecovery(input: {
   maxRecoveries?: number
   /** The call's prompt ends with mid-turn user messages after the step's results. */
   steer?: boolean
+  /** A compaction's history-import Run: a steer is for the agent, so it waits for the next turn. */
+  ignoreSteers?: boolean
   /**
    * Set when the credential source can renew: called once per turn after
    * Cursor rejects the token (401 / unauthenticated) before the attempt did
@@ -2567,7 +2581,7 @@ export async function pumpWithRecovery(input: {
     }
     input.abortSignal?.addEventListener("abort", stopPumpedRun, { once: true })
     // A compaction Run keeps the session id, but a steer is for the agent, not the summarizer.
-    const stopSteers = pumpedSession.openCodeSessionId && !pumpedSession.postCompactionRebase
+    const stopSteers = pumpedSession.openCodeSessionId && !pumpedSession.postCompactionRebase && !input.ignoreSteers
       ? listenForHostSteers(pumpedSession.openCodeSessionId, (steer) => injectHostSteer(pumpedSession, steer))
       : undefined
     try {
@@ -3186,7 +3200,7 @@ async function openRunWithRequest(
 }
 
 /** State a Run setup committed early, to put back when no Run took the request. */
-type UnsentRunUndo = { restoreContextEpoch?: () => void }
+type UnsentRunUndo = { restoreContextEpoch?: () => void; restoreAnsweredSummary?: () => void }
 
 async function startSession(
   modelId: string,
@@ -3359,14 +3373,26 @@ async function startSession(
   // host's copy of that summary is a user message here, and Cursor holds it.
   const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
     ? takeAnsweredSummary(sessionKey, conversationId) : undefined
+  if (answeredSummary && startOptions?.unsent) {
+    startOptions.unsent.restoreAnsweredSummary = () => {
+      if (!answeredSummaryBySession.has(sessionKey!)) rememberAnsweredSummary(sessionKey!, conversationId, answeredSummary)
+    }
+  }
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, answeredSummary ? { omit: (text) => text.includes(answeredSummary) } : undefined)
     : undefined
+  // Only the summary copy and host notes: the turn goes on, the notes ride along.
+  const continuesSummary = !!answeredSummary && !prompt.slice(liveTurn?.start ?? prompt.length).some((message) => {
+    if (message.role !== "user" || hostTailNote(message)) return false
+    if (Array.isArray(message.content) && message.content.some((part) => part.type === "file")) return true
+    const text = extractUserText(message as unknown as Record<string, unknown>)
+    return !!text && text !== "." && !text.includes(answeredSummary!)
+  })
   let userText = recovery?.kind === "rebase" && !checkpointUnusable && !unfinishedPriorRun
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
-    : answeredSummary && !liveTurn?.text
-      ? COMPACTION_CONTINUE_TEXT
+    : continuesSummary
+      ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n")
       : ((liveTurn ? liveTurn.text : extractUserText(lastUser)) || ".")
   if (answeredSummary) trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   // The reply to a turn stopped on a model switch. That stop already bound the

@@ -74,6 +74,8 @@ export type AdmitContextEpochResult = {
 const byConversationId = new Map<string, ContextEpoch>()
 /** Provisional baselines restored from a snapshot, before their epoch exists again. */
 const provisionalRestored = new Set<string>()
+/** Epochs that replaced a restored provisional baseline; undoing one restores the mark. */
+const replacedRestoredProvisional = new WeakSet<ContextEpoch>()
 
 function sha(text: string): string {
   return createHash("sha256").update(text).digest("hex")
@@ -173,6 +175,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
     // The first ordinary Run of an imported conversation: its sources become
     // the baseline. The import turn's reply was discarded and the summary
     // rewrote the conversation, so Cursor's prompt prefix changes only here.
+    const restored = !existing
     provisionalRestored.delete(conversationId)
     const baselineSystemPrompt = buildBaseline(input)
     const epoch: ContextEpoch = {
@@ -182,6 +185,7 @@ export function admitContextEpoch(input: AdmitContextEpochInput): AdmitContextEp
       recovered: false,
       snapshot: nextSnap,
     }
+    if (restored) replacedRestoredProvisional.add(epoch)
     touch(epoch)
     trace(
       `context epoch: replaced provisional baseline conversationId=${conversationId} ` +
@@ -386,11 +390,17 @@ export function attachContextEpoch(conversationId: string, epoch: ContextEpoch):
   touch({ ...epoch, conversationId })
 }
 
+/** Whether `epoch` replaced a provisional baseline restored from a snapshot. */
+export function replacedRestoredProvisionalBaseline(epoch: ContextEpoch): boolean {
+  return replacedRestoredProvisional.has(epoch)
+}
+
 /** Undo an admission no Run carried, unless the epoch was cleared or replaced since. */
 export function restoreContextEpoch(admitted: ContextEpoch, before: ContextEpoch | undefined): void {
   if (byConversationId.get(admitted.conversationId) !== admitted) return
   if (before) touch(structuredClone(before))
   else byConversationId.delete(admitted.conversationId)
+  if (!before && replacedRestoredProvisional.has(admitted)) markProvisionalContextEpoch(admitted.conversationId)
 }
 
 export function resetContextEpochsForTests(): void {
