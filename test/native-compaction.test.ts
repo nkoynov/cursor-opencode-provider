@@ -43,6 +43,7 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { announceHostSteer } from "../src/host-steer.js"
+import { peekLostRequest } from "../src/lost-request.js"
 import { noteHostHistoryRewrite } from "../src/host-history-rewrite.js"
 import { seedText } from "./seed-text.js"
 
@@ -408,6 +409,20 @@ describe("native compaction", () => {
     expect(text).toStartWith(COMPACTION_CONTINUE_TEXT)
     expect(text).toContain("Tools updated.")
     expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("keeps no lost-request record of the continue text, which no host message holds", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    let recordWhileOpen: unknown = "unset"
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) recordWhileOpen = peekLostRequest(SESSION)
+      answer(run, message)
+    }
+    await read({ prompt: [carrierOnly()], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(recordWhileOpen).toBeUndefined()
   })
 
   it("imports the history when the held Run is lost while the compaction starts", async () => {

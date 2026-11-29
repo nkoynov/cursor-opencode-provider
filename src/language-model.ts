@@ -3432,6 +3432,9 @@ async function startSession(
       } else {
         dropLostRequest(sessionKey)
       }
+    } else if (continuesSummary) {
+      // No host message holds the continue text, so a record of it would keep every later request out.
+      dropLostRequest(sessionKey)
     } else if (!lost || rebuildFromHistory || promptHoldsRequest(prompt, lost.latest)) {
       const liveText = userText
       userText = carryLostRequest({
