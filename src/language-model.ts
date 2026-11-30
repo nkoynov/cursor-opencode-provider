@@ -1781,6 +1781,7 @@ export async function summarizeForHostCompaction(input: {
       prepared = await preparePriorSessionForFreshTurn(sessionKey, {
         toolResults: compactionToolResults(callOptions, input.history),
         cancelReason: COMPACTION_PENDING_CANCEL_REASON,
+        hostAgent: hostAgentFromCallOptions(callOptions),
         // A compaction call carries no session permissions (both plugins skip them): the held Run's own apply.
         sessionEditsDenied: sessionEditsDeniedFromCallOptions(callOptions) ?? held.sessionEditsDenied,
         sessionPermissionsUnavailable: sessionPermissionsUnavailableFromCallOptions(callOptions)

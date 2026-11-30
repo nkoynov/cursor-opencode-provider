@@ -192,10 +192,13 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
    * end the held turn before the summary. 1.19.6 `message-v2.ts` gives those to
    * the model as `output-available` (completed, or an interrupted error with
    * output) or `output-error`; the compaction prompt carries none of them.
+   * Also the agent of the newest user message, the session's own agent:
+   * approving `plan_exit` adds a `build` user message after its result.
    */
   const compactionFacts = async (sessionID: string): Promise<{
     latestAnswer: "cursor" | "other" | "unknown"
     toolResults: StepToolResult[]
+    agent?: string
   }> => {
     const unknown = { latestAnswer: "unknown" as const, toolResults: [] }
     if (typeof sessionMessages !== "function") return unknown
@@ -205,19 +208,22 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         : Array.isArray((response as { data?: unknown } | undefined)?.data) ? (response as { data: unknown[] }).data
           : undefined
       if (!list) return unknown
+      const newestUser = (list as Array<{ info?: Record<string, unknown> } | undefined>)
+        .filter((entry) => entry?.info?.role === "user").at(-1)?.info
+      const agent = typeof newestUser?.agent === "string" && newestUser.agent ? newestUser.agent : undefined
       for (let index = list.length - 1; index >= 0; index--) {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
         const info = entry?.info
         if (info?.role !== "assistant") continue
         // Another model's summary replaced the history Cursor's checkpoint holds.
-        if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [] }
+        if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [], agent }
         if (info.summary === true || info.mode === "compaction") continue
         const toolResults = stepToolResults(entry)
         // A Cursor turn that failed without running tools may have left the checkpoint where it was.
         if (info.error && toolResults.length === 0) continue
-        return { latestAnswer: "cursor", toolResults }
+        return { latestAnswer: "cursor", toolResults, agent }
       }
-      return { latestAnswer: "cursor", toolResults: [] }
+      return { latestAnswer: "cursor", toolResults: [], agent }
     } catch {
       return unknown
     }
@@ -527,6 +533,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       if (hookInput.agent === "compaction") {
         output.options[CURSOR_COMPACTION_OPTION] = true
         const facts = await compactionFacts(hookInput.sessionID)
+        // A plan review the compaction delivers is decided by the session's agent; "compaction" says nothing about it.
+        if (facts.agent) output.options[CURSOR_HOST_AGENT_OPTION] = facts.agent
+        else delete output.options[CURSOR_HOST_AGENT_OPTION]
         output.options[CURSOR_COMPACTION_LATEST_ANSWER_OPTION] = facts.latestAnswer
         if (facts.toolResults.length > 0) output.options[CURSOR_COMPACTION_TOOL_RESULTS_OPTION] = facts.toolResults
       }

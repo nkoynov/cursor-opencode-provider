@@ -836,6 +836,37 @@ describe("native compaction", () => {
     expect(getActiveCursorMode(SESSION)).toBe(denied ? "plan" : "agent")
   })
 
+  it.each([["build", true], ["plan", false]] as const)(
+    "decides a plan_exit review a compaction delivers by the session's agent (%s)",
+    async (agent, approved) => {
+      script = heldFirst()
+      const first = await read({ prompt: [user("Plan it")], tools })
+      const call = first.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+      sessionManager.registerPending(900, held, "create_plan_request_response", "plan_exit", false, {
+        interactionId: 7, createPlanBridgeKind: "exit", planUri: "file:///plans/review.md",
+      })
+      const reviewId = `cursor_${held.sessionId}_900`
+      await compaction([
+        user("Plan it"),
+        { role: "assistant", content: [
+          { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+          { type: "tool-call", toolCallId: reviewId, toolName: "plan_exit", input: {} },
+        ] },
+        { role: "tool", content: [
+          { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+          { type: "tool-result", toolCallId: reviewId, toolName: "plan_exit",
+            output: { type: "text", value: "User approved switching to build agent." } },
+        ] },
+      ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HOST_AGENT_OPTION]: agent })
+      const reply = runs[0]!.received.find((message) => message.interaction_response)
+        ?.interaction_response.create_plan_request_response.result
+      expect(reply).toBeDefined()
+      expect(reply.success !== undefined).toBe(approved)
+    },
+  )
+
   it("imports the history over a model-switch stop whose checkpoint lacks the stopped request", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

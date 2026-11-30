@@ -644,7 +644,8 @@ describe("CursorPlugin compaction marker", () => {
       model: { providerID: "cursor" },
     } as never, compaction as never)
     expect(compaction.options[CURSOR_COMPACTION_OPTION]).toBe(true)
-    expect(compaction.options[CURSOR_HOST_AGENT_OPTION]).toBe("compaction")
+    // Without the session's messages its own agent is unknown.
+    expect(compaction.options[CURSOR_HOST_AGENT_OPTION]).toBeUndefined()
 
     const normal = { options: {} as Record<string, unknown> }
     await plugin["chat.params"]?.({
@@ -1743,6 +1744,15 @@ describe("chat.params on a compaction turn", () => {
     expect((await compactionParams(async () => ({ data: [user, step, assistant("anthropic")] }))).opencodeCompactionToolResults)
       .toBeUndefined()
     expect((await compactionParams(async () => ({ data: [user, assistant("cursor")] }))).opencodeCompactionToolResults).toBeUndefined()
+  })
+
+  it("passes the newest user message's agent as the host agent", async () => {
+    const asUser = (agent?: string) => ({ info: { role: "user", ...(agent ? { agent } : {}) }, parts: [] })
+    expect((await compactionParams(async () => ({ data: [asUser("plan"), assistant("cursor"), asUser("build")] })))
+      .opencodeHostAgent).toBe("build")
+    expect((await compactionParams(async () => ({ data: [asUser("plan"), assistant("cursor")] }))).opencodeHostAgent).toBe("plan")
+    expect((await compactionParams(async () => ({ data: [asUser("plan"), asUser()] }))).opencodeHostAgent).toBeUndefined()
+    expect((await compactionParams(undefined)).opencodeHostAgent).toBeUndefined()
   })
 
   it("reports unknown when the session's messages cannot be read", async () => {
