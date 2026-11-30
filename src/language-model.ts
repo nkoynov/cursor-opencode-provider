@@ -1942,8 +1942,8 @@ export async function summarizeForHostCompaction(input: {
   if (sessionKey) {
     forgetModelFallbackStop(sessionKey)
     recordImportedHistory(sessionKey, conversationId, history)
-    // Captured now and queued before the summary's own save; the summary need not wait for the write.
-    void saveCompactionSnapshot(sessionKey, conversationId)
+    // Captured now and queued before the summary's own save; the summary need not wait for the write, a shutdown does.
+    trackTerminalSave(saveCompactionSnapshot(sessionKey, conversationId))
   }
   const summary = await runSummarizeAction({
     target, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,

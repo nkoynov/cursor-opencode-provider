@@ -733,6 +733,39 @@ describe("native compaction", () => {
     }
   })
 
+  it("a shutdown waits for the import's snapshot write", async () => {
+    let armed = false
+    let releaseWrite: () => void = () => {}
+    const writeReleased = new Promise<void>((resolve) => { releaseWrite = resolve })
+    let writeHeld: () => void = () => {}
+    const held = new Promise<void>((resolve) => { writeHeld = resolve })
+    script = (run, message) => {
+      answer(run, message)
+      if (message.run_request?.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK) armed = true
+    }
+    // After the import's turn-end save, the next write is the compaction's own snapshot.
+    let writes = 0
+    setConversationPersistenceHookForTests(async (phase) => {
+      if (phase !== "before-write" || !armed || ++writes !== 2) return
+      writeHeld()
+      await writeReleased
+    })
+    try {
+      const compacted = compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      await held
+      let shutDown = false
+      const shutdown = notifyHostInterrupt(SESSION, "shutdown").then(() => { shutDown = true })
+      await Bun.sleep(100)
+      expect(shutDown).toBe(false)
+      releaseWrite()
+      await shutdown
+      await compacted
+    } finally {
+      releaseWrite()
+      setConversationPersistenceHookForTests(undefined)
+    }
+  })
+
   it("bills nothing for the discarded history-import turn, leaving the session's outstanding cost to its next step", async () => {
     script = (run, message) => answer(run, message)
     billingLedger.recordReal(SESSION, 0.25)
