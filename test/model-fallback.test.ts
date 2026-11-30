@@ -46,6 +46,10 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { admitContextEpoch, peekContextEpoch } from "../src/context/epoch.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
+
+beforeAll(() => setMinSummaryCharsForTests(1))
+afterAll(() => setMinSummaryCharsForTests())
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 

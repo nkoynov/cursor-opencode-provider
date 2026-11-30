@@ -252,7 +252,7 @@ import {
   inspectConversationBlobGraph,
   type ConversationBlobGraphStats,
 } from "./protocol/blob-store.js"
-import { CursorSummarizeError, pumpSummarizeRun } from "./compaction-run.js"
+import { CursorSummarizeError, isDegenerateSummary, pumpSummarizeRun } from "./compaction-run.js"
 import { CURSOR_EFFECTIVE_CONTEXT, MEASURED_CONTEXT_SHARE } from "./effective-context-data.js"
 import {
   bindConversationId,
@@ -1572,7 +1572,7 @@ async function runSummarizeAction(input: {
 }): Promise<string> {
   const { target, sessionKey, conversationId } = input
   const requestContext = getLatestRequestContext(conversationId) ?? {}
-  const request = buildRunRequest({
+  const summarizeRequest = () => buildRunRequest({
     text: "",
     modelId: target.cursorModelId,
     conversationId,
@@ -1599,28 +1599,39 @@ async function runSummarizeAction(input: {
     if (reason !== "shutdown" && stoppedSessionId && stoppedSessionId === sessionKey && input.requestedAt < at) stopNow()
   })
   let latestCheckpoint: Uint8Array | undefined
-  let result: Awaited<ReturnType<typeof pumpSummarizeRun>>
+  let result!: Awaited<ReturnType<typeof pumpSummarizeRun>>
   try {
-    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
-    const stream = await openRunWithRequest(target.token, {
-      baseURL: target.agentBaseUrl,
-      headers: input.options.headers,
-    }, request, "summarize", {
-      signal: stop.signal,
-      stoppedWithSessionId: sessionKey,
-      requestedAt: input.requestedAt,
-      ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
-    })
-    result = await pumpSummarizeRun(stream, {
-      conversationId,
-      blobs: { conversationId },
-      requestContext,
-      heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
-      signal: stop.signal,
-      cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
-      onCheckpoint: (bytes) => { latestCheckpoint = bytes },
-    }, { endStreamError: connectFrameError })
-    if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+    // A degenerate summary (seen: "[toxicity=0]<bos>") is retried once from the same checkpoint, then fails.
+    for (let attempt = 0; ; attempt++) {
+      if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+      latestCheckpoint = undefined
+      const stream = await openRunWithRequest(target.token, {
+        baseURL: target.agentBaseUrl,
+        headers: input.options.headers,
+      }, summarizeRequest(), "summarize", {
+        signal: stop.signal,
+        stoppedWithSessionId: sessionKey,
+        requestedAt: input.requestedAt,
+        ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+      })
+      const attempted = await pumpSummarizeRun(stream, {
+        conversationId,
+        blobs: { conversationId },
+        requestContext,
+        heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+        signal: stop.signal,
+        cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
+        onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+      }, { endStreamError: connectFrameError })
+      if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+      if (!isDegenerateSummary(attempted.summary)) {
+        result = attempted
+        break
+      }
+      trace(`summarize: degenerate summary conversationId=${conversationId} attempt=${attempt} ` +
+        `chars=${attempted.summary.length} text=${JSON.stringify(attempted.summary.slice(0, 80))}`)
+      if (attempt > 0) throw new CursorSummarizeError("Cursor's summary Run returned no usable summary")
+    }
   } catch (error) {
     // A failed summary ends the compaction. Replay-safe offline failures still
     // wait in doStream; every other failure, including a Connect end-stream and
