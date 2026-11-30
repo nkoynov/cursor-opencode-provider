@@ -78,7 +78,7 @@ let client: http2.ClientHttp2Session
 let runs: Run[] = []
 let script: (run: Run, message: Record<string, any>) => void = () => {}
 /** Next streams end without reading their request, so a large upload is cut off: bare, or with this Connect error code. */
-let cutUploads: Array<string | undefined> = []
+let cutUploads: Array<string | Record<string, unknown> | undefined> = []
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(payload: Uint8Array): Buffer {
@@ -100,7 +100,7 @@ beforeAll(async () => {
       const code = cutUploads.shift()
       setTimeout(() => {
         if (stream.closed) return
-        if (code) stream.end(connectEndFrame(JSON.stringify({ error: { code } })))
+        if (code) stream.end(connectEndFrame(JSON.stringify({ error: typeof code === "string" ? { code } : code })))
         else stream.end()
       }, 100)
       return
@@ -1533,6 +1533,40 @@ describe("native compaction retries", () => {
     expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     expect(runs[1]!.request.action.summarize_action).toEqual({})
   })
+
+  it("a host Stop ends the history import's retry backoff at once", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [{ code: "unavailable", retryAfter: "20s" }]
+    const pending = compaction([user(large()), assistant("OTHER MODEL WORK")], hook).then(() => undefined, (error: unknown) => error)
+    // The upload is cut 100 ms in, then its verdict is read: the import waits Cursor's 20 s.
+    await Bun.sleep(1_000)
+    const stoppedAt = Date.now()
+    await notifyHostInterrupt(SESSION, "user")
+    expect(await pending).toBeInstanceOf(CursorLocalCancellationError)
+    expect(Date.now() - stoppedAt).toBeLessThan(2_000)
+    expect(runs).toHaveLength(0)
+  }, 30_000)
+
+  it("a host Stop ends the retry backoff of a history-import Run Cursor dropped", async () => {
+    let dropped: () => void = () => {}
+    const droppedOnce = new Promise<void>((resolve) => { dropped = resolve })
+    script = (run, message) => {
+      if (runs.indexOf(run) === 0 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "unavailable", retryAfter: "20s" } })))
+        dropped()
+        return
+      }
+      answer(run, message)
+    }
+    const pending = compaction([user("Build it"), assistant("OTHER MODEL WORK")], hook).then(() => undefined, (error: unknown) => error)
+    await droppedOnce
+    await Bun.sleep(300)
+    const stoppedAt = Date.now()
+    await notifyHostInterrupt(SESSION, "user")
+    expect(await pending).toBeInstanceOf(CursorLocalCancellationError)
+    expect(Date.now() - stoppedAt).toBeLessThan(2_000)
+    expect(runs).toHaveLength(1)
+  }, 30_000)
 
   it("renews a credential Cursor rejects during the history-import upload once", async () => {
     script = (run, message) => answer(run, message)

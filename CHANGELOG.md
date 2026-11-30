@@ -48,6 +48,7 @@
 
 ### Fixed
 
+- A host Stop ends a Run's retry backoff at once on OpenCode 2.x too (a compaction's history import, whose hook passes no abort signal, and a turn's own retries), instead of after the delay (up to 30 s with Cursor's retry delay).
 - A compaction sent again after the summary of a held turn it ended had failed (or rerun after an offline failure) summarizes in place instead of importing the whole history: ending the turn records that its tool calls were answered.
 - Deferred host notes a Run carried with its request go with the next request again when that Run fails for good before Cursor stored a checkpoint holding the request, also when the Run started on an older checkpoint and across a restart (its in-progress save keeps them as undelivered), for example the host's retry of a tool-result step whose rebuild failed. Before, they were dropped with the failed Run. A Run resumed from one of its turn's checkpoints still counts them as delivered.
 - After a compaction's history import whose summary then failed, another model's answer before Cursor's next step is noticed again, and that step rebuilds from the host history instead of resuming the import without it. The import records the host's latest assistant message as the conversation's last step, so a compaction sent again over the same history still summarizes the import in place.

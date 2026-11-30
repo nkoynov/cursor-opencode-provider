@@ -738,14 +738,25 @@ async function waitForNetwork(
   }
 }
 
-function sleepForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+/** A host Stop for `owner`'s session ends the wait too: OpenCode 2's compaction hook passes no abort signal. */
+function sleepForRetry(
+  delayMs: number,
+  signal?: AbortSignal,
+  owner?: { stoppedWithSessionId?: string; requestedAt: number },
+): Promise<void> {
   if (signal?.aborted) return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"))
   return new Promise((resolve, reject) => {
     const timer = setTimeout(finish, delayMs)
     const onAbort = () => finish(new CursorLocalCancellationError("Cursor retry cancelled"))
+    const unsubscribe = owner?.stoppedWithSessionId
+      ? onHostInterrupt((sessionId, reason, at) => {
+          if (reason !== "shutdown" && sessionId === owner.stoppedWithSessionId && owner.requestedAt <= at) onAbort()
+        })
+      : undefined
     function finish(error?: Error) {
       clearTimeout(timer)
       signal?.removeEventListener("abort", onAbort)
+      unsubscribe?.()
       if (error) reject(error)
       else resolve()
     }
@@ -1904,7 +1915,7 @@ export async function summarizeForHostCompaction(input: {
       if (!failure.transient || waitsForNetwork(failure, retryPolicy)) throw error
       reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
       trace(`summarize: history import upload failed attempt=${attempt} err=${failure.message} — sending it again`)
-      await sleepForRetry(retryDelayMs(failure, attempt, retryPolicy), signal)
+      await sleepForRetry(retryDelayMs(failure, attempt, retryPolicy), signal, { stoppedWithSessionId: sessionKey, requestedAt })
     }
   }
   session = await pumpWithRecovery({
@@ -2902,7 +2913,10 @@ export async function pumpWithRecovery(input: {
       sessionManager.close(pumpedSession, "remote-error", failure)
       const delayMs = retryDelayMs(failure, attempt + 1, retryPolicy)
       trace(`Run retry backoff: attempt=${attempt + 1}/${recoveries} delayMs=${delayMs}${capacity ? " (capacity)" : ""}`)
-      await sleepForRetry(delayMs, input.abortSignal)
+      await sleepForRetry(delayMs, input.abortSignal, {
+        stoppedWithSessionId: stoppedWith(pumpedSession),
+        requestedAt: pumpedSession.requestedAt ?? pumpedSession.createdAt,
+      })
       await reopenAttempt(pumpedSession, failure, checkpoint)
     } finally {
       input.abortSignal?.removeEventListener("abort", stopPumpedRun)
