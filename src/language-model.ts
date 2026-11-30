@@ -1941,7 +1941,8 @@ export async function summarizeForHostCompaction(input: {
   clearUnansweredEarlySteers(sessionKey)
   if (sessionKey) {
     forgetModelFallbackStop(sessionKey)
-    recordImportedHistory(sessionKey, conversationId, history)
+    // Without an assistant message, any later answer is someone else's; OpenCode 1.x's transcript has none at all.
+    if (!recordImportedHistory(sessionKey, conversationId, history) && !input.recordStep) trackTurnProvenance(sessionKey, conversationId)
     // Captured now and queued before the summary's own save; the summary need not wait for the write, a shutdown does.
     trackTerminalSave(saveCompactionSnapshot(sessionKey, conversationId))
   }

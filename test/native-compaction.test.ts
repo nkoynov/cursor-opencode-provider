@@ -918,6 +918,26 @@ describe("native compaction", () => {
     expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
   })
 
+  it("notices another model's answer after a failed summary of an import without an assistant message", async () => {
+    let failSummary = true
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+    const hookPrompt = [user("Build the whole parser from this long specification")]
+    await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const imported = runs[0]!.request.conversation_id
+    await read({ prompt: [...hookPrompt, assistant("FOREIGN MODEL DID IMPORTANT WORK"), user("Now Cursor continues")], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).not.toBe(imported)
+    expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
+  })
+
   it("notices another model's answer right after an import whose summary failed", async () => {
     let failSummary = true
     script = (run, message) => {

@@ -268,10 +268,11 @@ export function settleRecordedStep(sessionKey: string, conversationId: string): 
  * same history is not foreign, a later answer is, and this provider owes no
  * tool results for it.
  */
-export function recordImportedHistory(sessionKey: string, conversationId: string, prompt: LanguageModelV3CallOptions["prompt"]): void {
+export function recordImportedHistory(sessionKey: string, conversationId: string, prompt: LanguageModelV3CallOptions["prompt"]): boolean {
   const previous = latestHostStep(prompt)
-  if (!previous) return
+  if (!previous) return false
   touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous, stepPending: false })
+  return true
 }
 
 /**
