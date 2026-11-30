@@ -640,8 +640,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         trace(`compaction hook: answered sessionID=${event.sessionID} variant=${event.model.variant ?? "-"} ` +
           `chars=${summary.length}`)
       } catch (error) {
-        decline("failed")
-        trace(`compaction hook: summary failed sessionID=${event.sessionID}: ${error instanceof Error ? error.message : String(error)}`)
+        const cause = (error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 500)
+        // The host's own model call that follows fails with this text, so the user sees why.
+        decline(cause ? `failed: ${cause}` : "failed")
       }
     }
 

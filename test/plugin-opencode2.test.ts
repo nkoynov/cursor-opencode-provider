@@ -3731,7 +3731,8 @@ describe("opencode2 setup", () => {
       const event: any = compactionEvent(transcript)
       await expect(hooks.get("session.compaction")!(event)).resolves.toBeUndefined()
       expect(event.result).toBeUndefined()
-      expect(event.options.opencodeCompactionHook).toBe("failed")
+      // The host's model call that follows fails with the cause.
+      expect(event.options.opencodeCompactionHook).toBe("failed: Cursor's summary Run returned no summary")
     })
 
     test("leaves another provider's compaction alone", async () => {
