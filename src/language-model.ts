@@ -1733,7 +1733,7 @@ async function saveCompactionSnapshot(
   requestContext: Record<string, unknown> = getLatestRequestContext(conversationId) ?? {},
 ): Promise<void> {
   const identity = promptIdentityBySession.get(sessionKey)
-  await persistConversationState(opencodeGlobalCacheDir(), {
+  const save = persistConversationState(opencodeGlobalCacheDir(), {
     sessionKey,
     conversationId,
     requestContext,
@@ -1744,6 +1744,8 @@ async function saveCompactionSnapshot(
   }).catch((error) => {
     trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
   })
+  trackTerminalSave(save)
+  await save
 }
 
 /** A stream controller that drops every part: the history-import turn's reply is not shown. */
@@ -1820,7 +1822,11 @@ export async function summarizeForHostCompaction(input: {
       // A plan approval the ended turn queued: OpenCode goes on with the turn after its compaction.
       await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
       // A retry of this compaction must not take the ended turn's tool calls for unanswered ones.
-      if (prepared === "drained") settleRecordedStep(sessionKey, held.conversationId)
+      if (prepared === "drained") {
+        settleRecordedStep(sessionKey, held.conversationId)
+        // Also after a restart, should the summary fail.
+        void saveCompactionSnapshot(sessionKey, held.conversationId)
+      }
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
       endedHeldTurn = prepared !== "none"
@@ -1956,7 +1962,7 @@ export async function summarizeForHostCompaction(input: {
     // Without an assistant message, any later answer is someone else's; OpenCode 1.x's transcript has none at all.
     if (!recordImportedHistory(sessionKey, conversationId, history) && !input.recordStep) trackTurnProvenance(sessionKey, conversationId)
     // Captured now and queued before the summary's own save; the summary need not wait for the write, a shutdown does.
-    trackTerminalSave(saveCompactionSnapshot(sessionKey, conversationId))
+    void saveCompactionSnapshot(sessionKey, conversationId)
   }
   const summary = await runSummarizeAction({
     target: { ...target, token: importToken }, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,

@@ -580,6 +580,41 @@ describe("native compaction", () => {
     expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
   })
 
+  it("summarizes in place when that compaction is retried after a restart", async () => {
+    let failSummary = true
+    const held = heldFirst()
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      held(run, message)
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+  })
+
   it("summarizes in place again right after a compaction that ended a held turn", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })
@@ -762,6 +797,38 @@ describe("native compaction", () => {
       releaseWrite()
       await shutdown
       await compacted
+    } finally {
+      releaseWrite()
+      setConversationPersistenceHookForTests(undefined)
+    }
+  })
+
+  it("a shutdown waits for the snapshot write after a summary in place", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await settleTerminalCheckpointSavesForTests()
+    let releaseWrite: () => void = () => {}
+    const writeReleased = new Promise<void>((resolve) => { releaseWrite = resolve })
+    let writeHeld: () => void = () => {}
+    const held = new Promise<void>((resolve) => { writeHeld = resolve })
+    let armed = true
+    setConversationPersistenceHookForTests(async (phase) => {
+      if (phase !== "before-write" || !armed) return
+      armed = false
+      writeHeld()
+      await writeReleased
+    })
+    try {
+      const compacted = compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      await held
+      expect(runs).toHaveLength(2)
+      let shutDown = false
+      const shutdown = notifyHostInterrupt(SESSION, "shutdown").then(() => { shutDown = true })
+      await Bun.sleep(100)
+      expect(shutDown).toBe(false)
+      releaseWrite()
+      await shutdown
+      expect(textOf(await compacted)).toBe("CURSOR SUMMARY")
     } finally {
       releaseWrite()
       setConversationPersistenceHookForTests(undefined)
