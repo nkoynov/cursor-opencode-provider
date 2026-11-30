@@ -65,6 +65,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 
 type Run = {
   request: Record<string, any>
+  authorization: string
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
@@ -93,7 +94,7 @@ beforeAll(async () => {
     delete process.env[key]
   }
   server = http2.createServer()
-  server.on("stream", (stream) => {
+  server.on("stream", (stream, headers) => {
     stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
     if (cutUploads.length > 0) {
@@ -117,6 +118,7 @@ beforeAll(async () => {
         if (message.run_request) {
           run = {
             request: message.run_request,
+            authorization: String(headers.authorization ?? ""),
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
@@ -1689,6 +1691,8 @@ describe("native compaction retries", () => {
     expect(renewals).toBe(1)
     expect(runs).toHaveLength(3)
     expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    // The summary goes out on the renewed token, not the one Cursor rejected.
+    expect(runs[2]!.authorization).toBe("Bearer renewed-token")
   })
 
   it("renews a credential Cursor rejects on the summary Run once", async () => {

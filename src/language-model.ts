@@ -1897,10 +1897,13 @@ export async function summarizeForHostCompaction(input: {
   const retryBudget = newRetryBudget()
   let credentialRenewed = !isCredentialRenewable(options)
   let forceCredentialRefresh = false
+  // The summary goes out on the token the import last opened with, renewed or not.
+  let importToken = target.token
   const openImport = async (recovery?: CursorRunRecovery) => {
     const forceRefresh = forceCredentialRefresh
     forceCredentialRefresh = false
-    return startSession(modelId, await resolveRunBearerToken(options, forceRefresh), importCall, options, {
+    importToken = await resolveRunBearerToken(options, forceRefresh)
+    return startSession(modelId, importToken, importCall, options, {
       recovery, importHistory: true, requestedAt,
     })
   }
@@ -1952,7 +1955,7 @@ export async function summarizeForHostCompaction(input: {
     trackTerminalSave(saveCompactionSnapshot(sessionKey, conversationId))
   }
   const summary = await runSummarizeAction({
-    target, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,
+    target: { ...target, token: importToken }, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,
     ...(input.recordStep ? { recordStepFor: conversationId } : {}),
   })
   if (sessionKey && !input.recordStep) rememberAnsweredSummary(sessionKey, conversationId, summary)
