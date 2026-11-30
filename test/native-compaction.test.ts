@@ -960,6 +960,24 @@ describe("native compaction", () => {
     expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("NOTE-4412")
   })
 
+  it("still leaves out OpenCode 2's summary copy when the first Run after a compaction failed before a checkpoint", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+        return
+      }
+      answer(run, message)
+    }
+    expect(await read({ prompt: [carrierOnly()], tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    await read({ prompt: [carrierOnly()], tools })
+    const text = runs[3]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
   it("keeps the deferred note of a Run the host stopped before Cursor checkpointed its request", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

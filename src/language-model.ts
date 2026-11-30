@@ -2140,6 +2140,8 @@ async function doStreamImpl(
   // loops nest inside recovery and `maxAttempts` no longer caps total Runs.
   // One forced renewal per call, whether Cursor rejects the token while a Run opens or while it pumps.
   let credentialRenewed = false
+  // Kept from the Run that took the summary copy's place, for a failure before Cursor checkpoints its request.
+  let restoreAnsweredSummary: (() => void) | undefined
   const openSession = async (startOptions?: { recovery?: CursorRunRecovery; isolate?: boolean }) => {
     for (;;) {
       const forceRefresh = forceCredentialRefresh
@@ -2158,6 +2160,7 @@ async function doStreamImpl(
           unsent,
         })
         cancelIfHostStoppedSince(opened)
+        restoreAnsweredSummary ??= unsent.restoreAnsweredSummary
         return opened
       } catch (error) {
         // No Run took this request, so whatever sends the turn next carries the same one-shot guidance
@@ -2516,6 +2519,8 @@ async function doStreamImpl(
               appendUndeliveredHostNotes(activeSession.openCodeSessionId, activeSession.userTurnHostNotes)
               if (!lostRequest) void saveSessionSnapshot(activeSession.openCodeSessionId, activeSession.conversationId)
             }
+            // A resend of the same request still carries OpenCode's summary copy, which Cursor holds.
+            if (!activeSession.requestCheckpointed) restoreAnsweredSummary?.()
             sessionManager.close(activeSession)
           }
           try {
