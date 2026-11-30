@@ -77,14 +77,17 @@ export class CursorSummarizeError extends CursorProviderError {
  * (74 of 75, the shortest for a three-message conversation); the other was
  * "[toxicity=0]<bos>". The headings of Cursor's summary template alone
  * ("Summary:", "1. Primary Request and Intent:" ...) are about 150 or more.
+ * Counted without whitespace and zero-width characters.
  */
 export const MIN_SUMMARY_CHARS = 100
-const SUMMARY_MARKER_TOKENS = /<\|[^|<>\s]{1,40}\|>|<\/?(?:bos|eos|pad|unk|s)>|\[[a-z_]{1,30}=[^\]\s]{0,20}\]/gi
+const SUMMARY_MARKER_TOKENS =
+  /<[|｜][^|｜<>\s]{1,40}[|｜]>|<\/?(?:bos|eos|pad|unk|s|start_of_turn|end_of_turn)>|\[[a-z_]{1,30}=[^\]\s]{0,20}\]/gi
+const INVISIBLE = /[\s\u200B-\u200D\u2060\uFEFF]/g
 let minSummaryChars = MIN_SUMMARY_CHARS
 
 /** A summary that is mostly model control or marker tokens, or too short to carry a conversation. */
 export function isDegenerateSummary(summary: string): boolean {
-  return summary.replace(SUMMARY_MARKER_TOKENS, "").trim().length < minSummaryChars
+  return summary.replace(SUMMARY_MARKER_TOKENS, "").replace(INVISIBLE, "").length < minSummaryChars
 }
 
 /** Test hook: placeholder summaries are shorter than any real one. */
@@ -238,11 +241,12 @@ export async function pumpSummarizeRun(
       if (!checkpoint) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
       return { summary: "", source: "update", checkpoint, turnEnded }
     }
-    const fromCheckpoint = summary.trim() ? undefined : checkpointSummaryText(checkpoint, (id) =>
-      kvSession.blobs.get(Buffer.from(id).toString("hex")) ?? getConversationBlob(kvSession.conversationId, id))
-    const text = summary.trim() ? summary : fromCheckpoint
-    if (!text) throw new CursorSummarizeError("Cursor's summary Run returned no summary")
-    return { summary: text, source: summary.trim() ? "update" : "checkpoint", checkpoint, turnEnded }
+    // An empty or degenerate summary goes back to the caller, which asks for it once more.
+    const fromCheckpoint = isDegenerateSummary(summary) ? checkpointSummaryText(checkpoint, (id) =>
+      kvSession.blobs.get(Buffer.from(id).toString("hex")) ?? getConversationBlob(kvSession.conversationId, id)) : undefined
+    return fromCheckpoint
+      ? { summary: fromCheckpoint, source: "checkpoint", checkpoint, turnEnded }
+      : { summary, source: "update", checkpoint, turnEnded }
   } finally {
     clearInterval(heartbeat)
     clearTimeout(cancelDeadline)

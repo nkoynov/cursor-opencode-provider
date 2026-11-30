@@ -17,7 +17,8 @@ import { CursorLocalCancellationError } from "../src/errors.js"
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
-import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
+import { setOfflineClockForTests } from "../src/offline.js"
 import { sessionManager } from "../src/session.js"
 import {
   COMPACTION_CONTINUE_TEXT,
@@ -66,6 +67,8 @@ type Run = {
   raw: (bytes: Buffer) => void
   end: () => void
   fail: (error: Error) => void
+  /** Closes the connection to new Runs once this one ends. */
+  goaway: () => void
 }
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -116,6 +119,7 @@ beforeAll(async () => {
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
             end: () => { if (!stream.closed) stream.end() },
             fail: (error) => { if (!stream.closed) stream.destroy(error) },
+            goaway: () => stream.session?.close(),
           }
           runs.push(run)
         } else {
@@ -1100,6 +1104,90 @@ describe("native compaction with a degenerate summary", () => {
     expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
       .toBe(`${REAL_SUMMARY}<eos>`)
     expect(runs).toHaveLength(2)
+  })
+
+  it("retries an empty summary once, as it does a degenerate one", async () => {
+    script = summaries("", REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+  })
+
+  it("retries a degenerate summary on OpenCode 1.x, and the next turn continues on the retry's checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    const request = user("Summarize the conversation.")
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer"), request]))).toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), request, assistant(REAL_SUMMARY), user("Next")], tools })
+    const next = runs[3]!.request
+    expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(93)))
+    expect(next.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it("a host Stop during the summary retry cancels it and keeps the conversation's checkpoint", async () => {
+    let retryReading: () => void = () => {}
+    const reading = new Promise<void>((resolve) => { retryReading = resolve })
+    script = (run, message) => {
+      const retry = runs.filter((each) => each.request?.action?.summarize_action).indexOf(run) === 1
+      if (retry && message.run_request) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+        return
+      }
+      if (retry && message.exec_client_message?.request_context_result) {
+        run.send({ interaction_update: { summary_started: {} } })
+        retryReading()
+        return
+      }
+      if (retry && message.conversation_action?.cancel_action) {
+        run.send({ conversation_checkpoint_update: checkpoint(77) })
+        run.end()
+        return
+      }
+      answer(run, message, "[toxicity=0]<bos>")
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const pending = compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      .then(() => undefined, (error: unknown) => error)
+    await reading
+    await notifyHostInterrupt(SESSION, "user")
+    expect(await pending).toBeInstanceOf(CursorLocalCancellationError)
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(Array.from(checkpoint(1)))
+  })
+
+  it("starts a new outage window when the summary retry loses the network after Cursor answered the first summary", async () => {
+    const port = (server.address() as net.AddressInfo).port
+    let offline = false
+    let now = 0
+    // Each wait takes 6 s of a 10 s window: a second wait in the same outage runs out of it.
+    setOfflineClockForTests({ now: () => now, windowMs: 10_000, sleep: async () => { now += 6_000; offline = false } })
+    routeHttp2ConnectionsForTests(() => net.connect(offline ? 1 : port, "127.0.0.1"))
+    try {
+      script = (run, message) => {
+        const index = runs.filter((each) => each.request?.action?.summarize_action).indexOf(run)
+        if (index === 0 && message.run_request) {
+          answer(run, message, "[toxicity=0]<bos>")
+          offline = true
+          run.goaway()
+          return
+        }
+        answer(run, message, REAL_SUMMARY)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      closeCachedHttp2SessionsForTests()
+      offline = true
+      expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+        .toBe(REAL_SUMMARY)
+      expect(runs.filter((each) => each.request?.action?.summarize_action)).toHaveLength(2)
+    } finally {
+      setOfflineClockForTests(undefined)
+      routeHttp2ConnectionsForTests()
+      closeCachedHttp2SessionsForTests()
+    }
   })
 })
 

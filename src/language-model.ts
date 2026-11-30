@@ -1393,8 +1393,7 @@ export function createCursorLanguageModel(
           // Already shaped for the host: a context-overflow 413 must keep its
           // status so the host compacts instead of retrying.
           if (APICallError.isInstance(error)) throw error
-          const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor Run setup failed" })
-          // A laptop with no network must not burn the 10-attempt budget. OpenCode
+          const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor Run setup failed" })          // A laptop with no network must not burn the 10-attempt budget. OpenCode
           // stops the turn once this throws, so the wait stays inside the provider.
           if (failure.replaySafe && waitsForNetwork(failure, retryPolicy)) {
             // Fork: Cursor answered this setup (a gzip refusal) before the failure, so it is a new outage.
@@ -1572,10 +1571,13 @@ async function runSummarizeAction(input: {
    * save, so another copy or a restart does not take it for foreign history.
    */
   recordStepFor?: string
+  /** A Run of this compaction already completed (the history import): a lost network is a new outage. */
+  cursorAnswered?: boolean
   signal?: AbortSignal
   requestedAt: number
 }): Promise<string> {
   const { target, sessionKey, conversationId } = input
+  let cursorAnswered = input.cursorAnswered === true
   const requestContext = getLatestRequestContext(conversationId) ?? {}
   const summarizeRequest = () => buildRunRequest({
     text: "",
@@ -1642,6 +1644,7 @@ async function runSummarizeAction(input: {
         continue
       }
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
+      cursorAnswered = true
       if (!isDegenerateSummary(attempted.summary)) {
         result = attempted
         break
@@ -1662,7 +1665,8 @@ async function runSummarizeAction(input: {
         ? error
         : new CursorLocalCancellationError("Cursor summary cancelled", error)
     }
-    if (error instanceof CursorSummarizeError || isOfflineFailure(error)) throw error
+    if (error instanceof CursorSummarizeError) throw error
+    if (isOfflineFailure(error)) throw cursorAnswered ? failedAfterCursorAnswered(error, "Cursor summary failed") : error
     const message = error instanceof Error ? error.message : "Cursor summary failed"
     throw new CursorSummarizeError(message, { cause: error })
   } finally {
@@ -1917,7 +1921,7 @@ export async function summarizeForHostCompaction(input: {
     await saveCompactionSnapshot(sessionKey, conversationId)
   }
   const summary = await runSummarizeAction({
-    target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
+    target, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,
     ...(input.recordStep ? { recordStepFor: conversationId } : {}),
   })
   if (sessionKey && !input.recordStep) rememberAnsweredSummary(sessionKey, conversationId, summary)

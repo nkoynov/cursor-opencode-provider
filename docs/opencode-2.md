@@ -75,7 +75,7 @@ same and the next turn continues on the summarized checkpoint.
   `compaction.background: false` to skip them.
 - A failed summary fails the compaction (`compaction.failed`) without a 413 or
   an overflow message, so OpenCode neither shrinks nor retries it. A summary
-  Cursor returns as model marker tokens or under 100 characters (seen once:
+  Cursor returns empty, as model marker tokens or under 100 visible characters (seen once:
   `[toxicity=0]<bos>`) is asked for again once, then fails the same way; the
   conversation keeps its checkpoint.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.

@@ -74,6 +74,18 @@ describe("isDegenerateSummary", () => {
     expect(isDegenerateSummary(`[toxicity=0]<bos>${"x".repeat(MIN_SUMMARY_CHARS - 1)}<eos>`)).toBe(true)
   })
 
+  it("counts neither padding inside the text, zero-width characters nor other models' turn markers", () => {
+    for (const text of [
+      `Summary:${" ".repeat(200)}done.`,
+      `${"x\u200B".repeat(MIN_SUMMARY_CHARS - 1)}\uFEFF`,
+      `<start_of_turn>model\n${"<end_of_turn>".repeat(10)}`,
+      "<｜end▁of▁sentence｜>".repeat(8),
+    ]) {
+      expect(text.trim().length).toBeGreaterThanOrEqual(MIN_SUMMARY_CHARS)
+      expect(isDegenerateSummary(text)).toBe(true)
+    }
+  })
+
   it("keeps any summary of the template's size, marker tokens or not", () => {
     const short = "## Objective\n- Say hello.\n\n## Progress\n- The user greeted the agent and the agent replied; nothing else happened yet." +
       "\n\n## Next\n- Wait for the user's first real request."
@@ -88,14 +100,15 @@ describe("summarize_action Run", () => {
   it("returns the SummaryUpdate text, stores the checkpoint and answers request_context_args", async () => {
     const blobId = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
     const checkpoint = message([{ no: 6, value: blobId }])
+    const summary = "Summary:\n1. Primary Request and Intent:\n" + "- Build the parser and its tests.\n".repeat(4)
     const { stream, writes, destroyed } = fakeStream([
       frame(message([{ no: 2, value: message([{ no: 1, value: 7 }, { no: 10, value: empty }]) }])),
       frame(update(10)),
       frame(message([{ no: 4, value: message([{ no: 1, value: 3 }, { no: 3, value: message([
-        { no: 1, value: blobId }, { no: 2, value: message([{ no: 1, value: "Summary:\n1. Primary Request" }]) },
+        { no: 1, value: blobId }, { no: 2, value: message([{ no: 1, value: summary }]) },
       ]) }]) }])),
       frame(update(11)),
-      frame(update(9, message([{ no: 1, value: "Summary:\n1. Primary Request" }]))),
+      frame(update(9, message([{ no: 1, value: summary }]))),
       frame(message([{ no: 3, value: checkpoint }])),
       frame(update(14)),
     ])
@@ -108,7 +121,7 @@ describe("summarize_action Run", () => {
       heartbeatMs: 60_000,
     }, deps)
 
-    expect(result.summary).toBe("Summary:\n1. Primary Request")
+    expect(result.summary).toBe(summary)
     expect(result.source).toBe("update")
     expect(seen).toEqual([checkpoint])
     expect(getConversationBlob("conv-live", blobId)).toBeDefined()
@@ -135,11 +148,26 @@ describe("summarize_action Run", () => {
     expect(checkpointSummaryText(checkpoint, (id) => getConversationBlob("conv-live", id))).toBe("From the checkpoint")
   })
 
-  it("fails without a summary, before turn_ended, and on a Connect end-stream", async () => {
+  it("prefers the checkpoint's summary to a degenerate streamed one", async () => {
+    const blobId = Uint8Array.from({ length: 32 }, (_, i) => 200 + i)
+    const real = "## Objective\n" + "- Build the parser and its tests.\n".repeat(5)
+    setConversationBlob("conv-live", blobId, message([{ no: 1, value: real }]))
+    const { stream } = fakeStream([
+      frame(update(9, message([{ no: 1, value: "[toxicity=0]<bos>" }]))),
+      frame(message([{ no: 3, value: message([{ no: 6, value: blobId }]) }])),
+      frame(update(14)),
+    ])
+    const result = await pumpSummarizeRun(stream, {
+      conversationId: "conv-live", blobs: { conversationId: "conv-live" }, requestContext: {}, heartbeatMs: 60_000,
+    }, deps)
+    expect(result).toMatchObject({ summary: real, source: "checkpoint" })
+  })
+
+  it("returns an empty summary for the caller to judge, and fails before turn_ended and on a Connect end-stream", async () => {
     const run = (frames: Array<{ flags: number; payload: Uint8Array }>) => pumpSummarizeRun(fakeStream(frames).stream, {
       conversationId: "c", blobs: { conversationId: "c" }, requestContext: {}, heartbeatMs: 60_000,
     }, deps)
-    await expect(run([frame(update(14))])).rejects.toBeInstanceOf(CursorSummarizeError)
+    expect((await run([frame(update(14))])).summary).toBe("")
     await expect(run([frame(update(9, message([{ no: 1, value: "partial" }])))])).rejects.toBeInstanceOf(CursorSummarizeError)
     const endStream = { flags: 0x02, payload: new TextEncoder().encode(JSON.stringify({ error: { code: "resource_exhausted" } })) }
     await expect(run([endStream])).rejects.toThrow("end-stream")
