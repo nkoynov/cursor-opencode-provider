@@ -13,7 +13,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { CursorLocalCancellationError } from "../src/errors.js"
+import { CursorLocalCancellationError, CursorServerError } from "../src/errors.js"
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -1643,6 +1643,30 @@ describe("native compaction retries", () => {
     await notifyHostInterrupt(SESSION, "user")
     expect(await pending).toBeInstanceOf(CursorLocalCancellationError)
     expect(Date.now() - stoppedAt).toBeLessThan(2_000)
+    expect(runs).toHaveLength(0)
+  }, 30_000)
+
+  it("a host Stop that came while the history import failed to open skips its retry backoff", async () => {
+    script = (run, message) => answer(run, message)
+    let calls = 0
+    const language = createCursor({
+      name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      getAccessToken: async () => {
+        // The first call resolves the compaction's target; the second opens the import.
+        if (++calls !== 2) return "example-token"
+        await notifyHostInterrupt(SESSION, "user")
+        throw new CursorServerError("Cursor API error (code=unavailable)", {
+          transient: true, replaySafe: true, code: "unavailable", retryAfterMs: 1_000,
+        })
+      },
+    }).languageModel("composer-2.5")
+    const startedAt = Date.now()
+    const failure = await Promise.resolve(language.doStream({
+      headers: { "x-opencode-session-id": SESSION }, prompt: [user("Build it"), assistant("OTHER MODEL WORK")], tools: [],
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...hook } },
+    } as LanguageModelV3CallOptions)).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(CursorLocalCancellationError)
+    expect(Date.now() - startedAt).toBeLessThan(900)
     expect(runs).toHaveLength(0)
   }, 30_000)
 

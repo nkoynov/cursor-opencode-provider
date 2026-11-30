@@ -744,7 +744,10 @@ function sleepForRetry(
   signal?: AbortSignal,
   owner?: { stoppedWithSessionId?: string; requestedAt: number },
 ): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"))
+  const previousStop = owner?.stoppedWithSessionId ? hostInterrupts.get(owner.stoppedWithSessionId) : undefined
+  if (signal?.aborted || (previousStop && owner!.requestedAt < previousStop.at)) {
+    return Promise.reject(new CursorLocalCancellationError("Cursor retry cancelled"))
+  }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(finish, delayMs)
     const onAbort = () => finish(new CursorLocalCancellationError("Cursor retry cancelled"))
