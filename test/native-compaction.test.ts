@@ -6,6 +6,7 @@
  * 2026-11-28: summary updates, a checkpoint, an empty `turn_ended`.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -70,6 +71,8 @@ let server: http2.Http2Server
 let client: http2.ClientHttp2Session
 let runs: Run[] = []
 let script: (run: Run, message: Record<string, any>) => void = () => {}
+/** Next streams end without reading their request, so a large upload is cut off: bare, or with this Connect error code. */
+let cutUploads: Array<string | undefined> = []
 const savedProxy: Record<string, string | undefined> = {}
 
 function frame(payload: Uint8Array): Buffer {
@@ -87,6 +90,15 @@ beforeAll(async () => {
   server.on("stream", (stream) => {
     stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
+    if (cutUploads.length > 0) {
+      const code = cutUploads.shift()
+      setTimeout(() => {
+        if (stream.closed) return
+        if (code) stream.end(connectEndFrame(JSON.stringify({ error: { code } })))
+        else stream.end()
+      }, 100)
+      return
+    }
     let pending = Buffer.alloc(0)
     let run: Run | undefined
     stream.on("data", (chunk: Buffer) => {
@@ -170,6 +182,7 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
+  cutUploads = []
 })
 
 const checkpoint = (n: number) => Uint8Array.from([0x2a, 5, 8, 42, 16, 0x80, n])
@@ -1087,6 +1100,83 @@ describe("native compaction with a degenerate summary", () => {
     expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
       .toBe(`${REAL_SUMMARY}<eos>`)
     expect(runs).toHaveLength(2)
+  })
+})
+
+describe("native compaction retries", () => {
+  const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+  const unauthenticated = () => connectEndFrame(JSON.stringify({ error: { code: "unauthenticated" } }))
+  /** Past the stream's 64 KiB window once gzipped. */
+  const large = () => crypto.randomBytes(300_000).toString("base64")
+  async function compactRenewing(prompt: LanguageModelV3Prompt) {
+    let renewals = 0
+    const language = createCursor({
+      name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      getAccessToken: async (request?: { forceRefresh?: boolean }) => {
+        if (request?.forceRefresh) renewals++
+        return renewals ? "renewed-token" : "example-token"
+      },
+    }).languageModel("composer-2.5")
+    const { stream } = await language.doStream({
+      headers: { "x-opencode-session-id": SESSION }, prompt, tools: [],
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...hook } },
+    } as LanguageModelV3CallOptions)
+    const parts: LanguageModelV3StreamPart[] = []
+    for await (const part of stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) parts.push(part)
+    return { text: textOf(parts), renewals }
+  }
+
+  it("sends a history-import Run again whose first upload Cursor cut off, as OpenCode 2.x's hook cannot", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = [undefined]
+    expect(textOf(await compaction([user(large()), assistant("OTHER MODEL WORK")], hook))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(2)
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+  })
+
+  it("renews a credential Cursor rejects during the history-import upload once", async () => {
+    script = (run, message) => answer(run, message)
+    cutUploads = ["unauthenticated"]
+    const { text, renewals } = await compactRenewing([user(large()), assistant("OTHER MODEL WORK")])
+    expect(text).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(2)
+  })
+
+  it("renews a credential Cursor rejects on the history-import Run once", async () => {
+    let rejected = false
+    script = (run, message) => {
+      if (!rejected && message.run_request?.action?.user_message_action) {
+        rejected = true
+        run.raw(unauthenticated())
+        return
+      }
+      answer(run, message)
+    }
+    const { text, renewals } = await compactRenewing([user("Build it"), assistant("OTHER MODEL WORK")])
+    expect(text).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
+
+  it("renews a credential Cursor rejects on the summary Run once", async () => {
+    let rejected = false
+    script = (run, message) => {
+      if (!rejected && message.run_request?.action?.summarize_action) {
+        rejected = true
+        run.raw(unauthenticated())
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const { text, renewals } = await compactRenewing([user("Hello"), assistant("Cursor answer")])
+    expect(text).toBe("CURSOR SUMMARY")
+    expect(renewals).toBe(1)
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
   })
 })
 

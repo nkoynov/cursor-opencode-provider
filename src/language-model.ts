@@ -1519,6 +1519,11 @@ type CompactionTarget = {
   maxMode: boolean
 }
 
+function isCredentialRenewable(options: CreateCursorOptions): boolean {
+  return Boolean(options.getAccessToken)
+    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+}
+
 async function resolveCompactionTarget(
   modelId: string,
   options: CreateCursorOptions,
@@ -1600,29 +1605,42 @@ async function runSummarizeAction(input: {
   })
   let latestCheckpoint: Uint8Array | undefined
   let result!: Awaited<ReturnType<typeof pumpSummarizeRun>>
+  let token = target.token
+  let credentialRenewed = !isCredentialRenewable(input.options)
   try {
     // A degenerate summary (seen: "[toxicity=0]<bos>") is retried once from the same checkpoint, then fails.
     for (let attempt = 0; ; attempt++) {
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
       latestCheckpoint = undefined
-      const stream = await openRunWithRequest(target.token, {
-        baseURL: target.agentBaseUrl,
-        headers: input.options.headers,
-      }, summarizeRequest(), "summarize", {
-        signal: stop.signal,
-        stoppedWithSessionId: sessionKey,
-        requestedAt: input.requestedAt,
-        ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
-      })
-      const attempted = await pumpSummarizeRun(stream, {
-        conversationId,
-        blobs: { conversationId },
-        requestContext,
-        heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
-        signal: stop.signal,
-        cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
-        onCheckpoint: (bytes) => { latestCheckpoint = bytes },
-      }, { endStreamError: connectFrameError })
+      let attempted: Awaited<ReturnType<typeof pumpSummarizeRun>>
+      try {
+        const stream = await openRunWithRequest(token, {
+          baseURL: target.agentBaseUrl,
+          headers: input.options.headers,
+        }, summarizeRequest(), "summarize", {
+          signal: stop.signal,
+          stoppedWithSessionId: sessionKey,
+          requestedAt: input.requestedAt,
+          ...(summarizeReadIdleMsForTests !== undefined ? { readIdleMs: summarizeReadIdleMsForTests } : {}),
+        })
+        attempted = await pumpSummarizeRun(stream, {
+          conversationId,
+          blobs: { conversationId },
+          requestContext,
+          heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
+          signal: stop.signal,
+          cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
+          onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+        }, { endStreamError: connectFrameError })
+      } catch (error) {
+        // A summary Run changes nothing until it completes, so it can always go again on a renewed token.
+        if (credentialRenewed || stop.signal.aborted || !isRejectedCredentialError(error)) throw error
+        credentialRenewed = true
+        trace(`summarize: credential rejected conversationId=${conversationId} — renewing the token and summarizing once more`)
+        token = await resolveRunBearerToken(input.options, true)
+        attempt--
+        continue
+      }
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
       if (!isDegenerateSummary(attempted.summary)) {
         result = attempted
@@ -1844,19 +1862,49 @@ export async function summarizeForHostCompaction(input: {
       cursor: { ...cursorOptions, [CURSOR_COMPACTION_OPTION]: false, [CURSOR_COMPACTION_HOOK_OPTION]: undefined },
     },
   }
-  const openImport = async (recovery?: CursorRunRecovery) =>
-    startSession(modelId, await resolveRunBearerToken(options), importCall, options, {
+  const retryPolicy = resolveRetryPolicy(options.retry)
+  const retryBudget = newRetryBudget()
+  let credentialRenewed = !isCredentialRenewable(options)
+  let forceCredentialRefresh = false
+  const openImport = async (recovery?: CursorRunRecovery) => {
+    const forceRefresh = forceCredentialRefresh
+    forceCredentialRefresh = false
+    return startSession(modelId, await resolveRunBearerToken(options, forceRefresh), importCall, options, {
       recovery, importHistory: true, requestedAt,
     })
-  let session = await openImport()
+  }
+  // OpenCode 2.x's hook cannot send the compaction again, and a fresh call could decide it differently:
+  // a first upload Cursor never read goes again here, within the import's retry budget.
+  let session: CursorSession | undefined
+  for (let attempt = 1; !session; attempt++) {
+    try {
+      session = await openImport()
+    } catch (error) {
+      const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor history import failed" })
+      if (signal?.aborted || error instanceof CursorLocalCancellationError || !failure.replaySafe) throw error
+      if (!credentialRenewed && isRejectedCredentialError(failure)) {
+        credentialRenewed = forceCredentialRefresh = true
+        continue
+      }
+      if (!failure.transient || waitsForNetwork(failure, retryPolicy)) throw error
+      reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
+      trace(`summarize: history import upload failed attempt=${attempt} err=${failure.message} — sending it again`)
+      await sleepForRetry(retryDelayMs(failure, attempt, retryPolicy), signal)
+    }
+  }
   session = await pumpWithRecovery({
     initialSession: session,
     controller: discardingController(),
     abortSignal: signal,
-    retryPolicy: resolveRetryPolicy(options.retry),
+    retryPolicy,
+    retryBudget,
     ignoreSteers: true,
     recover: (recovery) => openImport(recovery),
     onSession: (next) => { session = next },
+    renewRejectedCredential: () => {
+      if (credentialRenewed) return false
+      credentialRenewed = forceCredentialRefresh = true
+    },
   })
   const conversationId = session.conversationId
   const checkpoint = getCheckpoint(conversationId)
@@ -2033,8 +2081,7 @@ async function doStreamImpl(
   // token it was opened with. After Cursor rejects the credential, the next
   // open asks the source for a forced renewal.
   let forceCredentialRefresh = false
-  const credentialRenewable = Boolean(options.getAccessToken)
-    || (!options.accessToken && options.apiKey !== undefined && isExchangeableApiKey(options.apiKey))
+  const credentialRenewable = isCredentialRenewable(options)
   let prefetchedToken: string | undefined
   const recoveryStop = new AbortController()
   const runSignal = callOptions.abortSignal
