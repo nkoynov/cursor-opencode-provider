@@ -447,6 +447,31 @@ describe("native compaction", () => {
     expect(text).not.toContain("CURSOR SUMMARY")
   })
 
+  it("keeps a host note OpenCode attached to its summary copy's message", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const carrierWithNote: LanguageModelV3Prompt[number] = { role: "user", content: [
+      { type: "text", text: "<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>" },
+      { type: "text", text: "<system-update>\nTools updated.\n</system-update>" },
+    ] }
+    await read({ prompt: [carrierWithNote], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toStartWith(COMPACTION_CONTINUE_TEXT)
+    expect(text).toContain("Tools updated.")
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
+  it("recognises OpenCode 2's summary copy when it trims the summary", async () => {
+    script = (run, message) => answer(run, message, "\nCURSOR SUMMARY\n\n")
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({ prompt: [carrierOnly()], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
   it("keeps no lost-request record of the continue text, which no host message holds", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

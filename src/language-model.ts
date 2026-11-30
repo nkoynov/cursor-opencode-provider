@@ -522,7 +522,7 @@ const answeredSummaryBySession = processShared("answered-compaction-summary.v1",
   () => new Map<string, { conversationId: string; summary: string }>())
 
 function rememberAnsweredSummary(sessionKey: string, conversationId: string, summary: string): void {
-  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary })
+  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary: summary.trim() })
 }
 
 /**
@@ -534,7 +534,7 @@ function takeAnsweredSummary(sessionKey: string, conversationId: string): string
   const answered = answeredSummaryBySession.get(sessionKey)
   if (answered?.conversationId !== conversationId) return undefined
   answeredSummaryBySession.delete(sessionKey)
-  return answered.summary.trim() ? answered.summary : undefined
+  return answered.summary || undefined
 }
 
 /** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
@@ -10408,7 +10408,7 @@ function userTurnStart(prompt: LanguageModelV3CallOptions["prompt"]): number {
 /** All user messages since the model's last output: OpenCode 2 sends host notes as user messages, promoted along with the user's own. */
 export function liveUserTurn(
   prompt: LanguageModelV3CallOptions["prompt"],
-  opts?: { /** Leave out user messages whose text matches. */ omit?: (text: string) => boolean },
+  opts?: { /** Leave out user text parts that match. */ omit?: (text: string) => boolean },
 ): { start: number; text: string } | undefined {
   if (prompt.at(-1)?.role !== "user") return undefined
   const start = userTurnStart(prompt)
@@ -10416,7 +10416,10 @@ export function liveUserTurn(
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
     const note = hostTailNote(message)
     if (note && note.text === undefined) return []
-    const text = extractUserText(message as unknown as Record<string, unknown>)
+    const kept = opts?.omit && Array.isArray(message.content)
+      ? { ...message, content: message.content.filter((part) => part.type !== "text" || !opts.omit!(part.text)) }
+      : message
+    const text = extractUserText(kept as unknown as Record<string, unknown>)
     return text && text !== "." && !opts?.omit?.(text) ? [text] : []
   })
   return { start, text: texts.join("\n\n") }
