@@ -1000,6 +1000,98 @@ describe("native compaction", () => {
     expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-5523")
   })
 
+  it.each([
+    ["a turn end without a checkpoint", (run: Run) => {
+      run.send({ interaction_update: { turn_ended: {} } })
+      run.end()
+    }],
+    ["an echo of its checkpoint and a cancelled end", (run: Run) => {
+      run.send({ conversation_checkpoint_update: run.request.conversation_state })
+      run.raw(connectEndFrame(JSON.stringify({ error: { code: "canceled" } })))
+    }],
+  ] as const)("keeps the deferred note of a stopped Run Cursor answers with %s, also across a restart", async (_shape, onCancel) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-6634\n</system-update>"]))
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      if (message.conversation_action?.cancel_action) onCancel(run)
+    }
+    const prompt = [user("Hello"), assistant("Cursor answer"), user("Next")]
+    const stopped = read({ prompt, tools }).then(() => undefined, (error: unknown) => error)
+    while (runs.length < 2) await Bun.sleep(10)
+    await Bun.sleep(50)
+    await notifyHostInterrupt(SESSION, "user")
+    await stopped
+    await settleRunSavesForTests()
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toContain("NOTE-6634")
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...prompt, user("Again")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-6634")
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    // Not across a restart after it was delivered: only the stopped Run's own save would bring it back.
+    await read({ prompt: [...prompt, user("Again"), assistant("Cursor answer"), user("Third")], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).not.toContain("NOTE-6634")
+  })
+
+  it("keeps the deferred note of a stopped Run across a restart before the next turn", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-7745\n</system-update>"]))
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      if (message.conversation_action?.cancel_action) {
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const prompt = [user("Hello"), assistant("Cursor answer"), user("Next")]
+    const stopped = read({ prompt, tools }).then(() => undefined, (error: unknown) => error)
+    while (runs.length < 2) await Bun.sleep(10)
+    await Bun.sleep(50)
+    await notifyHostInterrupt(SESSION, "user")
+    await stopped
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...prompt, user("Again")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-7745")
+  })
+
+  it("still leaves out OpenCode 2's summary copy after a host Stop on the first Run after a compaction", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 2) return answer(run, message)
+      if (message.conversation_action?.cancel_action) run.end()
+    }
+    const stopped = read({ prompt: [carrierOnly()], tools }).then(() => undefined, (error: unknown) => error)
+    while (runs.length < 3) await Bun.sleep(10)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain(COMPACTION_CONTINUE_TEXT)
+    await Bun.sleep(50)
+    await notifyHostInterrupt(SESSION, "user")
+    await stopped
+    await settleRunSavesForTests()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [carrierOnly(), user("Again")], tools })
+    const text = runs[3]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Again")
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
   it("does not send a lost Run's notes again after the rebuild delivered them", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })

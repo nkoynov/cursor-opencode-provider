@@ -2520,10 +2520,10 @@ async function doStreamImpl(
               appendUndeliveredHostNotes(activeSession.openCodeSessionId, activeSession.userTurnHostNotes)
               if (!lostRequest) void saveSessionSnapshot(activeSession.openCodeSessionId, activeSession.conversationId)
             }
-            // A resend of the same request still carries OpenCode's summary copy, which Cursor holds.
-            if (!activeSession.requestCheckpointed) restoreAnsweredSummary?.()
             sessionManager.close(activeSession)
           }
+          // A resend of the same request, also after a Stop, still carries OpenCode's summary copy, which Cursor holds.
+          if (!activeSession.requestCheckpointed) restoreAnsweredSummary?.()
           try {
             controller.error(hostFacingError(e, { modelId }))
           } catch {
@@ -4777,16 +4777,15 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   }
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
   const saved = outcome === "turn-ended" || outcome === "cancelled"
-  if (!saved) {
-    keepUndeliveredHostNotes(session)
-    // No checkpoint holds the request, so the deferred notes it carried go with the next one.
-    if (session.openCodeSessionId && session.userTurnHostNotes?.length && !session.requestCheckpointed) {
-      appendUndeliveredHostNotes(session.openCodeSessionId, session.userTurnHostNotes)
-    }
-  }
+  if (!saved) keepUndeliveredHostNotes(session)
+  // No checkpoint holds the request, so the deferred notes it carried go with the next one, saved or not:
+  // Cursor can end a cancel with `turn_ended` or an echo of the Run's own checkpoint.
+  const ownNotesBack = !!session.openCodeSessionId && !!session.userTurnHostNotes?.length && !session.requestCheckpointed
+  if (ownNotesBack) appendUndeliveredHostNotes(session.openCodeSessionId!, session.userTurnHostNotes!)
   sessionManager.close(session, "host-interrupted")
   // Closing leaves the conversation's checkpoint and blobs in place for this save.
   if (!saved) await persistRunInProgress(session, "host interrupt")
+  else if (ownNotesBack) await saveSessionSnapshot(session.openCodeSessionId!, session.conversationId)
 }
 
 const HOST_INTERRUPT_MEMORY_MS = 10 * 60_000
