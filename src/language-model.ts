@@ -1662,13 +1662,18 @@ async function runSummarizeAction(input: {
       }
       if (stop.signal.aborted) throw new CursorLocalCancellationError("Cursor summary cancelled")
       cursorAnswered = true
-      if (!isDegenerateSummary(attempted.summary)) {
+      // Without a checkpoint the conversation still holds everything the summary was to replace.
+      if (!isDegenerateSummary(attempted.summary) && latestCheckpoint) {
         result = attempted
         break
       }
-      trace(`summarize: degenerate summary conversationId=${conversationId} attempt=${attempt} ` +
-        `chars=${attempted.summary.length} text=${JSON.stringify(attempted.summary.slice(0, 80))}`)
-      if (attempt > 0) throw new CursorSummarizeError("Cursor's summary Run returned no usable summary")
+      trace(`summarize: ${latestCheckpoint ? "degenerate summary" : "no checkpoint"} conversationId=${conversationId} ` +
+        `attempt=${attempt} chars=${attempted.summary.length} text=${JSON.stringify(attempted.summary.slice(0, 80))}`)
+      if (attempt > 0) {
+        throw new CursorSummarizeError(latestCheckpoint
+          ? "Cursor's summary Run returned no usable summary"
+          : "Cursor's summary Run stored no checkpoint")
+      }
     }
   } catch (error) {
     // A failed summary ends the compaction. Replay-safe offline failures still

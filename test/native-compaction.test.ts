@@ -1470,6 +1470,50 @@ describe("native compaction with a degenerate summary", () => {
     expect(runs).toHaveLength(2)
   })
 
+  const withoutCheckpoint = (run: Run, message: Record<string, any>) => {
+    run.send({ interaction_update: { summary: { summary: REAL_SUMMARY } } })
+    run.send({ interaction_update: { turn_ended: {} } })
+    run.end()
+  }
+
+  it("asks once more for a summary whose Run stored no checkpoint", async () => {
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && runs.filter((each) => each.request?.action?.summarize_action).length === 1) {
+        withoutCheckpoint(run, message)
+        return
+      }
+      answer(run, message, REAL_SUMMARY)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(Array.from(checkpoint(93)))
+  })
+
+  it("fails the compaction when the summary Run stores no checkpoint twice, keeping everything as before", async () => {
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action) {
+        withoutCheckpoint(run, message)
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    const failure = await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    expect((failure as APICallError).responseHeaders?.["x-should-retry"]).toBe("false")
+    expect(runs).toHaveLength(3)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(before)
+    // Nothing was summarized: OpenCode's next request keeps its history.
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user(`<conversation-checkpoint>\n<summary>\n${REAL_SUMMARY}\n</summary>\n</conversation-checkpoint>`)], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("## Objective")
+  })
+
   it("retries an empty summary once, as it does a degenerate one", async () => {
     script = summaries("", REAL_SUMMARY)
     await read({ prompt: [user("Hello")], tools })
