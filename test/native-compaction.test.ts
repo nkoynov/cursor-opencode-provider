@@ -906,6 +906,52 @@ describe("native compaction", () => {
       { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "cursor_plan_stage", output: { type: "text", value: "Approved" } }] },
     ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
     expect(getActiveCursorMode(SESSION)).toBe(denied ? "plan" : "agent")
+    const delivered = JSON.stringify(runs[0]!.received.find((message) => message.exec_client_message))
+    if (denied) expect(delivered).toContain("Execution remains blocked by the session's edit rule.")
+    else expect(delivered).toContain("Approved")
+  })
+
+  it("imports the history over a model-switch stop the provider made, then forgets the stop", async () => {
+    const answerText = "OPUS 4.8 ANSWER"
+    const stored = new Uint8Array(Buffer.from(JSON.stringify({
+      role: "assistant", id: "1", content: [{ type: "text", text: answerText }],
+      providerOptions: { cursor: { anthropicNativeContent: JSON.stringify([
+        { type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
+        { type: "text", text: answerText },
+      ]) } },
+    })))
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1) {
+        if (message.run_request) {
+          run.send({ interaction_update: { text_delta: { text: answerText } } })
+          run.send({ kv_server_message: { id: 1, set_blob_args: {
+            blob_id: crypto.createHash("sha256").update(stored).digest(), blob_data: stored,
+          } } })
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { step_completed: { step_id: 1, step_duration_ms: 5 } } })
+          run.send({ interaction_update: { turn_ended: {} } })
+        }
+        if (message.conversation_action?.cancel_action) run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const opus = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root })
+      .languageModel("claude-opus-5-5")
+    const { stream } = await opus.doStream({
+      headers: { "x-opencode-session-id": SESSION }, prompt: [user("Hello"), assistant("Cursor answer"), user("Explain it")], tools,
+    } as LanguageModelV3CallOptions)
+    const parts: LanguageModelV3StreamPart[] = []
+    for await (const part of stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) parts.push(part)
+    const stopped = textOf(parts)
+    expect(stopped).toContain("**Stopped:**")
+    expect(peekModelFallbackStop(SESSION)?.checkpointHoldsTurn).toBe(false)
+    await compaction([user("Hello"), assistant("Cursor answer"), user("Explain it"), assistant(stopped)],
+      { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(runs[2]!.request.action.user_message_action)).toContain("Explain it")
+    expect(peekModelFallbackStop(SESSION)).toBeUndefined()
   })
 
   it.each([["build", true], ["plan", false]] as const)(

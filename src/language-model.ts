@@ -1827,7 +1827,7 @@ export async function summarizeForHostCompaction(input: {
     const lostRequest = !!lost && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     // A turn stopped for a model switch was rolled back past host tools it ran, or past its own request.
     const stop = peekModelFallbackStop(sessionKey)
-    const stoppedTools = !!stop && (stop.unrecordedTools.length > 0 || !stop.checkpointHoldsTurn)
+    const stopNeedsHistory = !!stop && (stop.unrecordedTools.length > 0 || !stop.checkpointHoldsTurn)
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
@@ -1835,7 +1835,7 @@ export async function summarizeForHostCompaction(input: {
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
     if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !unansweredSteer && !lostRequest
-      && !stoppedTools) {
+      && !stopNeedsHistory) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1850,7 +1850,7 @@ export async function summarizeForHostCompaction(input: {
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
         : unansweredSteer ? "unanswered-steer" : lostRequest ? "lost-request"
-        : stoppedTools ? "model-switch-stop" : "no-checkpoint"}`)
+        : stopNeedsHistory ? "model-switch-stop" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")
