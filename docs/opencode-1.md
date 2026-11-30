@@ -146,7 +146,8 @@ messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. A Stop cancels a summary in progress and
 the conversation keeps its checkpoint. A failed summary fails the compaction;
 nothing is reseeded. A summary that is empty, model marker tokens or under 100
-visible characters is asked for again once before it fails.
+visible characters, or whose Run stores no checkpoint, is asked for again once
+before it fails.
 
 ## Planning and session edit rules
 

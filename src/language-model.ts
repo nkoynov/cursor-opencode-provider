@@ -1410,7 +1410,8 @@ export function createCursorLanguageModel(
           // Already shaped for the host: a context-overflow 413 must keep its
           // status so the host compacts instead of retrying.
           if (APICallError.isInstance(error)) throw error
-          const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor Run setup failed" })          // A laptop with no network must not burn the 10-attempt budget. OpenCode
+          const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor Run setup failed" })
+          // A laptop with no network must not burn the 10-attempt budget. OpenCode
           // stops the turn once this throws, so the wait stays inside the provider.
           if (failure.replaySafe && waitsForNetwork(failure, retryPolicy)) {
             // Fork: Cursor answered this setup (a gzip refusal) before the failure, so it is a new outage.

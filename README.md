@@ -252,7 +252,7 @@ Trust model and reporting: [SECURITY.md](SECURITY.md). Disclaimer: [DISCLAIMER.m
   - Cursor stores a step only after its tool results, so the first switched step's tool calls have already run; the message lists them and the next request is told.
   - The switched step's text stays visible above the message, though it is not kept.
   - Accepting resends the stopped request's text, not its attached files.
-  - The reply counts as the override only when it is the user's only message after the stop. If its first Run is restarted before any output, it is handled as an ordinary message. A host completion arriving with the reply is not passed on, and a switch in a step whose pending tool a new user turn cancels is not caught.
+  - The reply counts as the override only when it is the user's only message after the stop. If its first Run is restarted before any output, it is handled as an ordinary message. A switch in a step whose pending tool a new user turn cancels is not caught.
 - **Early steers on OpenCode 2 have gaps** — a plain-text steer sent mid-step is injected into the Run and answered there; the copy OpenCode promotes at the next step boundary is not sent again. Gaps:
   - OpenCode records the promoted message after the reply that answered it; a Run without a checkpoint (history import or rebase) replays it as it stands.
   - If auto-compaction runs exactly where an answered steer is promoted, it is answered again.
