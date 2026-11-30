@@ -741,6 +741,51 @@ describe("native compaction", () => {
     expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
   })
 
+  it("notices another model's answer after an import whose summary failed, and resumes the import without one", async () => {
+    let failSummary = true
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+    const hookPrompt = [user("Build it"), assistant("OTHER MODEL WORK")]
+    expect(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    const imported = runs[0]!.request.conversation_id
+    const importCheckpoint = Array.from(getCheckpoint(imported)!)
+    await read({ prompt: [...hookPrompt, user("Next")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(imported)
+    expect(Array.from(runs[2]!.request.conversation_state)).toEqual(importCheckpoint)
+    await read({ prompt: [...hookPrompt, user("Next"), assistant("Cursor answer"), user("Ask the other model"),
+      assistant("FOREIGN MODEL DID IMPORTANT WORK"), user("Now Cursor continues")], tools })
+    const next = runs[3]!.request
+    expect(next.conversation_id).not.toBe(imported)
+    expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
+  })
+
+  it("notices another model's answer right after an import whose summary failed", async () => {
+    let failSummary = true
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+    const hookPrompt = [user("Build it"), assistant("OTHER MODEL WORK")]
+    await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    const imported = runs[0]!.request.conversation_id
+    await read({ prompt: [...hookPrompt, user("Ask the other model"), assistant("FOREIGN MODEL DID IMPORTANT WORK"),
+      user("Now Cursor continues")], tools })
+    const next = runs[2]!.request
+    expect(next.conversation_id).not.toBe(imported)
+    expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
+  })
+
   it("keeps a drained held turn's deferred notes when the compaction still imports", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })

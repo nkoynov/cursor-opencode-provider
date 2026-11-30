@@ -221,25 +221,12 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
   }
 }
 
-/**
- * Decide whether the host history moved past this Cursor conversation.
- * Returns undefined when there is no evidence either way (no record for this
- * conversation, or no assistant turn yet), so unknown state never forces a
- * rebase.
- */
-export function detectForeignHistory(input: {
-  sessionKey: string | undefined
-  conversationId: string
-  prompt: LanguageModelV3CallOptions["prompt"]
-}): ForeignHistoryReason | undefined {
-  if (!input.sessionKey) return undefined
-  const entry = provenanceBySession.get(input.sessionKey)
-  if (!entry || entry.conversationId !== input.conversationId) return undefined
-
-  let lastAssistant: (typeof input.prompt)[number] | undefined
-  for (let i = input.prompt.length - 1; i >= 0; i--) {
-    if (input.prompt[i]!.role === "assistant") {
-      lastAssistant = input.prompt[i]
+/** The host's latest assistant message as a step, or undefined when it gives no evidence. */
+function latestHostStep(prompt: LanguageModelV3CallOptions["prompt"]): EmittedStep | undefined {
+  let lastAssistant: (typeof prompt)[number] | undefined
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    if (prompt[i]!.role === "assistant") {
+      lastAssistant = prompt[i]
       break
     }
   }
@@ -258,7 +245,41 @@ export function detectForeignHistory(input: {
   }
   // A turn carrying only typed reasoning gives no evidence either way.
   if (toolCallIds.length === 0 && !text) return undefined
-  const host = { toolCallIds, text: text.slice(0, MAX_TEXT_CHARS), textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS) }
+  return {
+    toolCallIds: toolCallIds.slice(0, MAX_TOOL_CALL_IDS),
+    text: text.slice(0, MAX_TEXT_CHARS),
+    textWithReasoning: textWithReasoning.slice(0, MAX_TEXT_CHARS),
+  }
+}
+
+/**
+ * A history import put the host history in this conversation. Its latest
+ * assistant message is recorded as the step before an empty stopped one: the
+ * same history is not foreign, a later answer is, and this provider owes no
+ * tool results for it.
+ */
+export function recordImportedHistory(sessionKey: string, conversationId: string, prompt: LanguageModelV3CallOptions["prompt"]): void {
+  const previous = latestHostStep(prompt)
+  if (!previous) return
+  touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous, stepPending: false })
+}
+
+/**
+ * Decide whether the host history moved past this Cursor conversation.
+ * Returns undefined when there is no evidence either way (no record for this
+ * conversation, or no assistant turn yet), so unknown state never forces a
+ * rebase.
+ */
+export function detectForeignHistory(input: {
+  sessionKey: string | undefined
+  conversationId: string
+  prompt: LanguageModelV3CallOptions["prompt"]
+}): ForeignHistoryReason | undefined {
+  if (!input.sessionKey) return undefined
+  const entry = provenanceBySession.get(input.sessionKey)
+  if (!entry || entry.conversationId !== input.conversationId) return undefined
+  const host = latestHostStep(input.prompt)
+  if (!host) return undefined
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
   if (sameStep(entry, host)) return undefined

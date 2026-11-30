@@ -48,6 +48,7 @@
 
 ### Fixed
 
+- After a compaction's history import whose summary then failed, another model's answer before Cursor's next step is noticed again, and that step rebuilds from the host history instead of resuming the import without it. The import records the host's latest assistant message as the conversation's last step, so a compaction sent again over the same history still summarizes the import in place.
 - A CreatePlan approval that a compaction delivers to the held turn now moves the host out of `plan`. On OpenCode 2.x the compaction selects the `build` agent without starting a turn, since OpenCode continues the turn after its compaction (`session.switchAgent` applies from the next model call); on OpenCode 1.x the switch waits for the end of the turn the host continues. Before, the switch stayed with the ended Run and was dropped, so the host stayed in `plan` and the next Run put Cursor back in plan mode.
 - On OpenCode 1.x, a `plan_exit` approval that a compaction delivers to the held turn is approved when the session went on in `build`, instead of always being refused: the classic plugin passes the agent of the session's newest user message with a compaction call (none when it cannot read the messages, which still refuses).
 - The first Run after an OpenCode 2.x compaction recognises OpenCode's copy of the summary also when the host trimmed it, and leaves out only that copy's text, so a host note attached to the same message still reaches Cursor.

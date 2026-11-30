@@ -267,6 +267,7 @@ import {
   detectForeignHistory,
   finishEmittedStep,
   recordEmittedPart,
+  recordImportedHistory,
   resumeEmittedStep,
   getTurnProvenance,
   trackTurnProvenance,
@@ -1922,6 +1923,7 @@ export async function summarizeForHostCompaction(input: {
   clearUnansweredEarlySteers(sessionKey)
   if (sessionKey) {
     forgetModelFallbackStop(sessionKey)
+    recordImportedHistory(sessionKey, conversationId, history)
     await saveCompactionSnapshot(sessionKey, conversationId)
   }
   const summary = await runSummarizeAction({
