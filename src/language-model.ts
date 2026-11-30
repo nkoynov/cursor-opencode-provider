@@ -1918,13 +1918,15 @@ export async function summarizeForHostCompaction(input: {
   const conversationId = session.conversationId
   const checkpoint = getCheckpoint(conversationId)
   if (!checkpoint?.length) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
-  // The import holds the host history the steer and the stopped turn are in, also when its summary fails;
-  // the import's turn-end save copied the steer receipts before this.
+  // The import replaces the conversation Cursor took the steer and the stopped turn in, also when its summary
+  // fails: a steer the host already promoted is in the imported history, one it promotes later goes out then.
+  // The import's turn-end save copied the steer receipts before this.
   clearUnansweredEarlySteers(sessionKey)
   if (sessionKey) {
     forgetModelFallbackStop(sessionKey)
     recordImportedHistory(sessionKey, conversationId, history)
-    await saveCompactionSnapshot(sessionKey, conversationId)
+    // Captured now and queued before the summary's own save; the summary need not wait for the write.
+    void saveCompactionSnapshot(sessionKey, conversationId)
   }
   const summary = await runSummarizeAction({
     target, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,

@@ -672,6 +672,37 @@ describe("native compaction", () => {
     expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
   })
 
+  it("opens the summary Run without waiting for the import's snapshot write", async () => {
+    let armed = false
+    let summaryOpened = false
+    let releaseWrites: () => void = () => {}
+    const writesReleased = new Promise<void>((resolve) => { releaseWrites = resolve })
+    let blockedWhenSummaryOpened = false
+    let blocked = 0
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action) {
+        summaryOpened = true
+        blockedWhenSummaryOpened = blocked > 0
+        releaseWrites()
+      }
+      answer(run, message)
+      if (message.run_request?.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK) armed = true
+    }
+    setConversationPersistenceHookForTests(async (phase) => {
+      if (phase !== "before-write" || !armed || summaryOpened) return
+      blocked++
+      await Promise.race([writesReleased, new Promise((resolve) => setTimeout(resolve, 2_000))])
+      blocked--
+    })
+    try {
+      expect(textOf(await compaction([user("Build it"), assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+        .toBe("CURSOR SUMMARY")
+      expect(blockedWhenSummaryOpened).toBe(true)
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+    }
+  })
+
   it("bills nothing for the discarded history-import turn, leaving the session's outstanding cost to its next step", async () => {
     script = (run, message) => answer(run, message)
     billingLedger.recordReal(SESSION, 0.25)
