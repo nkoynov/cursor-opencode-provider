@@ -1934,9 +1934,8 @@ function compactionSummaryStream(summary: string, mode: CompactionMode): Readabl
 }
 
 /**
- * A compaction call (1.x: the compaction agent's doStream; 2.x: the hook's own
- * call, since the hook answers the host before its model call, or the host's
- * call when the hook had no language model yet).
+ * A compaction call (1.x: the compaction agent's doStream; 2.x: only the
+ * hook's own call, since the hook answers the host before its model call).
  */
 async function compactionStream(
   modelId: string,
@@ -1946,10 +1945,7 @@ async function compactionStream(
 ): Promise<LanguageModelV3StreamResult> {
   const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const hookMark = cursorOptions?.[CURSOR_COMPACTION_HOOK_OPTION]
-  // OpenCode 2 runs the hook before it first resolves a model's language (a
-  // `/compact` right after a restart); its own call carries the hook's messages.
-  const opencode2Call = hookMark === "hook" || hookMark === "unavailable"
-  if (typeof hookMark === "string" && !opencode2Call) {
+  if (typeof hookMark === "string" && hookMark !== "hook") {
     // 2.x: the compaction hook declined (background precompute) or failed. A
     // final error, never a 413 or an overflow phrase, so OpenCode neither
     // shrinks nor retries and records `compaction.failed`.
@@ -1962,9 +1958,9 @@ async function compactionStream(
     modelId,
     options,
     callOptions,
-    history: opencode2Call ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
+    history: hookMark === "hook" ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
     // 2.x opens its next request with the summary as a checkpoint message, not an assistant turn.
-    recordStep: !opencode2Call,
+    recordStep: hookMark !== "hook",
     requestedAt,
   })
   return { stream: compactionSummaryStream(summary, mode) }

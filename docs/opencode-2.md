@@ -73,9 +73,6 @@ same and the next turn continues on the summarized checkpoint.
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
   `compaction.background: false` to skip them.
-- A compaction before the model's first call since OpenCode started (a
-  `/compact` right after a restart) reaches the hook before the plugin has the
-  model; OpenCode's own model call then gets the same summary.
 - A failed summary fails the compaction (`compaction.failed`) without a 413 or
   an overflow message, so OpenCode neither shrinks nor retries it.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
