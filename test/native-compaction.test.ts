@@ -440,6 +440,18 @@ describe("native compaction", () => {
     expect(recordWhileOpen).toBeUndefined()
   })
 
+  it("summarizes on OpenCode 2's own model call when the hook had no language model yet", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "unavailable" })))
+      .toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await read({ prompt: [carrierOnly()], tools })
+    const text = runs[2]!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain(COMPACTION_CONTINUE_TEXT)
+    expect(text).not.toContain("CURSOR SUMMARY")
+  })
+
   it("imports the history over a steer Cursor took but never answered, and the next turn keeps the summary", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
@@ -560,6 +572,40 @@ describe("native compaction", () => {
     expect(runs[2]!.request.action.summarize_action).toEqual({})
     expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
   })
+
+  it.each(["a model-switch stop", "an unanswered steer"])(
+    "summarizes the imported conversation in place when a compaction over %s is retried after its summary failed",
+    async (marker) => {
+      let failSummary = true
+      script = (run, message) => {
+        if (message.run_request?.action?.summarize_action && failSummary) {
+          failSummary = false
+          run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      if (marker === "a model-switch stop") {
+        rememberModelFallbackStop(SESSION, { requestedModel: "composer-2.5", servedModel: "claude-opus-4-8", userText: "Run make",
+          checkpointHoldsTurn: false, unrecordedTools: [{ toolName: "bash", input: "{\"command\":\"make\"}" }], message: "**Stopped:**" })
+      } else {
+        recordEarlySteer({ sessionID: SESSION, inboxID: "msg_unanswered", text: "Also check the tests", injectionId: "inj_unanswered",
+          run: "run-gone", delivered: true, checkpointed: true, answered: false })
+      }
+      const hookPrompt = marker === "a model-switch stop"
+        ? [user("Hello"), assistant("Cursor answer"), user("Run make"), assistant("**Stopped:**")]
+        : [user("Hello"), assistant("Cursor answer"), user("Also check the tests")]
+      const failed = await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+      expect(failed).toBeInstanceOf(Error)
+      expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(peekModelFallbackStop(SESSION)).toBeUndefined()
+      expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+      expect(runs).toHaveLength(4)
+      expect(runs[3]!.request.action.summarize_action).toEqual({})
+      expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+    },
+  )
 
   it("bills nothing for the discarded history-import turn, leaving the session's outstanding cost to its next step", async () => {
     script = (run, message) => answer(run, message)

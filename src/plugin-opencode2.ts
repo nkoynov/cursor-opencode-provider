@@ -591,7 +591,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     /**
      * Cursor's own summary for an OpenCode 2 compaction (`summarize_action`).
      * Never throws (a rejected hook is a defect in OpenCode); a declined or
-     * failed call marks the request so the host's model call fails at once.
+     * failed call marks the request so the host's model call fails at once,
+     * and one without the model's language lets that call summarize.
      */
     const answerCursorCompaction = async (event: SessionCompaction): Promise<void> => {
       event.options ??= {}

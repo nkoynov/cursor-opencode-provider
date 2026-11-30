@@ -1842,6 +1842,9 @@ export async function summarizeForHostCompaction(input: {
   const conversationId = session.conversationId
   const checkpoint = getCheckpoint(conversationId)
   if (!checkpoint?.length) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
+  // The imported conversation holds the steer and the stopped turn, also when its summary fails.
+  clearUnansweredEarlySteers(sessionKey)
+  if (sessionKey) forgetModelFallbackStop(sessionKey)
   const summary = await runSummarizeAction({
     target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
     ...(input.recordStep ? { recordStepFor: conversationId } : {}),
@@ -1931,8 +1934,9 @@ function compactionSummaryStream(summary: string, mode: CompactionMode): Readabl
 }
 
 /**
- * A compaction call (1.x: the compaction agent's doStream; 2.x: only the
- * hook's own call, since the hook answers the host before its model call).
+ * A compaction call (1.x: the compaction agent's doStream; 2.x: the hook's own
+ * call, since the hook answers the host before its model call, or the host's
+ * call when the hook had no language model yet).
  */
 async function compactionStream(
   modelId: string,
@@ -1942,7 +1946,10 @@ async function compactionStream(
 ): Promise<LanguageModelV3StreamResult> {
   const cursorOptions = callOptions.providerOptions?.cursor as Record<string, unknown> | undefined
   const hookMark = cursorOptions?.[CURSOR_COMPACTION_HOOK_OPTION]
-  if (typeof hookMark === "string" && hookMark !== "hook") {
+  // OpenCode 2 runs the hook before it first resolves a model's language (a
+  // `/compact` right after a restart); its own call carries the hook's messages.
+  const opencode2Call = hookMark === "hook" || hookMark === "unavailable"
+  if (typeof hookMark === "string" && !opencode2Call) {
     // 2.x: the compaction hook declined (background precompute) or failed. A
     // final error, never a 413 or an overflow phrase, so OpenCode neither
     // shrinks nor retries and records `compaction.failed`.
@@ -1955,9 +1962,9 @@ async function compactionStream(
     modelId,
     options,
     callOptions,
-    history: hookMark === "hook" ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
+    history: opencode2Call ? callOptions.prompt : compactionCallHistory(callOptions.prompt),
     // 2.x opens its next request with the summary as a checkpoint message, not an assistant turn.
-    recordStep: hookMark !== "hook",
+    recordStep: !opencode2Call,
     requestedAt,
   })
   return { stream: compactionSummaryStream(summary, mode) }
