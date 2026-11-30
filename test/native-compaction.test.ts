@@ -1070,6 +1070,90 @@ describe("native compaction", () => {
     expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-7745")
   })
 
+  it("keeps across a restart a note injected into a held Run that failed for good before a checkpoint", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    // The first Run after a compaction keeps no lost request, so its failure takes the session-snapshot save.
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-A-1201\n</system-update>"]))
+    let injected = false
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 2) return answer(run, message)
+      if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      if (message.conversation_action?.inject_context_action) {
+        injected = true
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+      }
+    }
+    const first = await read({ prompt: [carrierOnly()], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    expect(runs[2]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-A-1201")
+    const step: LanguageModelV3Prompt = [
+      carrierOnly(),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user("<system-update>\nNOTE-B-1202\n</system-update>"),
+    ]
+    expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    expect(injected).toBe(true)
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...step, user("Again")], tools })
+    const sent = JSON.stringify(runs.at(-1)!.request.action.user_message_action)
+    expect(sent).toContain("NOTE-A-1201")
+    expect(sent).toContain("NOTE-B-1202")
+  })
+
+  it.each(["fails for good", "is stopped"])("keeps a deferred note on disk when a history import %s", async (ending) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-8856\n</system-update>"]))
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+        return
+      }
+      if (runs.indexOf(run) === 2) {
+        if (message.run_request && ending === "fails for good") run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+        if (message.conversation_action?.cancel_action) run.end()
+        return
+      }
+      answer(run, message)
+    }
+    const prompt = [user("Hello"), assistant("Cursor answer"), user("Next")]
+    expect(await read({ prompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    const compacted = compaction([...prompt, assistant("OTHER MODEL WORK")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      .then(() => undefined, (error: unknown) => error)
+    if (ending === "is stopped") {
+      while (runs.length < 3) await Bun.sleep(10)
+      await Bun.sleep(50)
+      await notifyHostInterrupt(SESSION, "user")
+    }
+    expect(await compacted).toBeInstanceOf(Error)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    await read({ prompt: [...prompt, assistant("OTHER MODEL WORK"), user("Again")], tools })
+    expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).toContain("NOTE-8856")
+  })
+
   it("still leaves out OpenCode 2's summary copy after a host Stop on the first Run after a compaction", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })

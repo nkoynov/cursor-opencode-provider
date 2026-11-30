@@ -1921,36 +1921,43 @@ export async function summarizeForHostCompaction(input: {
   // OpenCode 2.x's hook cannot send the compaction again, and a fresh call could decide it differently:
   // a first upload Cursor never read goes again here, within the import's retry budget.
   let session: CursorSession | undefined
-  for (let attempt = 1; !session; attempt++) {
-    try {
-      session = await openImport()
-    } catch (error) {
-      const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor history import failed" })
-      if (signal?.aborted || error instanceof CursorLocalCancellationError || !failure.replaySafe) throw error
-      if (!credentialRenewed && isRejectedCredentialError(failure)) {
-        credentialRenewed = forceCredentialRefresh = true
-        continue
+  try {
+    for (let attempt = 1; !session; attempt++) {
+      try {
+        session = await openImport()
+      } catch (error) {
+        const failure = toCursorProviderError(error, { replaySafe: true, fallback: "Cursor history import failed" })
+        if (signal?.aborted || error instanceof CursorLocalCancellationError || !failure.replaySafe) throw error
+        if (!credentialRenewed && isRejectedCredentialError(failure)) {
+          credentialRenewed = forceCredentialRefresh = true
+          continue
+        }
+        if (!failure.transient || waitsForNetwork(failure, retryPolicy)) throw error
+        reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
+        trace(`summarize: history import upload failed attempt=${attempt} err=${failure.message} — sending it again`)
+        await sleepForRetry(retryDelayMs(failure, attempt, retryPolicy), signal, { stoppedWithSessionId: sessionKey, requestedAt })
       }
-      if (!failure.transient || waitsForNetwork(failure, retryPolicy)) throw error
-      reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
-      trace(`summarize: history import upload failed attempt=${attempt} err=${failure.message} — sending it again`)
-      await sleepForRetry(retryDelayMs(failure, attempt, retryPolicy), signal, { stoppedWithSessionId: sessionKey, requestedAt })
     }
+    session = await pumpWithRecovery({
+      initialSession: session,
+      controller: discardingController(),
+      abortSignal: signal,
+      retryPolicy,
+      retryBudget,
+      ignoreSteers: true,
+      recover: (recovery) => openImport(recovery),
+      onSession: (next) => { session = next },
+      renewRejectedCredential: () => {
+        if (credentialRenewed) return false
+        credentialRenewed = forceCredentialRefresh = true
+      },
+    })
+  } catch (error) {
+    // Opening the import cleared the session's snapshot; its undelivered notes must be on disk again.
+    // A stopped import's own in-progress save already holds them.
+    if (sessionKey && !session?.hostInterrupted) await saveSessionSnapshot(sessionKey, peekConversationId(sessionKey))
+    throw error
   }
-  session = await pumpWithRecovery({
-    initialSession: session,
-    controller: discardingController(),
-    abortSignal: signal,
-    retryPolicy,
-    retryBudget,
-    ignoreSteers: true,
-    recover: (recovery) => openImport(recovery),
-    onSession: (next) => { session = next },
-    renewRejectedCredential: () => {
-      if (credentialRenewed) return false
-      credentialRenewed = forceCredentialRefresh = true
-    },
-  })
   const conversationId = session.conversationId
   const checkpoint = getCheckpoint(conversationId)
   if (!checkpoint?.length) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
