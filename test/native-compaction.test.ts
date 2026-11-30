@@ -1903,6 +1903,8 @@ describe("native compaction retries", () => {
       getAccessToken: async () => {
         // The first call resolves the compaction's target; the second opens the import.
         if (++calls !== 2) return "example-token"
+        // A Stop in the compaction's own millisecond counts as an earlier turn's, as every recorded-Stop check does.
+        await Bun.sleep(5)
         await notifyHostInterrupt(SESSION, "user")
         throw new CursorServerError("Cursor API error (code=unavailable)", {
           transient: true, replaySafe: true, code: "unavailable", retryAfterMs: 10_000,
