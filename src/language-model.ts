@@ -2474,6 +2474,11 @@ async function doStreamImpl(
             if (hasLostRequest(activeSession.openCodeSessionId)) {
               await persistRunInProgress(activeSession, "failed Run")
             }
+            // No checkpoint holds the request, so the deferred notes it carried go with the next one.
+            if (activeSession.openCodeSessionId && activeSession.userTurnHostNotes?.length
+              && !activeSession.checkpointAcceptedAt && !activeSession.resumedFromCheckpoint) {
+              appendUndeliveredHostNotes(activeSession.openCodeSessionId, activeSession.userTurnHostNotes)
+            }
             sessionManager.close(activeSession)
           }
           try {

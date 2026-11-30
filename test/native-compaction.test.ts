@@ -711,6 +711,32 @@ describe("native compaction", () => {
     expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("DEFERRED-NOTE-4417")
   })
 
+  it("keeps a lost Run's notes for the host's retry after its rebuild failed for good", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+    held.userTurnHostNotes = [{ notes: ["DEFERRED-NOTE-3301"], order: 1 }]
+    sessionManager.close(held, "remote-error")
+    const step: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "ok" } }] },
+    ]
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+        return
+      }
+      answer(run, message)
+    }
+    expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("DEFERRED-NOTE-3301")
+    await read({ prompt: step, tools })
+    expect(seedText(runs[2]!.request.action.user_message_action)).toContain("DEFERRED-NOTE-3301")
+  })
+
   it("does not send a lost Run's notes again after the rebuild delivered them", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })
