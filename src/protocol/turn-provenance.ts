@@ -253,6 +253,16 @@ function latestHostStep(prompt: LanguageModelV3CallOptions["prompt"]): EmittedSt
 }
 
 /**
+ * Cursor ended the turn of the recorded step after taking its tool results:
+ * the step stays the one the host's history may end on, and no results are owed.
+ */
+export function settleRecordedStep(sessionKey: string, conversationId: string): void {
+  const entry = provenanceBySession.get(sessionKey)
+  if (!entry || entry.conversationId !== conversationId || entry.toolCallIds.length === 0) return
+  touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous: copyStep(entry), stepPending: false })
+}
+
+/**
  * A history import put the host history in this conversation. Its latest
  * assistant message is recorded as the step before an empty stopped one: the
  * same history is not foreign, a later answer is, and this provider owes no

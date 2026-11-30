@@ -269,6 +269,7 @@ import {
   recordEmittedPart,
   recordImportedHistory,
   resumeEmittedStep,
+  settleRecordedStep,
   getTurnProvenance,
   trackTurnProvenance,
   type ForeignHistoryReason,
@@ -1798,6 +1799,8 @@ export async function summarizeForHostCompaction(input: {
       }
       // A plan approval the ended turn queued: OpenCode goes on with the turn after its compaction.
       await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
+      // A retry of this compaction must not take the ended turn's tool calls for unanswered ones.
+      if (prepared === "drained") settleRecordedStep(sessionKey, held.conversationId)
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
       endedHeldTurn = prepared !== "none"

@@ -550,6 +550,34 @@ describe("native compaction", () => {
     expect(runs[3]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
   })
 
+  it("summarizes in place when a compaction is retried after the summary of an ended held turn failed", async () => {
+    let failSummary = true
+    const held = heldFirst()
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      held(run, message)
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    expect(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+  })
+
   it("summarizes in place again right after a compaction that ended a held turn", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })
