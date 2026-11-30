@@ -1079,12 +1079,12 @@ describe("native compaction", () => {
   )
 
   it.each([true, false])(
-    "hands a plan approval a compaction delivers to the host agent switch (switch continues turns: %p)",
-    async (resumesTurn) => {
+    "hands a plan approval a compaction delivers to the host agent switch (switch selects without a turn: %p)",
+    async (selects) => {
       const applied: Array<{ agent: string; selectOnly?: boolean }> = []
       const dispose = setHostAgentModeSwitch(async ({ agent, selectOnly }) => {
         applied.push({ agent, ...(selectOnly ? { selectOnly } : {}) })
-      }, { ...(resumesTurn ? { resumesTurn } : {}), accepts: ({ hostAgent, agent }) => hostAgent !== agent })
+      }, { resumesTurn: true, ...(selects ? { selects } : {}), accepts: ({ hostAgent, agent }) => hostAgent !== agent })
       try {
         script = heldFirst()
         const plan = { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } }
@@ -1112,10 +1112,10 @@ describe("native compaction", () => {
           ?.interaction_response.create_plan_request_response.result
         expect(reply?.success).toBeDefined()
         // The host goes on with the turn after its compaction: the switch only selects the agent there.
-        expect(applied).toEqual(resumesTurn ? [{ agent: "build", selectOnly: true }] : [])
+        expect(applied).toEqual(selects ? [{ agent: "build", selectOnly: true }] : [])
         // Otherwise the turn the host continues with applies it once it ends.
         await read({ prompt: [carrierOnly()], tools, providerOptions: plan })
-        expect(applied).toEqual([resumesTurn ? { agent: "build", selectOnly: true } : { agent: "build" }])
+        expect(applied).toEqual([selects ? { agent: "build", selectOnly: true } : { agent: "build" }])
       } finally {
         dispose()
       }

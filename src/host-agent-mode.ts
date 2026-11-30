@@ -47,6 +47,8 @@ type PendingHostAgentModeSwitch = HostAgentModeSwitchRequest & {
 export type HostAgentModeSwitchOptions = {
   /** The switch also starts the host turn that continues the conversation. */
   resumesTurn?: boolean
+  /** The switch can select the agent without starting a turn (`selectOnly`). */
+  selects?: boolean
   /** Queue-time filter: a request the switch would not apply stays provider-owned. */
   accepts?: (input: HostAgentModeSwitchRequest) => boolean
 }
@@ -194,15 +196,16 @@ export function isHostPlanEntryPending(sessionID: string | undefined): boolean {
 
 /**
  * The owning Run ended inside a host compaction, after which the host continues
- * the turn itself. A switch that starts turns only selects the agent now; any
- * other switch, or one that failed, waits for the end of the turn the host continues.
+ * the turn itself. A switch that can select the agent without a turn does so
+ * now; any other switch, or one that failed, waits for the end of the turn the
+ * host continues.
  */
 export async function handOverHostAgentModeSwitch(sessionID: string | undefined, cursorSessionID: string): Promise<void> {
   const key = sessionID?.trim()
   const state = key ? pending.get(key) : undefined
   if (!state || state.cursorSessionID !== cursorSessionID) return
   delete state.cursorSessionID
-  if (activeSwitch()?.options.resumesTurn === true) await flushHostAgentModeSwitch(key, { terminal: true, selectOnly: true })
+  if (activeSwitch()?.options.selects === true) await flushHostAgentModeSwitch(key, { terminal: true, selectOnly: true })
 }
 
 export function cancelHostAgentModeSwitch(sessionID: string | undefined): void {

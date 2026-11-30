@@ -311,6 +311,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         },
         {
           ...(continueTurn ? { resumesTurn: true } : {}),
+          selects: true,
           accepts: ({ hostAgent, agent }) => hostAgent !== agent,
         },
       )

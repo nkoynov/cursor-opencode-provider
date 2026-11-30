@@ -3151,6 +3151,19 @@ describe("opencode2 setup", () => {
     expect(calls).toEqual(["switch:build"])
   })
 
+  test("selects the agent at a compaction's hand-over also on a host that cannot continue a turn", async () => {
+    const { ctx } = fakeContext()
+    const calls: string[] = []
+    ctx.session.switchAgent = async ({ agent }: { sessionID: string; agent: string }) => { calls.push(`switch:${agent}`) }
+    delete (ctx.session as { synthetic?: unknown }).synthetic
+    delete (ctx.session as { prompt?: unknown }).prompt
+    await setupPlugin(ctx)
+    expect(queueHostAgentModeSwitch({ sessionID: "s-plain", hostAgent: "plan", targetModeID: "agent", cursorSessionID: "run" }))
+      .toBe(true)
+    await handOverHostAgentModeSwitch("s-plain", "run")
+    expect(calls).toEqual(["switch:build"])
+  })
+
   test("does not cancel and resume a Run for an already selected native agent", async () => {
     const { ctx } = fakeContext()
     const calls: string[] = []
