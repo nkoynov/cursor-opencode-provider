@@ -390,6 +390,16 @@ export function sanitizeHostTerminalMessage(message: string): string {
   return text
 }
 
+/**
+ * Each of OpenCode 2.4.2's context-overflow and 413 message patterns contains
+ * one of these words; split, a forwarded error cannot start its shrink loop.
+ */
+const HOST_OVERFLOW_WORDS = /prompt|input|context|token|length|limit|large|exceed|maximum|reduce|range|\u8D85\u957F/gi
+
+export function withoutHostOverflowWords(message: string): string {
+  return message.replace(HOST_OVERFLOW_WORDS, (word) => `${word[0]}${WORD_JOINER}${word.slice(1)}`)
+}
+
 export class CursorRetryExhaustedError extends CursorProviderError {
   readonly attempts: number
   readonly elapsedMs?: number

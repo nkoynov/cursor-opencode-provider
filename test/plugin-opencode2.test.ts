@@ -3725,6 +3725,33 @@ describe("opencode2 setup", () => {
       expect(event.result.summary).toContain("Primary Request")
     })
 
+    test("a failed summary's cause cannot read as a context overflow to OpenCode", async () => {
+      // OpenCode 2.4.2's context-overflow and 413 patterns (`Un` and `qn` in its compiled source).
+      const overflow = [/prompt is too long/i, /input is too long for (?:the )?(?:requested|selected) model/i,
+        /too large for the model'?s configured input limit/i, /exceeded this model context window limit/i,
+        /exceeds the context window/i, /exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))/i,
+        /input token count.*exceeds the maximum/i, /number of input tokens exceeds maximum length/i,
+        /tokens in request more than max tokens allowed/i, /maximum prompt length is \d+/i, /reduce the length of the messages/i,
+        /requested input length \d+ exceeds maximum input length/i, /maximum context length is \d+ tokens/i,
+        /exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?/i, /input(?: \(\d+ tokens\))? is longer than the model'?s context length/i,
+        /exceeds the limit of \d+/i, /exceeds the available context size/i, /greater than the context length/i,
+        /`inputs` tokens \+ `max_new_tokens` must be <= \d+/i, /context window exceeds limit/i, /context window exceeded/i,
+        /exceeded model token limit/i, /context[_ ]length[_ ]exceeded/i, /context length is only \d+ tokens/i,
+        /input length.*exceeds.*context length/i, /prompt (?:too long|exceeds max length|\u8D85\u957F)/i,
+        /too large for model with \d+ maximum context length/i, /prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?/i,
+        /model_context_window_exceeded/i, /range of input length should be/i, /too many tokens/i, /token limit exceeded/i,
+        /request_too_large/i, /request entity too large/i, /payload too large/i, /request too large/i]
+      const cause = "Cursor API error (code=invalid_argument): Request rejected prompt is too long: 250000 tokens > 200000 maximum; "
+        + "model_context_window_exceeded, request_too_large, the context window exceeded, too many tokens"
+      const { language } = fakeLanguage(new Error(cause))
+      const hooks = await setupWith(language)
+      const event: any = compactionEvent(transcript)
+      await hooks.get("session.compaction")!(event)
+      const mark = event.options.opencodeCompactionHook as string
+      expect(mark.replaceAll("\u2060", "")).toBe(`failed: ${cause}`)
+      for (const pattern of overflow) expect(`Cursor compaction ${mark}`).not.toMatch(pattern)
+    })
+
     test("a failed summary marks the request instead of throwing", async () => {
       const { language } = fakeLanguage(new Error("Cursor's summary Run returned no summary"))
       const hooks = await setupWith(language)

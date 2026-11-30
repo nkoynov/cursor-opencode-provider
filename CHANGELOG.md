@@ -48,7 +48,7 @@
 
 ### Fixed
 
-- On OpenCode 2.x a failed compaction says why ("Cursor compaction failed: Cursor's summary Run returned no usable summary") instead of only "Cursor compaction failed".
+- On OpenCode 2.x a failed compaction says why ("Cursor compaction failed: Cursor's summary Run returned no usable summary") instead of only "Cursor compaction failed". Words OpenCode reads as a context overflow ("prompt is too long", "too many tokens", …) are split with an invisible word joiner in that cause, so OpenCode does not start shrinking the history over it.
 - A summary Run that ends without storing a checkpoint is asked for once more, as a degenerate summary is, and fails the compaction the second time, keeping everything as before it. Before, its summary was accepted while the conversation kept the whole pre-compaction context, and the next turn left out OpenCode's copy of the summary. All 93 live summary Runs in our logs stored one.
 - A host Stop ends a Run's retry backoff at once on OpenCode 2.x too (a compaction's history import, whose hook passes no abort signal, and a turn's own retries), instead of after the delay (up to 30 s with Cursor's retry delay). A Stop that came while the failed attempt was still opening skips the backoff too.
 - A compaction sent again after the summary of a held turn it ended had failed (or rerun after an offline failure) summarizes in place instead of importing the whole history, also after a restart: ending the turn records that its tool calls were answered, and saves that.

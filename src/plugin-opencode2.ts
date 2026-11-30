@@ -72,7 +72,7 @@ import { getSessionDirectory, markSessionDirectory } from "./session-directory.j
 import { rememberHostSkillFiles } from "./context/skills.js"
 import { trace } from "./debug.js"
 import { withAbortDeadline } from "./deadline.js"
-import { CursorAuthError, CursorTransportError } from "./errors.js"
+import { CursorAuthError, CursorTransportError, withoutHostOverflowWords } from "./errors.js"
 import { processShared } from "./process-shared.js"
 import { loadSessionForPermissions, sessionRulesDenyEdits } from "./protocol/session-edits.js"
 import {
@@ -642,7 +642,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       } catch (error) {
         const cause = (error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 500)
         // The host's own model call that follows fails with this text, so the user sees why.
-        decline(cause ? `failed: ${cause}` : "failed")
+        decline(cause ? `failed: ${withoutHostOverflowWords(cause)}` : "failed")
       }
     }
 
