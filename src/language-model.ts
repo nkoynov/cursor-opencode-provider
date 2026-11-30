@@ -1653,7 +1653,8 @@ async function runSummarizeAction(input: {
           heartbeatMs: resolveContinuationPolicy(input.options.continuation).heartbeatMs,
           signal: stop.signal,
           cancelGraceMs: HOST_INTERRUPT_GRACE_MS,
-          onCheckpoint: (bytes) => { latestCheckpoint = bytes },
+          // An echo of the checkpoint the Run was sent holds no summary.
+          onCheckpoint: (bytes) => { if (!Buffer.from(bytes).equals(input.checkpoint)) latestCheckpoint = bytes },
         }, { endStreamError: connectFrameError })
       } catch (error) {
         // A summary Run changes nothing until it completes, so it can always go again on a renewed token.
@@ -1671,12 +1672,12 @@ async function runSummarizeAction(input: {
         result = attempted
         break
       }
-      trace(`summarize: ${latestCheckpoint ? "degenerate summary" : "no checkpoint"} conversationId=${conversationId} ` +
+      trace(`summarize: ${latestCheckpoint ? "degenerate summary" : "no new checkpoint"} conversationId=${conversationId} ` +
         `attempt=${attempt} chars=${attempted.summary.length} text=${JSON.stringify(attempted.summary.slice(0, 80))}`)
       if (attempt > 0) {
         throw new CursorSummarizeError(latestCheckpoint
           ? "Cursor's summary Run returned no usable summary"
-          : "Cursor's summary Run stored no checkpoint")
+          : "Cursor's summary Run stored no new checkpoint")
       }
     }
   } catch (error) {

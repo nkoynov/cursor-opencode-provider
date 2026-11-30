@@ -1651,6 +1651,28 @@ describe("native compaction with a degenerate summary", () => {
     expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("## Objective")
   })
 
+  it("takes a summary Run's echo of the checkpoint it was sent for no new checkpoint", async () => {
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action) {
+        run.send({ interaction_update: { summary: { summary: REAL_SUMMARY } } })
+        run.send({ conversation_checkpoint_update: message.run_request.conversation_state })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    const failure = await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    expect((failure as APICallError).message).toContain("stored no new checkpoint")
+    expect(runs).toHaveLength(3)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(before)
+  })
+
   it("retries an empty summary once, as it does a degenerate one", async () => {
     script = summaries("", REAL_SUMMARY)
     await read({ prompt: [user("Hello")], tools })
