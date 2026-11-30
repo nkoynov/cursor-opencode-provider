@@ -30,7 +30,11 @@ export type HostAgentModeSwitchInput = {
 }
 
 /** A queued switch with the host primary agent its Cursor mode selects. */
-export type HostAgentModeSwitchRequest = HostAgentModeSwitchInput & { agent: HostPrimaryAgent }
+export type HostAgentModeSwitchRequest = HostAgentModeSwitchInput & {
+  agent: HostPrimaryAgent
+  /** The host continues the turn itself (after its compaction): select the agent without starting a turn. */
+  selectOnly?: boolean
+}
 
 export type HostAgentModeSwitchFn = (
   input: HostAgentModeSwitchRequest,
@@ -188,6 +192,19 @@ export function isHostPlanEntryPending(sessionID: string | undefined): boolean {
   return !!key && isHostPlanAgent(pending.get(key)?.agent)
 }
 
+/**
+ * The owning Run ended inside a host compaction, after which the host continues
+ * the turn itself. A switch that starts turns only selects the agent now; any
+ * other switch, or one that failed, waits for the end of the turn the host continues.
+ */
+export async function handOverHostAgentModeSwitch(sessionID: string | undefined, cursorSessionID: string): Promise<void> {
+  const key = sessionID?.trim()
+  const state = key ? pending.get(key) : undefined
+  if (!state || state.cursorSessionID !== cursorSessionID) return
+  delete state.cursorSessionID
+  if (activeSwitch()?.options.resumesTurn === true) await flushHostAgentModeSwitch(key, { terminal: true, selectOnly: true })
+}
+
 export function cancelHostAgentModeSwitch(sessionID: string | undefined): void {
   const key = sessionID?.trim()
   if (key) pending.delete(key)
@@ -205,6 +222,7 @@ export async function flushHostAgentModeSwitch(
     terminal?: boolean
     pumpActive?: boolean
     pendingExecs?: number
+    selectOnly?: boolean
   } = {},
 ): Promise<boolean> {
   const key = sessionID?.trim()
@@ -233,7 +251,7 @@ export async function flushHostAgentModeSwitch(
   state.attempts += 1
   applying.set(key, state)
   try {
-    await apply(state)
+    await apply(options.selectOnly ? { ...state, selectOnly: true } : state)
     // A request queued during the callback belongs to a later transition.
     if (pending.get(key) === state) pending.delete(key)
     trace(`host-agent-mode: switched sessionID=${key} target=${state.targetModeID}`)

@@ -279,12 +279,13 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
             ? ctx.session.prompt
             : undefined
       disposeHostAgentModeSwitch = setHostAgentModeSwitch(
-        async ({ sessionID, agent }) => {
+        async ({ sessionID, agent, selectOnly }) => {
           // OpenCode answers a plan/build switch with a synthetic note from an
           // event subscriber. Continuing before that note is enqueued lets it
           // miss the first step's promotion, so the host writes its per-request
           // copy too and both land at the next step. Wait for the host's note.
-          const reaction = continueTurn && hostEventsObserved
+          const resumes = continueTurn && !selectOnly
+          const reaction = resumes && hostEventsObserved
             ? waitForHostSwitchReaction(sessionID, agent, HOST_SWITCH_REACTION_TIMEOUT_MS)
             : undefined
           try {
@@ -295,7 +296,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           }
           // switchAgent only publishes AgentSelected and leaves the session idle.
           // Continue under the new agent the same way OpenCode 1.x promptAsync does.
-          if (continueTurn) {
+          if (resumes) {
             if (reaction) {
               trace(
                 `host-agent-mode: ${await reaction.reacted ? "host enqueued its" : "no host"} switch note ` +

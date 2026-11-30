@@ -19,6 +19,7 @@ import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
 import { setOfflineClockForTests } from "../src/offline.js"
+import { setHostAgentModeSwitch } from "../src/host-agent-mode.js"
 import { sessionManager } from "../src/session.js"
 import {
   COMPACTION_CONTINUE_TEXT,
@@ -864,6 +865,50 @@ describe("native compaction", () => {
         ?.interaction_response.create_plan_request_response.result
       expect(reply).toBeDefined()
       expect(reply.success !== undefined).toBe(approved)
+    },
+  )
+
+  it.each([true, false])(
+    "hands a plan approval a compaction delivers to the host agent switch (switch continues turns: %p)",
+    async (resumesTurn) => {
+      const applied: Array<{ agent: string; selectOnly?: boolean }> = []
+      const dispose = setHostAgentModeSwitch(async ({ agent, selectOnly }) => {
+        applied.push({ agent, ...(selectOnly ? { selectOnly } : {}) })
+      }, { ...(resumesTurn ? { resumesTurn } : {}), accepts: ({ hostAgent, agent }) => hostAgent !== agent })
+      try {
+        script = heldFirst()
+        const plan = { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } }
+        const first = await read({ prompt: [user("Plan it")], tools, providerOptions: plan })
+        const call = first.find((part) => part.type === "tool-call")
+        const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+        const held = sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+        sessionManager.registerPending(900, held, "create_plan_request_response", "question", false, {
+          interactionId: 7, createPlanBridgeKind: "approve", planUri: "file:///plans/review.md", createPlanQuestion: "Approve?",
+        })
+        const reviewId = `cursor_${held.sessionId}_900`
+        await compaction([
+          user("Plan it"),
+          { role: "assistant", content: [
+            { type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } },
+            { type: "tool-call", toolCallId: reviewId, toolName: "question", input: {} },
+          ] },
+          { role: "tool", content: [
+            { type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } },
+            { type: "tool-result", toolCallId: reviewId, toolName: "question",
+              output: { type: "text", value: "User has answered your questions: \"Approve?\"=\"Yes\". You can now continue." } },
+          ] },
+        ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+        const reply = runs[0]!.received.find((message) => message.interaction_response)
+          ?.interaction_response.create_plan_request_response.result
+        expect(reply?.success).toBeDefined()
+        // The host goes on with the turn after its compaction: the switch only selects the agent there.
+        expect(applied).toEqual(resumesTurn ? [{ agent: "build", selectOnly: true }] : [])
+        // Otherwise the turn the host continues with applies it once it ends.
+        await read({ prompt: [carrierOnly()], tools, providerOptions: plan })
+        expect(applied).toEqual([resumesTurn ? { agent: "build", selectOnly: true } : { agent: "build" }])
+      } finally {
+        dispose()
+      }
     },
   )
 

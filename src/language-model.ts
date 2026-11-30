@@ -203,6 +203,7 @@ import {
 import { hostPlanFileFor } from "./host-plan-file.js"
 import {
   flushHostAgentModeSwitch,
+  handOverHostAgentModeSwitch,
   hostAgentModeSwitchKind,
   isHostAgentHandoffPending,
   isHostPlanEntryPending,
@@ -1791,6 +1792,8 @@ export async function summarizeForHostCompaction(input: {
       if (prepared === "busy") {
         throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
       }
+      // A plan approval the ended turn queued: OpenCode goes on with the turn after its compaction.
+      await handOverHostAgentModeSwitch(sessionKey, held.sessionId)
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
       endedHeldTurn = prepared !== "none"
