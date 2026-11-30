@@ -932,6 +932,56 @@ describe("native compaction", () => {
     })
   })
 
+  it("keeps across a restart the deferred note of a first Run after a compaction that failed for good", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-4412\n</system-update>"]))
+    script = (run, message) => {
+      if (runs.indexOf(run) === 2 && message.run_request) {
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+        return
+      }
+      answer(run, message)
+    }
+    // Only the summary copy: the Run sends the continue text, which no host message holds, so it keeps no lost request.
+    const prompt = [carrierOnly()]
+    expect(await read({ prompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-4412")
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    await read({ prompt, tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toContain("NOTE-4412")
+  })
+
+  it("keeps the deferred note of a Run the host stopped before Cursor checkpointed its request", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-5523\n</system-update>"]))
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      // Cursor takes the request and says nothing; it ends the Run on the cancel without a turn end.
+      if (message.conversation_action?.cancel_action) run.end()
+    }
+    const prompt = [user("Hello"), assistant("Cursor answer"), user("Next")]
+    const stopped = read({ prompt, tools }).then(() => undefined, (error: unknown) => error)
+    while (runs.length < 2) await Bun.sleep(10)
+    await Bun.sleep(50)
+    await notifyHostInterrupt(SESSION, "user")
+    await stopped
+    await settleRunSavesForTests()
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toContain("NOTE-5523")
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...prompt, user("Again")], tools })
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-5523")
+  })
+
   it("does not send a lost Run's notes again after the rebuild delivered them", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })

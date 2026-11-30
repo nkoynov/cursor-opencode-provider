@@ -1722,12 +1722,12 @@ async function runSummarizeAction(input: {
     forgetHeldHistoryImages(sessionKey)
     // Notes a closed Run never acknowledged replace that Run's in-progress save; this snapshot must carry them.
     releaseHostNoteInjections(sessionKey, "run-closed")
-    await saveCompactionSnapshot(sessionKey, conversationId, requestContext)
+    await saveSessionSnapshot(sessionKey, conversationId, requestContext)
   }
   return result.summary
 }
 
-async function saveCompactionSnapshot(
+async function saveSessionSnapshot(
   sessionKey: string,
   conversationId: string,
   requestContext: Record<string, unknown> = getLatestRequestContext(conversationId) ?? {},
@@ -1742,7 +1742,7 @@ async function saveCompactionSnapshot(
     systemPromptHash: identity?.systemPromptHash,
     hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
   }).catch((error) => {
-    trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
+    trace(`conversation persistence: session snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
   })
   trackTerminalSave(save)
   await save
@@ -1825,7 +1825,7 @@ export async function summarizeForHostCompaction(input: {
       if (prepared === "drained") {
         settleRecordedStep(sessionKey, held.conversationId)
         // Also after a restart, should the summary fail.
-        void saveCompactionSnapshot(sessionKey, held.conversationId)
+        void saveSessionSnapshot(sessionKey, held.conversationId)
       }
       // Without `turn_ended` the checkpoint may predate side effects: import.
       unfinished = prepared === "settled-only"
@@ -1962,7 +1962,7 @@ export async function summarizeForHostCompaction(input: {
     // Without an assistant message, any later answer is someone else's; OpenCode 1.x's transcript has none at all.
     if (!recordImportedHistory(sessionKey, conversationId, history) && !input.recordStep) trackTurnProvenance(sessionKey, conversationId)
     // Captured now and queued before the summary's own save; the summary need not wait for the write, a shutdown does.
-    void saveCompactionSnapshot(sessionKey, conversationId)
+    void saveSessionSnapshot(sessionKey, conversationId)
   }
   const summary = await runSummarizeAction({
     target: { ...target, token: importToken }, options, sessionKey, conversationId, checkpoint, signal, requestedAt, cursorAnswered: true,
@@ -2509,12 +2509,12 @@ async function doStreamImpl(
           if (!activeSession.hostInterrupted) {
             // Only the snapshot carries a request Cursor never checkpointed
             // past a restart; a failed Run reaches no other save.
-            if (hasLostRequest(activeSession.openCodeSessionId)) {
-              await persistRunInProgress(activeSession, "failed Run")
-            }
+            const lostRequest = hasLostRequest(activeSession.openCodeSessionId)
+            if (lostRequest) await persistRunInProgress(activeSession, "failed Run")
             // No checkpoint holds the request, so the deferred notes it carried go with the next one.
             if (activeSession.openCodeSessionId && activeSession.userTurnHostNotes?.length && !activeSession.requestCheckpointed) {
               appendUndeliveredHostNotes(activeSession.openCodeSessionId, activeSession.userTurnHostNotes)
+              if (!lostRequest) void saveSessionSnapshot(activeSession.openCodeSessionId, activeSession.conversationId)
             }
             sessionManager.close(activeSession)
           }
@@ -4771,7 +4771,13 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   }
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
   const saved = outcome === "turn-ended" || outcome === "cancelled"
-  if (!saved) keepUndeliveredHostNotes(session)
+  if (!saved) {
+    keepUndeliveredHostNotes(session)
+    // No checkpoint holds the request, so the deferred notes it carried go with the next one.
+    if (session.openCodeSessionId && session.userTurnHostNotes?.length && !session.requestCheckpointed) {
+      appendUndeliveredHostNotes(session.openCodeSessionId, session.userTurnHostNotes)
+    }
+  }
   sessionManager.close(session, "host-interrupted")
   // Closing leaves the conversation's checkpoint and blobs in place for this save.
   if (!saved) await persistRunInProgress(session, "host interrupt")
