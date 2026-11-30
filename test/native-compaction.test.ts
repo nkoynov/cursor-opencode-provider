@@ -1813,7 +1813,7 @@ describe("native compaction retries", () => {
         if (++calls !== 2) return "example-token"
         await notifyHostInterrupt(SESSION, "user")
         throw new CursorServerError("Cursor API error (code=unavailable)", {
-          transient: true, replaySafe: true, code: "unavailable", retryAfterMs: 1_000,
+          transient: true, replaySafe: true, code: "unavailable", retryAfterMs: 10_000,
         })
       },
     }).languageModel("composer-2.5")
@@ -1823,7 +1823,7 @@ describe("native compaction retries", () => {
       providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...hook } },
     } as LanguageModelV3CallOptions)).then(() => undefined, (error: unknown) => error)
     expect(failure).toBeInstanceOf(CursorLocalCancellationError)
-    expect(Date.now() - startedAt).toBeLessThan(900)
+    expect(Date.now() - startedAt).toBeLessThan(5_000)
     expect(runs).toHaveLength(0)
   }, 30_000)
 
