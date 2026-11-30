@@ -22,6 +22,7 @@ import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { seedText } from "./seed-text.js"
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
@@ -46,6 +47,7 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
 }
 
 beforeAll(async () => {
+  setMinSummaryCharsForTests(1)
   for (const key of PROXY_KEYS) {
     savedProxy[key] = process.env[key]
     delete process.env[key]
@@ -88,6 +90,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  setMinSummaryCharsForTests()
   closeCachedHttp2SessionsForTests()
   client?.destroy()
   await new Promise<void>((resolve) => server.close(() => resolve()))

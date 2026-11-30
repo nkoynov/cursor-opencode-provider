@@ -72,6 +72,26 @@ export class CursorSummarizeError extends CursorProviderError {
   }
 }
 
+/**
+ * Every summary Cursor wrote in our live runs was 3,783 to 9,491 characters
+ * (74 of 75, the shortest for a three-message conversation); the other was
+ * "[toxicity=0]<bos>". The headings of Cursor's summary template alone
+ * ("Summary:", "1. Primary Request and Intent:" ...) are about 150 or more.
+ */
+export const MIN_SUMMARY_CHARS = 100
+const SUMMARY_MARKER_TOKENS = /<\|[^|<>\s]{1,40}\|>|<\/?(?:bos|eos|pad|unk|s)>|\[[a-z_]{1,30}=[^\]\s]{0,20}\]/gi
+let minSummaryChars = MIN_SUMMARY_CHARS
+
+/** A summary that is mostly model control or marker tokens, or too short to carry a conversation. */
+export function isDegenerateSummary(summary: string): boolean {
+  return summary.replace(SUMMARY_MARKER_TOKENS, "").trim().length < minSummaryChars
+}
+
+/** Test hook: placeholder summaries are shorter than any real one. */
+export function setMinSummaryCharsForTests(chars?: number): void {
+  minSummaryChars = chars ?? MIN_SUMMARY_CHARS
+}
+
 function bytesOf(raw: unknown): Uint8Array | undefined {
   if (raw instanceof Uint8Array) return raw
   if (Array.isArray(raw)) return Uint8Array.from(raw)

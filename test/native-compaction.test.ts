@@ -42,6 +42,7 @@ import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
+import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { seedText } from "./seed-text.js"
 
@@ -143,10 +144,12 @@ async function ensureClient(): Promise<void> {
 beforeEach(async () => {
   previousCache = getHostCacheDirOverride()
   root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-native-compaction-"))
+  setMinSummaryCharsForTests(1)
   await ensureClient()
 })
 
 afterEach(async () => {
+  setMinSummaryCharsForTests()
   sessionManager.dispose()
   await settleRunSavesForTests()
   setHostCacheDirOverride(previousCache)
@@ -539,6 +542,56 @@ describe("native compaction occupancy and a second summary", () => {
     runs = []
     const hookOpened = await fail((run, message) => answer(run, message), { [CURSOR_COMPACTION_HOOK_OPTION]: "failed" })
     expect(runs.length).toBe(hookOpened)
+  })
+})
+
+describe("native compaction with a degenerate summary", () => {
+  beforeEach(() => setMinSummaryCharsForTests())
+  const REAL_SUMMARY = "## Objective\n- Build the parser and its tests.\n\n## Progress\n- parser.ts handles numbers, strings and nested lists.\n" +
+    "- parser.test.ts covers each case; `make test` passes.\n\n## Next\n- Add error positions to parse failures and document the API."
+  const summaries = (...texts: string[]) => (run: Run, message: Record<string, any>) => {
+    const index = runs.filter((each) => each.request?.action?.summarize_action).indexOf(run)
+    answer(run, message, texts[Math.min(index, texts.length - 1)])
+  }
+
+  it("retries a summary made of model marker tokens once, and keeps the retry's summary and checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", REAL_SUMMARY)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(REAL_SUMMARY)
+    expect(runs).toHaveLength(3)
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.run_id).not.toBe(runs[1]!.request.run_id)
+    expect(Array.from(runs[2]!.request.conversation_state)).toEqual(Array.from(runs[1]!.request.conversation_state))
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(Array.from(checkpoint(93)))
+  })
+
+  it("fails the compaction after a second degenerate summary, keeping the conversation's checkpoint", async () => {
+    script = summaries("[toxicity=0]<bos>", "OK.")
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    const before = Array.from(getCheckpoint(liveId)!)
+    const failure = await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(failure)).toBe(true)
+    const error = failure as APICallError
+    expect(error.statusCode).toBe(400)
+    expect(error.responseHeaders?.["x-should-retry"]).toBe("false")
+    expect(error.message).toContain("no usable summary")
+    expect(runs).toHaveLength(3)
+    expect(Array.from(getCheckpoint(liveId)!)).toEqual(before)
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Next")], tools })
+    expect(Array.from(runs[3]!.request.conversation_state)).toEqual(before)
+  })
+
+  it("keeps a real summary that carries a marker token, without a retry", async () => {
+    script = summaries(`${REAL_SUMMARY}<eos>`)
+    await read({ prompt: [user("Hello")], tools })
+    expect(textOf(await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })))
+      .toBe(`${REAL_SUMMARY}<eos>`)
+    expect(runs).toHaveLength(2)
   })
 })
 

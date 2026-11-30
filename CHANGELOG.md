@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A compaction no longer replaces the conversation with a degenerate summary from Cursor. In one of 75 live summaries Cursor returned `[toxicity=0]<bos>`, the provider accepted it, and the agent lost its context mid-turn. A summary that is model marker tokens, or under 100 characters once they are removed, is now asked for again once; a second one fails the compaction like an empty summary does, and the conversation keeps its checkpoint.
+
 ## [0.9.0] - 2026-11-29
 
 ### Breaking Changes

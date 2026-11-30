@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test"
 import protobuf from "protobufjs"
-import { checkpointSummaryText, CursorSummarizeError, pumpSummarizeRun } from "../src/compaction-run.js"
+import { checkpointSummaryText, CursorSummarizeError, isDegenerateSummary, MIN_SUMMARY_CHARS, pumpSummarizeRun } from "../src/compaction-run.js"
 import { CursorLocalCancellationError, CursorProviderError } from "../src/errors.js"
 import { buildRunRequest, MAX_PREPENDED_HISTORY_PARTS, seedHistoryParts } from "../src/protocol/request.js"
 import { getConversationBlob, resetConversationBlobsForTests, setConversationBlob } from "../src/protocol/blob-store.js"
@@ -65,6 +65,24 @@ const deps = {
 }
 
 afterEach(() => resetConversationBlobsForTests())
+
+describe("isDegenerateSummary", () => {
+  it("rejects marker tokens and text too short to carry a conversation", () => {
+    for (const text of ["", "  \n", "[toxicity=0]<bos>", "<|endoftext|>", "<s></s><eos>", "Summary.", "x".repeat(MIN_SUMMARY_CHARS - 1)]) {
+      expect(isDegenerateSummary(text)).toBe(true)
+    }
+    expect(isDegenerateSummary(`[toxicity=0]<bos>${"x".repeat(MIN_SUMMARY_CHARS - 1)}<eos>`)).toBe(true)
+  })
+
+  it("keeps any summary of the template's size, marker tokens or not", () => {
+    const short = "## Objective\n- Say hello.\n\n## Progress\n- The user greeted the agent and the agent replied; nothing else happened yet." +
+      "\n\n## Next\n- Wait for the user's first real request."
+    expect(short.length).toBeGreaterThanOrEqual(MIN_SUMMARY_CHARS)
+    expect(isDegenerateSummary(short)).toBe(false)
+    expect(isDegenerateSummary(`<bos>${short}<eos>`)).toBe(false)
+    expect(isDegenerateSummary("x".repeat(MIN_SUMMARY_CHARS))).toBe(false)
+  })
+})
 
 describe("summarize_action Run", () => {
   it("returns the SummaryUpdate text, stores the checkpoint and answers request_context_args", async () => {

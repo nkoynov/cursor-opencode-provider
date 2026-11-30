@@ -145,7 +145,8 @@ agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. A Stop cancels a summary in progress and
 the conversation keeps its checkpoint. A failed summary fails the compaction;
-nothing is reseeded.
+nothing is reseeded. A summary made of model marker tokens or under 100
+characters is asked for again once before it fails.
 
 ## Planning and session edit rules
 
