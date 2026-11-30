@@ -1663,20 +1663,28 @@ async function runSummarizeAction(input: {
     forgetHeldHistoryImages(sessionKey)
     // Notes a closed Run never acknowledged replace that Run's in-progress save; this snapshot must carry them.
     releaseHostNoteInjections(sessionKey, "run-closed")
-    const identity = promptIdentityBySession.get(sessionKey)
-    await persistConversationState(opencodeGlobalCacheDir(), {
-      sessionKey,
-      conversationId,
-      requestContext,
-      toolCatalog: snapshotToolCatalog(sessionKey),
-      hostAgent: identity?.hostAgent,
-      systemPromptHash: identity?.systemPromptHash,
-      hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
-    }).catch((error) => {
-      trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
-    })
+    await saveCompactionSnapshot(sessionKey, conversationId, requestContext)
   }
   return result.summary
+}
+
+async function saveCompactionSnapshot(
+  sessionKey: string,
+  conversationId: string,
+  requestContext: Record<string, unknown> = getLatestRequestContext(conversationId) ?? {},
+): Promise<void> {
+  const identity = promptIdentityBySession.get(sessionKey)
+  await persistConversationState(opencodeGlobalCacheDir(), {
+    sessionKey,
+    conversationId,
+    requestContext,
+    toolCatalog: snapshotToolCatalog(sessionKey),
+    hostAgent: identity?.hostAgent,
+    systemPromptHash: identity?.systemPromptHash,
+    hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+  }).catch((error) => {
+    trace(`summarize: snapshot save failed sessionKey=${sessionKey}: ${String(error)}`)
+  })
 }
 
 /** A stream controller that drops every part: the history-import turn's reply is not shown. */
@@ -1842,9 +1850,13 @@ export async function summarizeForHostCompaction(input: {
   const conversationId = session.conversationId
   const checkpoint = getCheckpoint(conversationId)
   if (!checkpoint?.length) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
-  // The imported conversation holds the steer and the stopped turn, also when its summary fails.
+  // The import holds the host history the steer and the stopped turn are in, also when its summary fails;
+  // the import's turn-end save copied the steer receipts before this.
   clearUnansweredEarlySteers(sessionKey)
-  if (sessionKey) forgetModelFallbackStop(sessionKey)
+  if (sessionKey) {
+    forgetModelFallbackStop(sessionKey)
+    await saveCompactionSnapshot(sessionKey, conversationId)
+  }
   const summary = await runSummarizeAction({
     target, options, sessionKey, conversationId, checkpoint, signal, requestedAt,
     ...(input.recordStep ? { recordStepFor: conversationId } : {}),

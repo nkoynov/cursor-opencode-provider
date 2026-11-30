@@ -25,6 +25,7 @@ import {
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
   settleRunSavesForTests,
+  settleTerminalCheckpointSavesForTests,
 } from "../src/language-model.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
@@ -46,7 +47,7 @@ import { decodeConversationTokenDetails } from "../src/protocol/token-details.js
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { announceHostSteer, recordEarlySteer } from "../src/host-steer.js"
+import { announceHostSteer, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-fallback.js"
@@ -593,6 +594,37 @@ describe("native compaction", () => {
       expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
     },
   )
+
+  it("summarizes the imported conversation in place when a compaction over an unanswered steer is retried after a failed summary and a restart", async () => {
+    let failSummary = true
+    script = (run, message) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_unanswered", text: "Also check the tests", injectionId: "inj_unanswered",
+      run: "run-gone", delivered: true, checkpointed: true, answered: false })
+    const hookPrompt = [user("Hello"), assistant("Cursor answer"), user("Also check the tests")]
+    const failed = await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error)
+    expect(failed).toBeInstanceOf(Error)
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    resetHostSteersForTests()
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(4)
+    expect(runs[3]!.request.action.summarize_action).toEqual({})
+    expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+  })
 
   it("bills nothing for the discarded history-import turn, leaving the session's outstanding cost to its next step", async () => {
     script = (run, message) => answer(run, message)
