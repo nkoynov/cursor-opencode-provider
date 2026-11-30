@@ -237,6 +237,8 @@ export type CursorSession = {
   resumedFromCheckpoint?: Uint8Array
   /** When this Run attempt last accepted a checkpoint other than the one it resumed from (epoch ms). */
   checkpointAcceptedAt?: number
+  /** A checkpoint holding this Run's request was accepted, by this attempt or by the turn's attempt it resumed. */
+  requestCheckpointed?: boolean
   /** Fork: when Cursor last completed a tool call in this Run, or a follow-up Run opened (epoch ms). */
   stepActivityAt?: number
   /**

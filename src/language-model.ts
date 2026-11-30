@@ -1318,7 +1318,10 @@ function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame
     ? historyImagesHeldAt(session.historyImages, frameArrival(frame))
     : undefined
   const resumedFrom = session.resumedFromCheckpoint
-  if (!resumedFrom || !Buffer.from(bytes).equals(resumedFrom)) session.checkpointAcceptedAt = Date.now()
+  if (!resumedFrom || !Buffer.from(bytes).equals(resumedFrom)) {
+    session.checkpointAcceptedAt = Date.now()
+    session.requestCheckpointed = true
+  }
   session.checkpointRevoked = false
   session.checkpointRevokedByHostResult = false
   session.earlierCheckpointStale = false
@@ -2477,8 +2480,7 @@ async function doStreamImpl(
               await persistRunInProgress(activeSession, "failed Run")
             }
             // No checkpoint holds the request, so the deferred notes it carried go with the next one.
-            if (activeSession.openCodeSessionId && activeSession.userTurnHostNotes?.length
-              && !activeSession.checkpointAcceptedAt && !activeSession.resumedFromCheckpoint) {
+            if (activeSession.openCodeSessionId && activeSession.userTurnHostNotes?.length && !activeSession.requestCheckpointed) {
               appendUndeliveredHostNotes(activeSession.openCodeSessionId, activeSession.userTurnHostNotes)
             }
             sessionManager.close(activeSession)
@@ -2644,6 +2646,8 @@ export async function pumpWithRecovery(input: {
     if (recovery.kind === "resume") {
       next.replaySafety = resumedReplaySafety(pumpedSession.replaySafety)
       next.userTurnHostNotes = pumpedSession.userTurnHostNotes
+      // The turn's checkpoints all hold its request.
+      next.requestCheckpointed = true
       next.usageEstimate = { ...pumpedSession.usageEstimate }
       // The resumed Run sends no images; the cut Run's are in the checkpoint it resumes.
       if (next.historyImages && turnCheckpointImages?.length && checkpoint === turnCheckpoint) {
@@ -6108,10 +6112,15 @@ export function prepareUserTurnHostNotes(input: {
  */
 function heldRunHostNotes(session: CursorSession, sessionKey: string): { hostNote?: string; runHostNote?: string } {
   const injected = [...(hostNoteInjectionsBySession.get(sessionKey)?.values() ?? [])].filter((entry) => entry.session === session)
-  const deferred = [...(undeliveredHostNotesBySession.get(sessionKey) ?? []), ...injected].sort((a, b) => a.order - b.order)
+  // A restored Run on the saved checkpoint takes the Run's own notes as delivered, which they are not
+  // while that checkpoint is the one the Run started on.
+  const ownUndelivered = !!session.resumedFromCheckpoint && !session.requestCheckpointed
+  const own = session.userTurnHostNotes ?? []
+  const deferred = [...new Set([...(undeliveredHostNotesBySession.get(sessionKey) ?? []), ...injected, ...(ownUndelivered ? own : [])])]
+    .sort((a, b) => a.order - b.order)
   return {
     hostNote: encodePersistedHostNotes(deferred.flatMap((batch) => batch.notes)),
-    runHostNote: encodePersistedHostNotes((session.userTurnHostNotes ?? []).flatMap((batch) => batch.notes)),
+    runHostNote: ownUndelivered ? undefined : encodePersistedHostNotes(own.flatMap((batch) => batch.notes)),
   }
 }
 

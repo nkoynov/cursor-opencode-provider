@@ -20,6 +20,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
 import { setOfflineClockForTests } from "../src/offline.js"
 import { setHostAgentModeSwitch } from "../src/host-agent-mode.js"
+import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { sessionManager } from "../src/session.js"
 import {
   COMPACTION_CONTINUE_TEXT,
@@ -27,6 +28,7 @@ import {
   compactionCallHistory,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
+  restorePersistedHostNotes,
   settleRunSavesForTests,
   settleTerminalCheckpointSavesForTests,
 } from "../src/language-model.js"
@@ -766,6 +768,38 @@ describe("native compaction", () => {
     expect(seedText(runs[1]!.request.action.user_message_action)).toContain("DEFERRED-NOTE-3301")
     await read({ prompt: step, tools })
     expect(seedText(runs[2]!.request.action.user_message_action)).toContain("DEFERRED-NOTE-3301")
+  })
+
+  describe.each([false, true])("a Run on a checkpoint that fails for good before a new one (restart: %p)", (restart) => {
+    it("keeps the deferred note its request carried for the next request", async () => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-7781\n</system-update>"]))
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.raw(connectEndFrame(JSON.stringify({ error: { code: "invalid_argument" } })))
+          return
+        }
+        answer(run, message)
+      }
+      const prompt = [user("Hello"), assistant("Cursor answer"), user("Next")]
+      expect(await read({ prompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      expect(runs[1]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+      expect(runs[1]!.request.action.user_message_action.user_message.text).toContain("NOTE-7781")
+      if (restart) {
+        await settleRunSavesForTests()
+        await settleTerminalCheckpointSavesForTests()
+        sessionManager.dispose()
+        resetTurnStateForTests()
+        resetConversationPersistenceForTests()
+        resetConversationBindingsForTests()
+        resetCheckpointsForTests()
+        resetFrozenRequestContextsForTests()
+      }
+      await read({ prompt, tools })
+      expect(runs[2]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+      expect(runs[2]!.request.action.user_message_action.user_message.text).toContain("NOTE-7781")
+    })
   })
 
   it("does not send a lost Run's notes again after the rebuild delivered them", async () => {
