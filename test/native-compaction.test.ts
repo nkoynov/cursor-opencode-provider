@@ -402,6 +402,23 @@ describe("native compaction", () => {
     expect(text).toContain("Next")
     expect(text).not.toContain("CURSOR SUMMARY")
   })
+
+  it("imports the history when a host Stop leaves the held turn for the compaction to end", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const stopping = notifyHostInterrupt(SESSION, "host-stop")
+    await compaction([
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
+    ], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await stopping
+    const imported = runs.find((run) => run.request.action.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK)
+    expect(imported).toBeDefined()
+    expect(seedText(imported!.request.action.user_message_action)).toContain("IMPORTANT BUILD RESULT")
+  })
 })
 
 describe("compaction when the checkpoint is missing host history", () => {
