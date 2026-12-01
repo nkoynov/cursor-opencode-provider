@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- A compaction imports the host history instead of summarizing Cursor's checkpoint in place when that checkpoint lacks part of it: a request whose Run failed before Cursor checkpointed it, or a host history rewrite restored from the snapshot after a restart. On OpenCode 1.x, the plugin now counts another model's compaction summary as that model's latest answer, and looks past a Cursor turn that failed without running tools, so the compaction no longer takes such a session's checkpoint for current.
+
+### Fixed
+
 - Accept fine-grained Cursor API keys (`grok_…`) for exchange and renewal in OpenCode 1.x and 2.x, including model discovery after sign-in ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212), [@asomers](https://github.com/asomers)).
 
 ## [0.9.0] - 2026-11-29

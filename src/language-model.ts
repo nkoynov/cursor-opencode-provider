@@ -247,9 +247,11 @@ import {
 } from "./early-tool-rows.js"
 import {
   carryLostRequest,
+  checkpointKey,
   dropLostRequest,
   hasLostRequest,
   noteCheckpoint,
+  peekLostRequest,
   rememberLostRequest,
 } from "./lost-request.js"
 import {
@@ -1453,7 +1455,10 @@ export async function summarizeForHostCompaction(input: {
       // that Run.
       throw new CursorSummarizeError("Cursor compaction: this session's Run is open in another OpenCode location")
     }
+    // A rewrite restored from a snapshot or announced by the host, as a turn's reset reads it.
     const rewrite = await awaitHostHistoryRewrite(cacheDir, sessionKey)
+      || postCompactionRebaseBySession.has(sessionKey)
+      || (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)?.[CURSOR_HISTORY_REWRITE_OPTION] === true
     // Cursor is inside a turn (the held Run waits on tool results). Neither host
     // continues that Run after compacting, and Cursor CLI never compacts a busy
     // conversation from the client, so end the turn the way a fresh turn would:
@@ -1484,13 +1489,16 @@ export async function summarizeForHostCompaction(input: {
     // restart or a lost Run): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
     const owesResults = !held && step?.conversationId === liveId && step.toolCallIds.length > 0
+    // A request whose Run failed before Cursor checkpointed it is in the host history only.
+    const lost = peekLostRequest(sessionKey)
+    const lostRequest = !!lost && lost.conversationId === liveId && lost.checkpointKey === checkpointKey(checkpoint)
     // OpenCode 1.x sends a serialized transcript with no assistant messages, so
     // its plugin reports whether the latest answer was Cursor's. Another model's
     // answer, or not knowing, means the checkpoint may miss turns: import.
     const latestAnswer = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
-    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign) {
+    if (checkpoint?.length && !rewrite && !unfinished && !foreign && !owesResults && !hostSaysForeign && !lostRequest) {
       const summary = await runSummarizeAction({
         target, options, sessionKey, conversationId: liveId, checkpoint, signal, requestedAt,
         ...(input.recordStep ? { recordStepFor: liveId } : {}),
@@ -1500,7 +1508,8 @@ export async function summarizeForHostCompaction(input: {
     }
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${rewrite ? "host-history-rewrite" : unfinished ? "unfinished-held-turn" : foreign ? `foreign-history:${foreign}`
-        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}` : "no-checkpoint"}`)
+        : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
+        : lostRequest ? "lost-request" : "no-checkpoint"}`)
   }
 
   const history = input.history.filter((message) => message.role !== "system")

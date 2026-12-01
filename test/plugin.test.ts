@@ -1681,6 +1681,23 @@ describe("chat.params on a compaction turn", () => {
     expect((await compactionParams(async () => ({ data: [
       user, assistant("anthropic"), assistant("cursor", { summary: true, mode: "compaction" }),
     ] }))).opencodeCompactionLatestAnswer).toBe("other")
+    expect((await compactionParams(async () => ({ data: [
+      user, assistant("cursor"), user, assistant("cursor", { summary: true, mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("cursor")
+  })
+
+  it("counts another model's summary as its answer, and looks past a Cursor turn that failed without tools", async () => {
+    expect((await compactionParams(async () => ({ data: [
+      user, assistant("cursor"), assistant("anthropic", { summary: true, mode: "compaction" }), user,
+      assistant("cursor", { summary: true, mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+    expect((await compactionParams(async () => ({ data: [
+      user, assistant("cursor"), user, assistant("anthropic"), user, assistant("cursor", { error: { name: "UnknownError" } }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+    const ran = assistant("cursor", { error: { name: "MessageAbortedError" } })
+    ran.parts = [{ type: "tool", callID: "cursor_c1", tool: "bash", state: { status: "completed", output: "built", time: {} } }] as never
+    expect((await compactionParams(async () => ({ data: [user, assistant("anthropic"), user, ran] }))))
+      .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
   })
 
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {
