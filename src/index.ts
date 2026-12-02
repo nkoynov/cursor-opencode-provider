@@ -43,7 +43,7 @@ export type CreateCursorOptions = {
    * provider resolves the native OpenCode cache dir, or an injected host path bridge.
    */
   cacheDir?: string
-  /** Held-stream policy. Defaults: heartbeat 5s, semantic idle 120s, tool inactivity 10m. */
+  /** Held-stream policy. Defaults: heartbeat 5s, semantic idle 30s, tool inactivity 10m, heartbeat-only silence 15m. */
   continuation?: CursorContinuationOptions
   /** Run retry policy. Defaults: 10 transport / 3 server retries, 500ms base, 8000ms delay cap. */
   retry?: CursorRetryOptions

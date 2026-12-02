@@ -314,6 +314,7 @@ import {
 import { assistantBlobShape, canBeProgressUpdate, noteThinkingKind, takeThinkingKinds } from "./narration.js"
 import { initializeConversationPersistence } from "./protocol/conversation-persistence.js"
 import {
+  heartbeatOnlyIdleMs,
   putBackFrame,
   readSessionFrame,
   resolveContinuationPolicy,
@@ -425,7 +426,7 @@ import {
   uncoveredExecs,
   type ReplayToolLifecycle,
 } from "./replay-safety.js"
-import { noteCursorWaitEnded, noteCursorWaitStarted } from "./cursor-waits.js"
+import { cursorWaitsEndAt, noteCursorWaitEnded, noteCursorWaitStarted } from "./cursor-waits.js"
 import { shellCallOrdersStep, shellExecOrdersStep, toolExecMutates } from "./tool-call-order.js"
 import {
   HELD_CALL_CANCELLED_REASON,
@@ -640,11 +641,46 @@ export function isSoleControlFrame(payload: Uint8Array): boolean {
   const [field] = fields
   if (field!.wt !== 2) return false
   if (field!.fn === ASM_KV_SERVER_MESSAGE_FIELD || field!.fn === ASM_CHECKPOINT_UPDATE_FIELD) return true
-  if (field!.fn !== ASM_INTERACTION_UPDATE_FIELD || !field!.bytes) return false
+  return isSoleHeartbeat(payload, fields)
+}
+
+/** True when the frame is an interaction update holding only a heartbeat. */
+function isSoleHeartbeat(payload: Uint8Array, fields = readAllFieldsStrict(payload)): boolean {
+  if (!fields || fields.length !== 1) return false
+  const [field] = fields
+  if (field!.wt !== 2 || field!.fn !== ASM_INTERACTION_UPDATE_FIELD || !field!.bytes) return false
   const update = readAllFieldsStrict(field!.bytes)
   return update?.length === 1
     && update[0]!.fn === INTERACTION_UPDATE_HEARTBEAT_FIELD
     && update[0]!.wt === 2
+}
+
+const SERVER_MESSAGE_FIELD_NAMES = new Map([
+  [ASM_INTERACTION_UPDATE_FIELD, "interaction_update"],
+  [2, "exec_server_message"],
+  [ASM_CHECKPOINT_UPDATE_FIELD, "conversation_checkpoint_update"],
+  [ASM_KV_SERVER_MESSAGE_FIELD, "kv_server_message"],
+  [5, "exec_server_control_message"],
+  [7, "interaction_query"],
+])
+
+const INTERACTION_UPDATE_MEMBER_NAMES = new Map([
+  [1, "text_delta"], [2, "tool_call_started"], [3, "tool_call_completed"], [4, "thinking_delta"],
+  [5, "thinking_completed"], [6, "user_message_appended"], [7, "partial_tool_call"], [8, "token_delta"],
+  [9, "summary"], [10, "summary_started"], [11, "summary_completed"], [14, "turn_ended"],
+  [15, "tool_call_delta"], [16, "step_started"], [17, "step_completed"], [23, "context_injection_state"],
+  [24, "routed_model"], [27, "tool_requests_listed"],
+])
+const INTERACTION_UPDATE_STARTED_AT_FIELD = 25
+
+/** A frame's top-level field and, for an interaction update, its member, for the debug log. */
+function serverFrameKind(fields: ReturnType<typeof readAllFieldsStrict>): string {
+  const [field] = fields ?? []
+  if (!field) return "unknown"
+  const name = SERVER_MESSAGE_FIELD_NAMES.get(field.fn) ?? `field-${field.fn}`
+  if (field.fn !== ASM_INTERACTION_UPDATE_FIELD || field.wt !== 2 || !field.bytes) return name
+  const member = readAllFieldsStrict(field.bytes)?.find((update) => update.fn !== INTERACTION_UPDATE_STARTED_AT_FIELD)
+  return member ? `${name}.${INTERACTION_UPDATE_MEMBER_NAMES.get(member.fn) ?? member.fn}` : name
 }
 
 export type CursorRetryPolicy = {
@@ -3115,7 +3151,7 @@ async function resendRefusedGzipRun(session: CursorSession, error: unknown, sign
   session.heartbeatCancel?.()
   await session.resendRunRequest(signal)
   // As for a new Run, Cursor's silence is timed from the end of the upload.
-  sessionManager.recordSemanticProgress(session)
+  sessionManager.recordRunProgress(session, "run-request")
   // The refused pass did nothing; the resent Run counts as the first, which may still reseed a checkpoint.
   if (session.cacheDiagnostics) session.cacheDiagnostics.pumpPasses--
   return true
@@ -4079,6 +4115,8 @@ async function startSession(
     createdAt: Date.now(),
     requestedAt: startOptions?.requestedAt ?? Date.now(),
     lastInboundAt: Date.now(),
+    lastProgressAt: Date.now(),
+    lastProgressKind: "run-request",
     lastHeartbeatWriteAt: Date.now(),
     semanticDeadlineAt: Date.now() + continuationPolicy.semanticIdleMs,
     closeError: null,
@@ -4495,11 +4533,7 @@ function heldControlFrame(frame: Frame): HeldControlFrame | undefined {
   if (!fields || fields.length !== 1 || fields[0]!.wt !== 2) return undefined
   const field = fields[0]!
   if (field.fn === ASM_INTERACTION_UPDATE_FIELD) {
-    const update = field.bytes ? readAllFieldsStrict(field.bytes) : undefined
-    const heartbeat = update?.length === 1
-      && update[0]!.fn === INTERACTION_UPDATE_HEARTBEAT_FIELD
-      && update[0]!.wt === 2
-    return heartbeat ? { kind: "heartbeat" } : undefined
+    return isSoleHeartbeat(payload, fields) ? { kind: "heartbeat" } : undefined
   }
   if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
   let asm: Record<string, unknown>
@@ -4592,9 +4626,14 @@ async function readHeldFrames(session: CursorSession, frames: CursorSession["fra
     // A pump started meanwhile reads this frame itself; an ended stream stays for it too.
     if (!isHeldRunIdle(session, frames) || session.queuedFrame !== read || result.done) return
     session.queuedFrame = undefined
-    sessionManager.recordSemanticProgress(session)
     const frame = result.value
     const held = heldControlFrame(frame)
+    if (held?.kind === "heartbeat") {
+      sessionManager.recordSemanticProgress(session)
+      session.heartbeatsSinceProgress = (session.heartbeatsSinceProgress ?? 0) + 1
+    } else {
+      sessionManager.recordRunProgress(session, held?.kind ?? "held-frame")
+    }
     const kv = held?.kind === "kv" ? held.kv : undefined
     const kvReply = kv ? handleKvServerMessage(kv, session) : undefined
     if (held?.kind === "heartbeat") continue
@@ -6582,6 +6621,32 @@ function holdSemanticDeadlineForUpload(session: CursorSession, now = Date.now())
   return true
 }
 
+/**
+ * Heartbeat-only silence is timed from the Run's last progress, the end of its last reply's upload,
+ * or the end of a Cursor-side wait's block, whichever is latest.
+ */
+function heartbeatOnlySilenceSince(session: CursorSession): number {
+  return Math.max(
+    session.lastProgressAt ?? session.createdAt,
+    lastStreamReplyDrainAt(session.stream) ?? 0,
+    cursorWaitsEndAt(session),
+  )
+}
+
+const HEARTBEAT_SILENCE_NOTE_MS = 5 * 60_000
+
+/** The debug line due for this Run's heartbeat-only silence at `now`, once per interval. */
+export function heartbeatOnlySilenceNote(session: CursorSession, now = Date.now()): string | undefined {
+  const capMs = heartbeatOnlyIdleMs(session.policy)
+  const intervalMs = Math.min(HEARTBEAT_SILENCE_NOTE_MS, Math.ceil(capMs / 3))
+  const intervals = Math.floor((now - heartbeatOnlySilenceSince(session)) / intervalMs)
+  if (intervals <= (session.silenceNotedIntervals ?? 0)) return undefined
+  session.silenceNotedIntervals = intervals
+  return `recovery: heartbeat-only silence sessionId=${session.sessionId} ` +
+    `minutes=${Math.round(intervals * intervalMs / 60_000)} lastProgress=${session.lastProgressKind ?? "unknown"} ` +
+    `heartbeats=${session.heartbeatsSinceProgress ?? 0} capMinutes=${Math.round(capMs / 60_000)}`
+}
+
 async function nextFrameWithSemanticDeadline(
   session: CursorSession,
 ): Promise<IteratorResult<Frame>> {
@@ -6589,22 +6654,40 @@ async function nextFrameWithSemanticDeadline(
     `Cursor Run sent no frames for ${session.policy.semanticIdleMs}ms`,
     { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" },
   )
+  const heartbeatOnlyAt = () => heartbeatOnlySilenceSince(session) + heartbeatOnlyIdleMs(session.policy)
+  const heartbeatOnlyTimeout = () => {
+    const silentMs = Date.now() - heartbeatOnlySilenceSince(session)
+    trace(`recovery: heartbeat-only cap sessionId=${session.sessionId} silentMs=${silentMs} ` +
+      `lastProgress=${session.lastProgressKind ?? "unknown"} heartbeats=${session.heartbeatsSinceProgress ?? 0}`)
+    return new CursorTransportError(
+      `Cursor Run sent only heartbeats for ${Math.round(silentMs / 1000)}s`,
+      { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" },
+    )
+  }
+  const note = heartbeatOnlySilenceNote(session)
+  if (note) trace(note)
+  if (heartbeatOnlyAt() <= Date.now()) throw heartbeatOnlyTimeout()
   holdSemanticDeadlineForUpload(session)
   const remainingMs = session.semanticDeadlineAt - Date.now()
   if (remainingMs <= 0) throw idleTimeout()
+  const nextDeadlineMs = () => Math.max(1, Math.min(session.semanticDeadlineAt, heartbeatOnlyAt()) - Date.now())
   let timer: ReturnType<typeof setTimeout> | undefined
   let rejectCancelled: ((error: CursorProviderError) => void) | undefined
   const deadline = new Promise<never>((_, reject) => {
     rejectCancelled = reject
     const expire = () => {
-      if (holdSemanticDeadlineForUpload(session)) {
-        timer = setTimeout(expire, Math.max(1, session.semanticDeadlineAt - Date.now()))
+      if (heartbeatOnlyAt() <= Date.now()) {
+        reject(heartbeatOnlyTimeout())
+        return
+      }
+      if (holdSemanticDeadlineForUpload(session) || session.semanticDeadlineAt > Date.now()) {
+        timer = setTimeout(expire, nextDeadlineMs())
         timer.unref?.()
         return
       }
       reject(idleTimeout())
     }
-    timer = setTimeout(expire, remainingMs)
+    timer = setTimeout(expire, nextDeadlineMs())
     timer.unref?.()
   })
   session.semanticDeadlineCancel = () => {
@@ -7790,7 +7873,7 @@ export async function pump(
     const frame = next.value as Frame
     // As in Cursor CLI, any inbound frame (heartbeats included) proves the Run is
     // alive: a model composing a large tool input sends only heartbeats or token
-    // counts until the call arrives.
+    // counts until the call arrives. Heartbeats alone are bounded separately.
     sessionManager.recordSemanticProgress(session)
 
     if (frame.flags & 0x02) {
@@ -7830,10 +7913,17 @@ export async function pump(
     try {
       payload = decodeFramePayload(frame)
     } catch (e) {
+      sessionManager.recordRunProgress(session, "undecodable")
       replaySafety.markBarrier("unknown-or-malformed-frame")
       onlyControlFrames = false
       trace(`gunzip FAILED (skipping frame): flags=0x${frame.flags.toString(16)} len=${frame.payload.length} err=${(e as Error).message}`)
       continue
+    }
+    const topFields = readAllFieldsStrict(payload)
+    if (isSoleHeartbeat(payload, topFields)) {
+      session.heartbeatsSinceProgress = (session.heartbeatsSinceProgress ?? 0) + 1
+    } else {
+      sessionManager.recordRunProgress(session, serverFrameKind(topFields))
     }
     // Setup probes and requests about a call already sent (Cursor retries
     // force-background while a held shell runs) do not restart the quiet window.

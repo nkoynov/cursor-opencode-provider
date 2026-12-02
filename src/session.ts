@@ -40,19 +40,33 @@ export type CursorContinuationOptions = {
   /** Pending-tool inactivity window, renewed by OpenCode session progress and held while a tool runs. */
   hardCapMs?: number
   heartbeatMs?: number
+  /**
+   * A Run that owes the host nothing fails after this long with only heartbeats since its last
+   * other frame or delivered result; a Cursor-side wait (AwaitShell) adds its block time.
+   */
+  heartbeatOnlyIdleMs?: number
 }
 
 export type CursorContinuationPolicy = {
   semanticIdleMs: number
   hardCapMs: number
   heartbeatMs: number
+  /** Absent from policies built without it; `heartbeatOnlyIdleMs()` supplies the default. */
+  heartbeatOnlyIdleMs?: number
 }
 
-export const DEFAULT_CONTINUATION_POLICY: Readonly<CursorContinuationPolicy> = {
+export const DEFAULT_CONTINUATION_POLICY: Readonly<Required<CursorContinuationPolicy>> = {
   // Cursor CLI aborts an active attempt after 30 s without an inbound frame.
   semanticIdleMs: 30_000,
   hardCapMs: 600_000,
   heartbeatMs: 5_000,
+  // Every heartbeat-only gap of 10 min or more in the host logs of 2026-11-24 to 12-02 was a
+  // Cursor-side wait or a Run Cursor never resumed.
+  heartbeatOnlyIdleMs: 900_000,
+}
+
+export function heartbeatOnlyIdleMs(policy: CursorContinuationPolicy): number {
+  return policy.heartbeatOnlyIdleMs ?? Math.max(DEFAULT_CONTINUATION_POLICY.heartbeatOnlyIdleMs, policy.semanticIdleMs)
 }
 
 const MAX_TIMER_MS = 2_147_483_647
@@ -86,7 +100,7 @@ export function resolveContinuationPolicy(
     throw new CursorProtocolError("Cursor continuation options must be an object")
   }
   for (const key of Object.keys(options ?? {})) {
-    if (!["heartbeatMs", "semanticIdleMs", "softHealthMs", "hardCapMs"].includes(key)) {
+    if (!["heartbeatMs", "semanticIdleMs", "softHealthMs", "hardCapMs", "heartbeatOnlyIdleMs"].includes(key)) {
       throw new CursorProtocolError(`Unknown Cursor continuation option: ${key}`)
     }
   }
@@ -122,7 +136,13 @@ export function resolveContinuationPolicy(
   if (semanticIdleMs > hardCapMs) {
     throw new CursorProtocolError("Cursor continuation semanticIdleMs must be no greater than hardCapMs")
   }
-  return { heartbeatMs, semanticIdleMs, hardCapMs }
+  const heartbeatOnly = options?.heartbeatOnlyIdleMs === undefined
+    ? heartbeatOnlyIdleMs({ heartbeatMs, semanticIdleMs, hardCapMs })
+    : positiveInteger("heartbeatOnlyIdleMs", options.heartbeatOnlyIdleMs, DEFAULT_CONTINUATION_POLICY.heartbeatOnlyIdleMs)
+  if (heartbeatOnly < semanticIdleMs) {
+    throw new CursorProtocolError("Cursor continuation heartbeatOnlyIdleMs must be no less than semanticIdleMs")
+  }
+  return { heartbeatMs, semanticIdleMs, hardCapMs, heartbeatOnlyIdleMs: heartbeatOnly }
 }
 
 export type PendingExecState = "pending" | "claimed" | "delivered"
@@ -291,8 +311,8 @@ export type CursorSession = {
   }
   /** History images this Run's checkpoints hold or may hold; absent for a Run outside an OpenCode session. */
   historyImages?: RunHistoryImages
-  /** Cursor-side waits (AwaitShell) in flight, by call id. */
-  cursorWaits?: Set<string>
+  /** Cursor-side waits (AwaitShell) in flight: call id to when the wait's block ends. */
+  cursorWaits?: Map<string, number>
   /** Last checkpoint-derived context snapshot, independent of retry eligibility. */
   tokenDetails?: CursorConversationTokenDetails
   /** True only after this Run receives a checkpoint containing token details. */
@@ -468,6 +488,12 @@ export type CursorSession = {
   /** When the host's model call that opened this Run started; it may open the Run after a stop. */
   requestedAt?: number
   lastInboundAt: number
+  /** When the Run last moved on: a frame other than a heartbeat, a delivered result, or its (re)sent request. */
+  lastProgressAt?: number
+  lastProgressKind?: string
+  heartbeatsSinceProgress?: number
+  /** Heartbeat-only silence already noted in the debug log, in note intervals. */
+  silenceNotedIntervals?: number
   lastHeartbeatWriteAt: number
   semanticDeadlineAt: number
   closeError: CursorProviderError | null
@@ -612,6 +638,8 @@ export class SessionManager {
     session.policy ??= { ...DEFAULT_CONTINUATION_POLICY }
     session.createdAt ??= this.now()
     session.lastInboundAt ??= this.now()
+    session.lastProgressAt ??= this.now()
+    session.lastProgressKind ??= "run-request"
     session.lastHeartbeatWriteAt ??= this.now()
     session.semanticDeadlineAt ??= this.now() + session.policy.semanticIdleMs
     this.sessions.add(session)
@@ -741,7 +769,7 @@ export class SessionManager {
       settled++
     }
     if (settled > 0) {
-      if (session.pending.size === 0) this.recordSemanticProgress(session)
+      if (session.pending.size === 0) this.recordRunProgress(session, "settled-call")
       this.scheduleHardDeadline(session)
     }
     return settled
@@ -792,6 +820,17 @@ export class SessionManager {
     const now = at ?? this.now()
     session.lastInboundAt = now
     session.semanticDeadlineAt = now + session.policy.semanticIdleMs
+  }
+
+  /** Something other than a heartbeat moved the Run on: a frame, a delivered result or a (re)sent request. */
+  recordRunProgress(session: CursorSession, kind: string, at?: number): void {
+    if (session.closed) return
+    const now = at ?? this.now()
+    this.recordSemanticProgress(session, now)
+    session.lastProgressAt = now
+    session.lastProgressKind = kind
+    session.heartbeatsSinceProgress = 0
+    session.silenceNotedIntervals = 0
   }
 
   recordHeartbeatWrite(session: CursorSession): void {
@@ -952,7 +991,7 @@ export class SessionManager {
     this.putTombstone(key, "delivered")
     session.pending.delete(execId)
     this.byExecId.delete(key)
-    if (session.pending.size === 0) this.recordSemanticProgress(session)
+    if (session.pending.size === 0) this.recordRunProgress(session, "tool-result")
     this.scheduleHardDeadline(session)
     return { kind: "delivered", framesWritten }
   }

@@ -430,7 +430,10 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/early-tool-rows.test.ts`).
 - **Silence of model text is not inactivity.** A large tool input arrived as
   heartbeats/token counts for minutes; renew semantic liveness on every inbound
-  frame. Pending real execs also need the CLI's three-second client heartbeats,
+  frame. Heartbeats alone still need a bound: a Run Cursor never resumed sent
+  only heartbeats for hours, so outside a pending host call or a Cursor-side
+  wait's block they are capped (`test/heartbeat-only-idle.test.ts`).
+  Pending real execs also need the CLI's three-second client heartbeats,
   stopping on abort/result delivery. Running host tools and open prompts renew
   held leases through descendant activity; a four-hour running-tool ceiling
   must never shorten an existing lease (`test/run-liveness.test.ts`,
