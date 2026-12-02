@@ -492,8 +492,9 @@ export type CursorSession = {
   lastProgressAt?: number
   lastProgressKind?: string
   heartbeatsSinceProgress?: number
-  /** Heartbeat-only silence already noted in the debug log, in note intervals. */
+  /** Heartbeat-only silence already noted in the debug log, in note intervals from `silenceNotedSince`. */
   silenceNotedIntervals?: number
+  silenceNotedSince?: number
   lastHeartbeatWriteAt: number
   semanticDeadlineAt: number
   closeError: CursorProviderError | null
@@ -1101,6 +1102,7 @@ export class SessionManager {
     session.heldFrames = undefined
     session.carriedToolStep = undefined
     session.stepOrder = undefined
+    session.cursorWaits?.clear()
     this.markRunProgress(session, "run-request", this.now())
     this.subscribeTerminal(session)
     try { old.destroy() } catch { /* already closed */ }

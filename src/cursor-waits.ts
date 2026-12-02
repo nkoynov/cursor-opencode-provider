@@ -18,7 +18,7 @@ export function noteCursorWaitStarted(
   const blockMs = Number(args.block_until_ms)
   if (!Number.isFinite(blockMs) || blockMs <= 0) return
   ;(session.cursorWaits ??= new Map()).set(callId, now + blockMs)
-  trace(`cursor wait: callId=${callId} blockUntilMs=${blockMs}`)
+  trace(`cursor wait: callId=${callId.replace(/\r?\n/g, "\\n")} blockUntilMs=${blockMs}`)
 }
 
 export function noteCursorWaitEnded(session: CursorSession, callId: string): void {

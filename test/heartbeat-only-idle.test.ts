@@ -107,7 +107,7 @@ describe("heartbeat-only silence cap", () => {
     const started = Date.now()
     const error = await failure(pump(session, controller(), ids))
     const elapsed = Date.now() - started
-    expect(error).toMatchObject({ code: "CURSOR_SEMANTIC_IDLE_TIMEOUT", transient: true })
+    expect(error).toMatchObject({ code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT", transient: true })
     expect(error?.message).toContain("only heartbeats")
     expect(elapsed).toBeGreaterThanOrEqual(CAP_MS - 5)
     expect(elapsed).toBeLessThan(CAP_MS * 2)
@@ -141,7 +141,7 @@ describe("heartbeat-only silence cap", () => {
     const started = Date.now()
     const error = await failure(pump(stuck, controller(), ids))
     const elapsed = Date.now() - started
-    expect(error).toMatchObject({ code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
+    expect(error).toMatchObject({ code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT" })
     expect(error?.message).toContain("only heartbeats")
     expect(elapsed).toBeGreaterThanOrEqual(100 + CAP_MS - 5)
     expect(elapsed).toBeLessThan(100 + CAP_MS * 2)
@@ -161,7 +161,7 @@ describe("heartbeat-only silence cap", () => {
       .toMatchObject({ kind: "delivered" })
 
     const error = await failure(pump(session, controller(), ids))
-    expect(error).toMatchObject({ code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
+    expect(error).toMatchObject({ code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT" })
     expect(error?.message).toContain("only heartbeats")
     expect(Date.now() - delivered).toBeGreaterThanOrEqual(CAP_MS - 5)
     expect(Date.now() - delivered).toBeLessThan(CAP_MS * 2)
@@ -188,14 +188,36 @@ describe("heartbeat-only silence cap", () => {
     expect(Date.now() - started).toBeLessThan(CAP_MS * 2)
   })
 
-  it("starts the silence over when the Run is sent again on a new stream", () => {
+  it("starts the silence over, without the old Run's waits, when the Run is sent again on a new stream", () => {
     const session = fakeSession("hb-replaced", [])
     sessionManager.registerSession(session)
     session.lastProgressAt = Date.now() - 3_600_000
     session.lastProgressKind = "interaction_update.text_delta"
+    session.cursorWaits = new Map([["w-old", Date.now() + 3_600_000]])
     sessionManager.replaceStream(session, session.stream, "replacement-run")
     expect(session.lastProgressAt).toBeGreaterThan(Date.now() - 1_000)
     expect(session.lastProgressKind).toBe("run-request")
+    expect(session.cursorWaits.size).toBe(0)
+  })
+
+  it("does not count a reply still uploading to Cursor as silence", async () => {
+    const blobRequest = frame({ kv_server_message: { id: 4, get_blob_args: { blob_id: Uint8Array.of(0xb1, 0x0b) } } })
+    const session = fakeSession("hb-upload", [{ frame: blobRequest }, ...heartbeats(5_000)])
+    session.blobs.set("b10b", new Uint8Array(64).fill(7))
+    const stream = session.stream as unknown as Record<string, unknown>
+    stream.write = () => false
+    stream.waitForDrain = () => Bun.sleep(CAP_MS * 2)
+    const started = Date.now()
+    const error = await failure(pump(session, controller(), ids))
+    expect(error).toMatchObject({ code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT" })
+    expect(Date.now() - started).toBeGreaterThanOrEqual(CAP_MS * 3 - 5)
+  })
+
+  it("leaves a Run that sent nothing at all to the ordinary idle timeout, also when both limits are equal", async () => {
+    const session = fakeSession("hb-none", [{ frame: text("Working on it.") }], IDLE_MS)
+    const error = await failure(pump(session, controller(), ids))
+    expect(error).toMatchObject({ code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" })
+    expect(error?.message).toContain("sent no frames")
   })
 
   it("notes each interval of heartbeat-only silence once, with the last real frame", () => {
@@ -211,5 +233,9 @@ describe("heartbeat-only silence cap", () => {
     )
     expect(heartbeatOnlySilenceNote(session, start + 301_000)).toBeUndefined()
     expect(heartbeatOnlySilenceNote(session, start + 600_000)).toContain("minutes=10")
+
+    session.cursorWaits = new Map([["w1", start + 660_000]])
+    expect(heartbeatOnlySilenceNote(session, start + 700_000)).toBeUndefined()
+    expect(heartbeatOnlySilenceNote(session, start + 960_500)).toContain("minutes=5")
   })
 })

@@ -5,7 +5,7 @@ import path from "node:path"
 import { createHash } from "node:crypto"
 import { APICallError } from "@ai-sdk/provider"
 import protobuf from "protobufjs"
-import { endlessRetriesEnabled, newRetryBudget, turnRetryBudget, forgetRetryBudget, noteRunFailure, noteStepCompleted, reserveRetry, resetRetryBudgetsForTests, type RetryBudget } from "./retry-budget.js"
+import { endlessRetriesEnabled, HEARTBEAT_ONLY_TIMEOUT, newRetryBudget, turnRetryBudget, forgetRetryBudget, noteRunFailure, noteStepCompleted, reserveRetry, resetRetryBudgetsForTests, type RetryBudget } from "./retry-budget.js"
 import { isOfflineFailure, startOfflineWait, waitOffline, type OfflineWait } from "./offline.js"
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamResult, LanguageModelV3GenerateResult, LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
 import type { CreateCursorOptions, CursorRetryOptions } from "./index.js"
@@ -6623,9 +6623,10 @@ function holdSemanticDeadlineForUpload(session: CursorSession, now = Date.now())
 
 /**
  * Heartbeat-only silence is timed from the Run's last progress, the end of its last reply's upload,
- * or the end of a Cursor-side wait's block, whichever is latest.
+ * or the end of a Cursor-side wait's block, whichever is latest; a reply still uploading holds it.
  */
-function heartbeatOnlySilenceSince(session: CursorSession): number {
+function heartbeatOnlySilenceSince(session: CursorSession, now = Date.now()): number {
+  if (isStreamReplyUploading(session.stream)) return now
   return Math.max(
     session.lastProgressAt ?? session.createdAt,
     lastStreamReplyDrainAt(session.stream) ?? 0,
@@ -6639,7 +6640,12 @@ const HEARTBEAT_SILENCE_NOTE_MS = 5 * 60_000
 export function heartbeatOnlySilenceNote(session: CursorSession, now = Date.now()): string | undefined {
   const capMs = heartbeatOnlyIdleMs(session.policy)
   const intervalMs = Math.min(HEARTBEAT_SILENCE_NOTE_MS, Math.ceil(capMs / 3))
-  const intervals = Math.floor((now - heartbeatOnlySilenceSince(session)) / intervalMs)
+  const since = heartbeatOnlySilenceSince(session, now)
+  if (since !== session.silenceNotedSince) {
+    session.silenceNotedSince = since
+    session.silenceNotedIntervals = 0
+  }
+  const intervals = Math.floor((now - since) / intervalMs)
   if (intervals <= (session.silenceNotedIntervals ?? 0)) return undefined
   session.silenceNotedIntervals = intervals
   return `recovery: heartbeat-only silence sessionId=${session.sessionId} ` +
@@ -6654,19 +6660,22 @@ async function nextFrameWithSemanticDeadline(
     `Cursor Run sent no frames for ${session.policy.semanticIdleMs}ms`,
     { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" },
   )
-  const heartbeatOnlyAt = () => heartbeatOnlySilenceSince(session) + heartbeatOnlyIdleMs(session.policy)
+  // A Run that sent nothing at all, not even heartbeats, is the ordinary idle timeout's.
+  const heartbeatOnlyAt = () => (session.heartbeatsSinceProgress ?? 0) > 0
+    ? heartbeatOnlySilenceSince(session) + heartbeatOnlyIdleMs(session.policy)
+    : Infinity
   const heartbeatOnlyTimeout = () => {
     const silentMs = Date.now() - heartbeatOnlySilenceSince(session)
     trace(`recovery: heartbeat-only cap sessionId=${session.sessionId} silentMs=${silentMs} ` +
       `lastProgress=${session.lastProgressKind ?? "unknown"} heartbeats=${session.heartbeatsSinceProgress ?? 0}`)
     return new CursorTransportError(
       `Cursor Run sent only heartbeats for ${Math.round(silentMs / 1000)}s`,
-      { transient: true, replaySafe: true, code: "CURSOR_SEMANTIC_IDLE_TIMEOUT" },
+      { transient: true, replaySafe: true, code: HEARTBEAT_ONLY_TIMEOUT },
     )
   }
+  if (heartbeatOnlyAt() <= Date.now()) throw heartbeatOnlyTimeout()
   const note = heartbeatOnlySilenceNote(session)
   if (note) trace(note)
-  if (heartbeatOnlyAt() <= Date.now()) throw heartbeatOnlyTimeout()
   holdSemanticDeadlineForUpload(session)
   const remainingMs = session.semanticDeadlineAt - Date.now()
   if (remainingMs <= 0) throw idleTimeout()
@@ -6857,7 +6866,13 @@ export async function pump(
   // `booked`: the step continues a Cursor step an earlier host step already booked.
   let toolStep = { listed: carried?.listed, resolved: carried?.resolved ?? new Set<string>(), hostCalls: 0, booked: carried !== undefined }
   const toolStepComplete = () => toolStep.listed !== undefined && toolStep.resolved.size >= toolStep.listed
-  const order: StepOrder = session.stepOrder ??= createStepOrder()
+  let order: StepOrder = session.stepOrder ??= createStepOrder()
+  /** A follow-up Run on this session starts its own step ordering, which result deliveries find on the session. */
+  const startFollowUpRun = (): void => {
+    order = session.stepOrder ??= createStepOrder()
+    toolStep = { listed: undefined, resolved: new Set(), hostCalls: 0, booked: false }
+    announcedCalls.clear()
+  }
   /** The held exec whose frame this iteration handles. */
   let released: HeldExec<Frame, ParsedExecRequest> | undefined
   /** The ordered call whose exec this iteration dispatched, until the exec goes to the host: otherwise it was answered here. */
@@ -8192,6 +8207,7 @@ export async function pump(
           invalidateResumeCheckpoint(session, beforeFollowup)
           endingTurns.delete(session)
           textBreakPending = true
+          startFollowUpRun()
           continue
         } catch (error) {
           if (error instanceof CursorLocalCancellationError) throw error
@@ -8234,6 +8250,7 @@ export async function pump(
           invalidateResumeCheckpoint(session, beforeFollowup)
           endingTurns.delete(session)
           assistantText = ""
+          startFollowUpRun()
           continue
         } catch (error) {
           // Cursor already completed this turn. A failed nudge must not discard

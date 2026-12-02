@@ -182,6 +182,40 @@ describe("model order in a step that changes a file", () => {
     expect(finishes(f.parts).at(-1)!.finishReason.unified).toBe("stop")
   })
 
+  it("releases a call held in the follow-up Run a progress-only turn opens", async () => {
+    const root = workspace()
+    const { target, frames } = editThenShell(root)
+    const checkpointed = frame({
+      conversation_checkpoint_update: encodeMessage("ConversationStateStructure", { token_details: { used_tokens: 200, max_tokens: 1_000_000 } }),
+    })
+    const f = fixture([frame({ interaction_update: { text_delta: { text: "Checking the workspace files" } } }), checkpointed, ended()], root)
+    const followUp = scriptedFrames(frames)
+    let reopened = 0
+    f.session.reopenWithUserMessage = async () => {
+      reopened++
+      sessionManager.replaceStream(f.session, {
+        ...f.session.stream,
+        frames: () => ({ [Symbol.asyncIterator]: () => followUp.iterator }),
+      }, "follow-up")
+    }
+
+    await f.run()
+    expect(reopened).toBe(1)
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
+    expect(f.session.stepOrder?.held.map((held) => held.execId)).toEqual([2])
+
+    await answer(f.session, toolCalls(f.parts)[0]!, 1)
+    followUp.push(writeExec(3, target, "after\n", "edit"))
+    await f.run()
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read", "edit"])
+
+    await answer(f.session, toolCalls(f.parts)[1]!, 3)
+    await f.run()
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read", "edit", "bash"])
+    await answer(f.session, toolCalls(f.parts)[2]!, 2)
+    expect(replyOrder(f.writes)).toEqual([1, 3, 2])
+  })
+
   it("closes the listed write step without another read after the edit's earlier permission read", async () => {
     const root = workspace()
     const target = path.join(root, "target.txt")

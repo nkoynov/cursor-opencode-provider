@@ -80,10 +80,14 @@ export function endlessRetriesEnabled(): boolean {
   return process.env.CURSOR_ENDLESS_RETRIES === "1" || process.env.CURSOR_ENDLESS_RETRIES === "true"
 }
 
+/** Fork: a Run that sent only heartbeats for the whole heartbeat-only limit; it opens no stall window. */
+export const HEARTBEAT_ONLY_TIMEOUT = "CURSOR_HEARTBEAT_ONLY_TIMEOUT"
+
 /** CLI's incomplete-stream error is explicitly transport; an idle deadline is server. */
 export function retryCategory(failure: CursorProviderError): "server" | "transport" {
   return failure.origin === "transport"
-    && failure.code !== "CURSOR_READ_IDLE_TIMEOUT" ? "transport" : "server"
+    && failure.code !== "CURSOR_READ_IDLE_TIMEOUT"
+    && failure.code !== HEARTBEAT_ONLY_TIMEOUT ? "transport" : "server"
 }
 
 /**
@@ -110,7 +114,9 @@ export function reserveRetry(budget: RetryBudget, failure: CursorProviderError, 
   const stalled = failure.code === "CURSOR_SEMANTIC_IDLE_TIMEOUT"
   if (!stalled) budget.stallStartedAt = undefined
   const stallExpired = stalled && budget.stallStartedAt !== undefined && now - budget.stallStartedAt >= 180_000
-  if (stallExpired || (!endlessRetriesEnabled() && (
+  // Each of these cost the turn the whole limit, so endless retries don't lift their bound.
+  const heartbeatOnlyExhausted = failure.code === HEARTBEAT_ONLY_TIMEOUT && budget.server >= 3
+  if (stallExpired || heartbeatOnlyExhausted || (!endlessRetriesEnabled() && (
     budget[category] >= (category === "server" ? 3 : 10)
     || (maxAttempts !== undefined && budget.retries + (budget.capacity ?? 0) >= maxAttempts - 1)
   ))) throw new CursorRetryExhaustedError(budget.retries + 1, failure)

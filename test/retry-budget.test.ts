@@ -161,4 +161,22 @@ describe("Cursor CLI retry budgets", () => {
     noteRunFailure(budget, server(), undefined)
     expect(budget.stallStartedAt).toBeUndefined()
   })
+
+  it("opens no stall window for a heartbeat-only cut, and allows it three server retries", () => {
+    const heartbeatOnly = () => new CursorTransportError("Only heartbeats", {
+      transient: true, replaySafe: true, code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT",
+    })
+    expect(retryCategory(heartbeatOnly())).toBe("server")
+    const budget = newRetryBudget()
+    reserveRetry(budget, heartbeatOnly(), undefined, 100)
+    noteRunFailure(budget, stall(), undefined)
+    expect(() => reserveRetry(budget, stall(), undefined, 240_100)).not.toThrow()
+
+    for (const endless of [undefined, "1"]) {
+      if (endless) process.env.CURSOR_ENDLESS_RETRIES = endless
+      const repeated = newRetryBudget()
+      for (let cut = 0; cut < 3; cut++) reserveRetry(repeated, heartbeatOnly(), undefined, 100 + cut * 900_000)
+      expect(() => reserveRetry(repeated, heartbeatOnly(), undefined, 2_700_100)).toThrow(CursorRetryExhaustedError)
+    }
+  })
 })

@@ -430,9 +430,10 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/early-tool-rows.test.ts`).
 - **Silence of model text is not inactivity.** A large tool input arrived as
   heartbeats/token counts for minutes; renew semantic liveness on every inbound
-  frame. Heartbeats alone still need a bound: a Run Cursor never resumed sent
-  only heartbeats for hours, so outside a pending host call or a Cursor-side
-  wait's block they are capped (`test/heartbeat-only-idle.test.ts`).
+  frame. Heartbeats alone still need a bound: a Run waiting on a call the
+  provider never sent sent only heartbeats for hours, so outside a pending host
+  call or a Cursor-side wait's block they are capped
+  (`test/heartbeat-only-idle.test.ts`).
   Pending real execs also need the CLI's three-second client heartbeats,
   stopping on abort/result delivery. Running host tools and open prompts renew
   held leases through descendant activity; a four-hour running-tool ceiling
@@ -451,7 +452,11 @@ These are failure lessons shared by both hosts, not a replacement for
   dispatched again, so it must skip the replay accounting it already passed
   and keep its pending entry owed while it waits. Provider mapping refusals
   finish their own calls; host refusals cancel the calls that follow them
-  (`test/step-order-pump.test.ts`, `test/step-order.test.ts`). Locally answered
+  (`test/step-order-pump.test.ts`, `test/step-order.test.ts`). The ordering
+  belongs to the Run: a pump that continues into a follow-up Run (an untaken
+  steer, a progress-only continuation) must take the new Run's ordering, or a
+  call held there is never released and Cursor waits for it in silence
+  (`releases a call held in the follow-up Run`). Locally answered
   execs without a display id must settle the same fallback id used for
   ordering. Apply queued aborts before redispatch, and retain the generation's
   listed count across an idle host-step split: the first denied edit can
