@@ -14,7 +14,7 @@ import {
 import { pump } from "../src/language-model.js"
 import { encodeMessage } from "../src/protocol/messages.js"
 import { getCursorModelCost, toOpenCode2Costs, type OpenCodeModelCost } from "../src/pricing.js"
-import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
+import { DEFAULT_CONTINUATION_POLICY, sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 
 const GROK: OpenCodeModelCost = {
@@ -396,6 +396,7 @@ function pricedRun(id: string, key: string, frames: Frame[], prefixTokens: numbe
     sessionId: id,
     conversationId: `conv-${id}`,
     billing: { key, cost: GROK, prefixTokens },
+    policy: DEFAULT_CONTINUATION_POLICY,
     stream: {
       write() {},
       end() {},

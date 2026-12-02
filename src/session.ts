@@ -1103,7 +1103,7 @@ export class SessionManager {
     session.carriedToolStep = undefined
     session.stepOrder = undefined
     session.cursorWaits?.clear()
-    this.markRunProgress(session, "run-request", this.now())
+    this.recordRunProgress(session, "run-request")
     this.subscribeTerminal(session)
     try { old.destroy() } catch { /* already closed */ }
   }

@@ -11,6 +11,7 @@ import {
   resetTurnStateForTests,
 } from "../src/language-model.js"
 import { billingLedger } from "../src/billing.js"
+import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT, toolsToDescriptors } from "../src/protocol/tools.js"
@@ -138,7 +139,10 @@ function editThenShell(root: string) {
 }
 
 describe("model order in a step that changes a file", () => {
-  beforeEach(resetTurnStateForTests)
+  beforeEach(() => {
+    resetTurnStateForTests()
+    resetHostSteersForTests()
+  })
   afterEach(() => {
     sessionManager.dispose()
     resetTurnStateForTests()
@@ -201,6 +205,45 @@ describe("model order in a step that changes a file", () => {
 
     await f.run()
     expect(reopened).toBe(1)
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
+    expect(f.session.stepOrder?.held.map((held) => held.execId)).toEqual([2])
+
+    await answer(f.session, toolCalls(f.parts)[0]!, 1)
+    followUp.push(writeExec(3, target, "after\n", "edit"))
+    await f.run()
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read", "edit"])
+
+    await answer(f.session, toolCalls(f.parts)[1]!, 3)
+    await f.run()
+    expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read", "edit", "bash"])
+    await answer(f.session, toolCalls(f.parts)[2]!, 2)
+    expect(replyOrder(f.writes)).toEqual([1, 3, 2])
+  })
+
+  it("releases a call held in the follow-up Run an undelivered early steer opens", async () => {
+    const root = workspace()
+    const { target, frames } = editThenShell(root)
+    const checkpointed = frame({
+      conversation_checkpoint_update: encodeMessage("ConversationStateStructure", { token_details: { used_tokens: 200, max_tokens: 1_000_000 } }),
+    })
+    const f = fixture([frame({ interaction_update: { text_delta: { text: "Done with that." } } }), checkpointed, ended()], root)
+    f.session.openCodeSessionId = "ses_steer_followup"
+    recordEarlySteer({
+      sessionID: "ses_steer_followup", inboxID: "i1", text: "also do X", injectionId: "inj1",
+      run: f.session.sessionId, delivered: false, checkpointed: false, answered: false, promoted: true,
+    })
+    const followUp = scriptedFrames(frames)
+    const reopenTexts: string[] = []
+    f.session.reopenWithUserMessage = async (text) => {
+      reopenTexts.push(text)
+      sessionManager.replaceStream(f.session, {
+        ...f.session.stream,
+        frames: () => ({ [Symbol.asyncIterator]: () => followUp.iterator }),
+      }, "follow-up")
+    }
+
+    await f.run()
+    expect(reopenTexts).toEqual(["also do X"])
     expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
     expect(f.session.stepOrder?.held.map((held) => held.execId)).toEqual([2])
 

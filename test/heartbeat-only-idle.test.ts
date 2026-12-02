@@ -3,6 +3,7 @@ import { heartbeatOnlySilenceNote, pump, pumpWithRecovery, readHeldRun, type Cur
 import { encodeMessage } from "../src/protocol/messages.js"
 import { resolveContinuationPolicy, sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import type { CursorProviderError } from "../src/errors.js"
+import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { sessionFixture } from "./session-fixture.js"
 
 type TimedFrame = { frame: Frame; afterMs?: number }
@@ -188,16 +189,53 @@ describe("heartbeat-only silence cap", () => {
     expect(Date.now() - started).toBeLessThan(CAP_MS * 2)
   })
 
-  it("starts the silence over, without the old Run's waits, when the Run is sent again on a new stream", () => {
+  it("starts the silence and the idle window over, without the old Run's waits, when the Run is sent again on a new stream", () => {
     const session = fakeSession("hb-replaced", [])
     sessionManager.registerSession(session)
     session.lastProgressAt = Date.now() - 3_600_000
     session.lastProgressKind = "interaction_update.text_delta"
+    session.semanticDeadlineAt = Date.now() - 14_000
     session.cursorWaits = new Map([["w-old", Date.now() + 3_600_000]])
     sessionManager.replaceStream(session, session.stream, "replacement-run")
     expect(session.lastProgressAt).toBeGreaterThan(Date.now() - 1_000)
     expect(session.lastProgressKind).toBe("run-request")
+    expect(session.semanticDeadlineAt).toBeGreaterThanOrEqual(Date.now() + IDLE_MS - 1_000)
     expect(session.cursorWaits.size).toBe(0)
+  })
+
+  it("gives a follow-up Run its whole idle window after a slow reopen", async () => {
+    resetHostSteersForTests()
+    const session = fakeSession("hb-slow-reopen", [
+      { frame: text("Done with that.") },
+      { frame: checkpoint([0x0a, 0x01, 0x07]) },
+      { frame: turnEnded() },
+    ])
+    sessionManager.registerSession(session)
+    session.openCodeSessionId = `ses_${session.sessionId}`
+    recordEarlySteer({
+      sessionID: session.openCodeSessionId, inboxID: "i1", text: "also do X", injectionId: "inj1",
+      run: session.sessionId, delivered: false, checkpointed: false, answered: false, promoted: true,
+    })
+    let reopened = 0
+    session.reopenWithUserMessage = async () => {
+      reopened++
+      await Bun.sleep(IDLE_MS * 2)
+      let sent = false
+      const followUp: AsyncIterator<Frame> = {
+        next: async () => {
+          if (sent) return await new Promise<IteratorResult<Frame>>(() => {})
+          sent = true
+          await Bun.sleep(IDLE_MS / 2)
+          return { done: false, value: turnEnded() }
+        },
+      }
+      sessionManager.replaceStream(session, { ...session.stream, frames: () => ({ [Symbol.asyncIterator]: () => followUp }) }, "follow-up")
+    }
+    const parts: Array<{ type: string }> = []
+    await pump(session, controller(parts), ids)
+    resetHostSteersForTests()
+    expect(reopened).toBe(1)
+    expect(parts.at(-1)?.type).toBe("finish")
   })
 
   it("does not count a reply still uploading to Cursor as silence", async () => {

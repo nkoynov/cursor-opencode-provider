@@ -10,6 +10,8 @@ export type RetryBudget = {
   capacity?: number
   /** Fork: failures Cursor sent late in a step, since the host last received a step. */
   lateFailures?: number
+  /** Fork: heartbeat-only cuts, also counted as server retries. */
+  heartbeatOnly?: number
   stallStartedAt?: number
   /** A plain-text host continuation is admitted only after we requested a host retry. */
   hostRetryPending?: boolean
@@ -115,12 +117,14 @@ export function reserveRetry(budget: RetryBudget, failure: CursorProviderError, 
   if (!stalled) budget.stallStartedAt = undefined
   const stallExpired = stalled && budget.stallStartedAt !== undefined && now - budget.stallStartedAt >= 180_000
   // Each of these cost the turn the whole limit, so endless retries don't lift their bound.
-  const heartbeatOnlyExhausted = failure.code === HEARTBEAT_ONLY_TIMEOUT && budget.server >= 3
+  const heartbeatOnly = failure.code === HEARTBEAT_ONLY_TIMEOUT
+  const heartbeatOnlyExhausted = heartbeatOnly && (budget.heartbeatOnly ?? 0) >= 3
   if (stallExpired || heartbeatOnlyExhausted || (!endlessRetriesEnabled() && (
     budget[category] >= (category === "server" ? 3 : 10)
     || (maxAttempts !== undefined && budget.retries + (budget.capacity ?? 0) >= maxAttempts - 1)
   ))) throw new CursorRetryExhaustedError(budget.retries + 1, failure)
   if (stalled) budget.stallStartedAt ??= now
+  if (heartbeatOnly) budget.heartbeatOnly = (budget.heartbeatOnly ?? 0) + 1
   budget[category]++
   budget.retries++
 }

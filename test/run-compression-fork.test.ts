@@ -8,7 +8,7 @@ import { decodeFramePayload, encodeFrame, FLAG_GZIP, streamFrames } from "../src
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { describeTtftBreakdown } from "../src/protocol/ttft.js"
 import { isOfflineFailure } from "../src/offline.js"
-import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
+import { DEFAULT_CONTINUATION_POLICY, sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import type { BidiStream } from "../src/transport/connect.js"
 import { sessionFixture } from "./session-fixture.js"
 import {
@@ -200,6 +200,7 @@ function refusedSession(id: string): CursorSession {
   return sessionFixture({
     sessionId: id,
     conversationId: `conv-${id}`,
+    policy: DEFAULT_CONTINUATION_POLICY,
     stream,
     frames: stream.frames()[Symbol.asyncIterator](),
     pending: new Map(),

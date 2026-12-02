@@ -179,4 +179,23 @@ describe("Cursor CLI retry budgets", () => {
       expect(() => reserveRetry(repeated, heartbeatOnly(), undefined, 2_700_100)).toThrow(CursorRetryExhaustedError)
     }
   })
+
+  it("bounds heartbeat-only cuts on their own count in endless mode, and within the server budget otherwise", () => {
+    const heartbeatOnly = () => new CursorTransportError("Only heartbeats", {
+      transient: true, replaySafe: true, code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT",
+    })
+    process.env.CURSOR_ENDLESS_RETRIES = "1"
+    const endless = newRetryBudget()
+    for (let i = 0; i < 5; i++) reserveRetry(endless, server())
+    for (let cut = 0; cut < 3; cut++) reserveRetry(endless, heartbeatOnly())
+    expect(() => reserveRetry(endless, heartbeatOnly())).toThrow(CursorRetryExhaustedError)
+    expect(() => reserveRetry(endless, server())).not.toThrow()
+
+    delete process.env.CURSOR_ENDLESS_RETRIES
+    const bounded = newRetryBudget()
+    reserveRetry(bounded, server())
+    reserveRetry(bounded, server())
+    reserveRetry(bounded, heartbeatOnly())
+    expect(() => reserveRetry(bounded, heartbeatOnly())).toThrow(CursorRetryExhaustedError)
+  })
 })
