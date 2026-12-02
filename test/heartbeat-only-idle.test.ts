@@ -188,6 +188,16 @@ describe("heartbeat-only silence cap", () => {
     expect(Date.now() - started).toBeLessThan(CAP_MS * 2)
   })
 
+  it("starts the silence over when the Run is sent again on a new stream", () => {
+    const session = fakeSession("hb-replaced", [])
+    sessionManager.registerSession(session)
+    session.lastProgressAt = Date.now() - 3_600_000
+    session.lastProgressKind = "interaction_update.text_delta"
+    sessionManager.replaceStream(session, session.stream, "replacement-run")
+    expect(session.lastProgressAt).toBeGreaterThan(Date.now() - 1_000)
+    expect(session.lastProgressKind).toBe("run-request")
+  })
+
   it("notes each interval of heartbeat-only silence once, with the last real frame", () => {
     const session = fakeSession("hb-note", [], 900_000)
     const start = 1_000_000

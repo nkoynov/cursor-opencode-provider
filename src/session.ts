@@ -827,6 +827,10 @@ export class SessionManager {
     if (session.closed) return
     const now = at ?? this.now()
     this.recordSemanticProgress(session, now)
+    this.markRunProgress(session, kind, now)
+  }
+
+  private markRunProgress(session: CursorSession, kind: string, now: number): void {
     session.lastProgressAt = now
     session.lastProgressKind = kind
     session.heartbeatsSinceProgress = 0
@@ -1097,6 +1101,7 @@ export class SessionManager {
     session.heldFrames = undefined
     session.carriedToolStep = undefined
     session.stepOrder = undefined
+    this.markRunProgress(session, "run-request", this.now())
     this.subscribeTerminal(session)
     try { old.destroy() } catch { /* already closed */ }
   }
