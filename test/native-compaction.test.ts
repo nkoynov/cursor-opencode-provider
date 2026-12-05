@@ -48,7 +48,7 @@ import {
   CURSOR_SESSION_EDITS_DENIED_OPTION,
 } from "../src/shared.js"
 import { billingLedger } from "../src/billing.js"
-import { getActiveCursorMode } from "../src/protocol/switch-mode.js"
+import { getActiveCursorMode, resetActiveCursorModesForTests } from "../src/protocol/switch-mode.js"
 import { getCheckpoint } from "../src/protocol/checkpoint.js"
 import { decodeConversationTokenDetails } from "../src/protocol/token-details.js"
 import { emptyLanguageModelV3Usage } from "../src/usage.js"
@@ -200,6 +200,7 @@ afterEach(async () => {
   resetCheckpointsForTests()
   resetLostRequestsForTests()
   resetHostHistoryRewritesForTests()
+  resetActiveCursorModesForTests()
   fs.rmSync(root, { recursive: true, force: true })
   runs = []
   script = () => {}
@@ -3366,6 +3367,66 @@ describe("native compaction state across a failed history import", () => {
     expect(retried.action.user_message_action?.user_message.text).toBe(HISTORY_IMPORT_ACK)
   })
 
+  it("keeps the saved snapshot usable after a failed import with no frozen RequestContext", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    resetFrozenRequestContextsForTests()
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Old request", latest: "Old request" })
+    script = (run, message) => { if (message.run_request) rejectRun(run, "permission_denied") }
+    const failure = await compaction([user("Hello"), assistant("Cursor answer"), user("Old request")], hook)
+      .then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await restartAll()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello"), assistant("Cursor answer"), user("Next")], tools })
+    const next = runs.at(-1)!.request
+    expect(next.conversation_id).toBe(liveId)
+    expect(next.conversation_state?.length ?? 0).toBeGreaterThan(0)
+  })
+
+  it.each(["abort", "host stop"])("keeps a held Run's note across a restart when the compaction is cancelled (%s) while it ends the held turn", async (how) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-5150\n</system-update>"]))
+    const controller = new AbortController()
+    script = (run, message) => {
+      const index = runs.indexOf(run)
+      if (index === 1 && message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (index === 1 && message.exec_client_message) {
+        controller.abort()
+        if (how === "host stop") void notifyHostInterrupt(SESSION, "user")
+        run.end()
+      } else if (index === 1 && message.conversation_action?.cancel_action) {
+        run.end()
+      } else if (index !== 1) {
+        answer(run, message)
+      }
+    }
+    const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toContain("NOTE-5150")
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const step: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    await Bun.sleep(2)
+    expect(await read({ prompt: step, tools: [], abortSignal: controller.signal,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, ...hook } } }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    expect(runs).toHaveLength(2)
+    await restartAll()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...step, assistant("Built"), user("Next")], tools })
+    expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).toContain("NOTE-5150")
+  })
 })
 
 describe("compactionCallHistory", () => {

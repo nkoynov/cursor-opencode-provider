@@ -1840,19 +1840,31 @@ export async function summarizeForHostCompaction(
   input: HostCompactionInput,
 ): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
   const sessionKey = opencodeSessionKey(input.callOptions)
-  if (!sessionKey) return compactHostHistory(input)
+  if (!sessionKey) return compactHostHistory(input, {})
   compactingSessions.set(sessionKey, (compactingSessions.get(sessionKey) ?? 0) + 1)
+  const rescued: RescuedNotes = {}
   try {
-    return await compactHostHistory(input)
+    return await compactHostHistory(input, rescued)
   } finally {
+    // Notes taken off a closed or superseded Run are only in memory while their conversation stays.
+    const conversationId = rescued.conversationId
+    if (conversationId && isActiveConversationBinding(sessionKey, conversationId)
+      && !sessionManager.findOpenByOpenCodeSessionId(sessionKey) && !sessionManager.hasOpenRunElsewhere(sessionKey)
+      && getLatestRequestContext(conversationId)) {
+      await saveSessionSnapshot(sessionKey, conversationId, undefined, postCompactionRebaseBySession.has(sessionKey))
+    }
     const left = compactingSessions.get(sessionKey)! - 1
     if (left > 0) compactingSessions.set(sessionKey, left)
     else compactingSessions.delete(sessionKey)
   }
 }
 
+/** The conversation a compaction moved host notes off a Run in, if it did. */
+type RescuedNotes = { conversationId?: string }
+
 async function compactHostHistory(
   input: HostCompactionInput,
+  rescued: RescuedNotes,
 ): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
   const { modelId, options, callOptions, requestedAt } = input
   const sessionKey = opencodeSessionKey(callOptions)
@@ -1866,6 +1878,11 @@ async function compactHostHistory(
     }
   }
   assertNotStopped()
+  const rescueNotes = (notes: readonly HostNoteBatch[]) => {
+    if (!sessionKey || notes.length === 0) return
+    rescued.conversationId ??= peekConversationId(sessionKey)
+    appendUndeliveredHostNotes(sessionKey, notes)
+  }
   let omittedLostText: string | undefined
   let requiredLostText: string | undefined
   let previous: {
@@ -1906,7 +1923,7 @@ async function compactHostHistory(
         throw new CursorSummarizeError("Cursor compaction: this session's Run is still busy")
       }
       for (const open of superseded) {
-        appendUndeliveredHostNotes(sessionKey, [
+        rescueNotes([
           ...(open.userTurnHostNotes ?? []),
           ...takeHostNoteInjections(open),
         ])
@@ -1954,11 +1971,11 @@ async function compactHostHistory(
     }
     // A Run gone without ending its turn carried its user turn's notes only live: they wait for the next user turn.
     if (heldAtStart?.closed && prepared !== "drained") {
-      appendUndeliveredHostNotes(sessionKey, [...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
+      rescueNotes([...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
     }
     for (const lostId of new Set(compactionToolResults(callOptions, input.history).map((result) => result.sessionId))) {
       const lostRun = sessionManager.lostRun(lostId)
-      if (lostRun) appendUndeliveredHostNotes(sessionKey, takeLostRunNotes(lostRun))
+      if (lostRun) rescueNotes(takeLostRunNotes(lostRun))
     }
     assertNotStopped()
     const liveId = peekConversationId(sessionKey)
@@ -2007,7 +2024,7 @@ async function compactHostHistory(
       return { summary, mode: "live", conversationId: liveId }
     }
     // The import replaces the conversation the held turn carried its notes in.
-    if (heldAtStart) appendUndeliveredHostNotes(sessionKey, [...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
+    if (heldAtStart) rescueNotes([...(heldAtStart.userTurnHostNotes ?? []), ...takeHostNoteInjections(heldAtStart)])
     trace(`summarize: importing host history first sessionKey=${sessionKey} ` +
       `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn"
         : checkpointIncomplete ? "incomplete-checkpoint" : foreign ? `foreign-history:${foreign}`
@@ -2154,10 +2171,6 @@ async function compactHostHistory(
       if (!importRun.closed) sessionManager.close(importRun)
     }
     for (const conversationId of imports.keys()) clearCompactionConversation(conversationId)
-    // Notes taken off a superseded held Run are only in memory while the previous conversation stays.
-    if (sessionKey && previous && isActiveConversationBinding(sessionKey, previous.conversationId)) {
-      await saveSessionSnapshot(sessionKey, previous.conversationId, undefined, postCompactionRebaseBySession.has(sessionKey))
-    }
   }
 }
 
