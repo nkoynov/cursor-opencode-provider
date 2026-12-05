@@ -8536,6 +8536,7 @@ export async function pump(
         const sessionKey = session.openCodeSessionId
         const previousId = session.conversationId
         const conversationId = rekeyConversation(sessionKey, previousId, checkpoint)
+        session.conversationId = conversationId
         trace(`model switch: accepted turn ended served=${session.servedBySwitch} conversation ${previousId} → ${conversationId}`)
         const saveAccepted = () => persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
           sessionKey,

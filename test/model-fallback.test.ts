@@ -25,7 +25,16 @@ import {
   serializeModelFallbackStop,
   type ModelFallbackStop,
 } from "../src/model-fallback.js"
-import { COMPACTION_CONTINUE_TEXT, pump, resetTurnStateForTests, settleRunSavesForTests, settleTerminalCheckpointSavesForTests } from "../src/language-model.js"
+import {
+  COMPACTION_CONTINUE_TEXT,
+  deliverContinuationResults,
+  pump,
+  resetTurnStateForTests,
+  settleRunSavesForTests,
+  settleTerminalCheckpointSavesForTests,
+} from "../src/language-model.js"
+import { persistSettledToolReplay } from "../src/protocol/conversation-state.js"
+import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { getPersistedConversation } from "../src/protocol/conversation-persistence.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
@@ -579,6 +588,35 @@ describe("stopping a Run at the first switched step", () => {
     expect(getCheckpoint(next)).toBeDefined()
     await settleTerminalCheckpointSavesForTests()
     expect((await getPersistedConversation(session.cacheDir!, session.openCodeSessionId!))?.conversationId).toBe(next)
+  })
+
+  it("settles an accepted switch's tool results under the conversation it moves to, so a replayed late note is kept", async () => {
+    const script = scriptedFrames([...shellCall(1, "toolu_a", "ls")])
+    const session = fakeRun(script.frames)
+    session.allowModelSwitch = true
+    Object.assign(session.stream, { isClosed: () => false })
+    const call = (await pass(session)).find((p) => p.type === "tool-call")
+    expect(await deliverContinuationResults(session, [{
+      toolCallId: call.toolCallId, sessionId: session.sessionId, execId: 1, toolName: "bash", output: "a.txt",
+    }] as any)).toBe(session)
+    script.push(
+      kvSet(2, blob(assistantMessage({ fallback: FALLBACK, text: "Listed" }))),
+      textFrame("Listed"),
+      checkpointFrame(500),
+      textFrame(NOTICE, true),
+      turnEnded,
+    )
+    expect(finishes(await pass(session))).toEqual(["stop"])
+    const sessionKey = session.openCodeSessionId!
+    const settled = sessionManager.settledResult(sessionKey, { sessionId: session.sessionId, execId: 1 })
+    expect(settled?.conversationId).toBe(peekConversationId(sessionKey))
+    await settleTerminalCheckpointSavesForTests()
+    let applied = false
+    await persistSettledToolReplay(session.cacheDir!, sessionKey, settled!.conversationId, () => {
+      applied = true
+      return { hostNote: encodePersistedHostNotes(["<system-update>\nLATE NOTE\n</system-update>"]) }
+    })
+    expect(applied).toBe(true)
   })
 
   it(`continues on the other model with ${ALLOW_MODEL_FALLBACK_ENV}=1, as before`, async () => {
