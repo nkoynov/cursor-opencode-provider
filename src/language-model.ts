@@ -1897,6 +1897,8 @@ async function compactHostHistory(
   let requiredLostText: string | undefined
   let priorSteers: readonly EarlySteer[] = []
   let historyReplaced = false
+  // The host itself replaced the history, not only a rebuild this provider owes after an unfinished held turn.
+  let hostRewrote = false
   let previous: {
     conversationId: string
     checkpoint: Uint8Array | undefined
@@ -1924,8 +1926,8 @@ async function compactHostHistory(
     // A rewrite the turn path would reset for: still pending, restored from a
     // snapshot, or announced on this call. The host replaced the history, so a
     // Run still waiting on tools belongs to the discarded conversation.
-    historyReplaced = rewrite !== undefined || postCompactionRebaseBySession.has(sessionKey)
-      || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+    hostRewrote = rewrite !== undefined || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+    historyReplaced = hostRewrote || postCompactionRebaseBySession.has(sessionKey)
     const held = heldAtStart && !heldAtStart.closed ? heldAtStart : undefined
     // The import replaces the held Run's history; a Run with pending execs would refuse to be superseded and stay open.
     const supersedeHeld = () => {
@@ -2094,7 +2096,7 @@ async function compactHostHistory(
         previousId: previous?.conversationId,
         requiredLostText,
         classic: input.recordStep,
-        priorSteers: historyReplaced || input.recordStep ? [] : priorSteers,
+        priorSteers: hostRewrote || input.recordStep ? [] : priorSteers,
         hostMessageCount: input.history.length,
       },
       requestedAt,
