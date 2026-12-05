@@ -2788,6 +2788,42 @@ describe("native compaction edge cases", () => {
     expect(runs).toHaveLength(3)
   })
 
+  it.each(["", " after a restart"])("imports again on a retry%s after the import over a checkpoint before tool completion failed", async (restarted) => {
+    const ends = heldFirst({ checkpointBeforeCompletion: true })
+    let imports = 0
+    script = (run, message) => {
+      if (message.run_request?.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK && ++imports === 1) {
+        return rejectRun(run, "permission_denied")
+      }
+      ends(run, message)
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const history: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT" } }] },
+    ]
+    expect(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    if (restarted) {
+      await settleRunSavesForTests()
+      await settleTerminalCheckpointSavesForTests()
+      sessionManager.dispose()
+      resetTurnStateForTests()
+      resetConversationPersistenceForTests()
+      resetConversationBindingsForTests()
+      resetCheckpointsForTests()
+      resetFrozenRequestContextsForTests()
+    }
+    const opened = runs.length
+    expect(textOf(await compaction(history, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    const kinds = runs.slice(opened).map((run) => run.request.action.summarize_action ? "summarize" : "import")
+    expect(kinds).toEqual(["import", "summarize"])
+    expect(seedText(runs[opened]!.request.action.user_message_action)).toContain("BUILT")
+  })
+
   it("imports the host history when the held turn ends without turn_ended", async () => {
     script = heldFirst({ endsWithoutTurnEnded: true })
     await read({ prompt: [user("Run make")], tools })

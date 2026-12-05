@@ -290,7 +290,10 @@ function latestHostStep(prompt: LanguageModelV3CallOptions["prompt"]): EmittedSt
 export function settleRecordedStep(sessionKey: string, conversationId: string): void {
   const entry = provenanceBySession.get(sessionKey)
   if (!entry || entry.conversationId !== conversationId || entry.toolCallIds.length === 0) return
-  touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous: copyStep(entry), stepPending: false })
+  touch(sessionKey, {
+    conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous: copyStep(entry), stepPending: false,
+    ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
+  })
 }
 
 /**
