@@ -164,6 +164,19 @@ async function pumpRefused(body: string): Promise<{ failure: CursorProviderError
   expect(failure).toBeDefined()
   return { failure: failure!, runs }
 }
+async function pumpRefusedWithRenewal(body: string): Promise<{ failure: CursorProviderError; runs: number; renewals: number }> {
+  let runs = 1
+  let renewals = 0
+  const failure = await pumpWithRecovery({
+    initialSession: refusing("refused", body),
+    controller: { enqueue() {}, close() {}, error() {} } as unknown as ReadableStreamDefaultController<any>,
+    retryPolicy: { baseDelayMs: 0, maxDelayMs: 0, capacityMaxAttempts: 6 },
+    recover: async () => refusing(`refused-${runs++}`, body),
+    renewRejectedCredential: () => { renewals++ },
+  }).then(() => undefined, (error: unknown) => error as CursorProviderError)
+  expect(failure).toBeDefined()
+  return { failure: failure!, runs, renewals }
+}
 
 afterEach(() => {
   sessionManager.dispose()
@@ -283,15 +296,7 @@ describe("host labels for Cursor's ErrorDetails", () => {
     expect(failure).toMatchObject({ code: "unauthenticated", retryable: false, transient: false })
     expect(cursorFailureKind(failure)).toBe("content-refusal")
 
-    let renewals = 0
-    let runs = 1
-    const final = await pumpWithRecovery({
-      initialSession: refusing("refused", CONTENT_REFUSAL_FRAME),
-      controller: { enqueue() {}, close() {}, error() {} } as unknown as ReadableStreamDefaultController<any>,
-      retryPolicy: { baseDelayMs: 0, maxDelayMs: 0, capacityMaxAttempts: 6 },
-      recover: async () => refusing(`refused-${runs++}`, CONTENT_REFUSAL_FRAME),
-      renewRejectedCredential: () => { renewals++ },
-    }).then(() => undefined, (error: unknown) => error as CursorProviderError)
+    const { failure: final, runs, renewals } = await pumpRefusedWithRenewal(CONTENT_REFUSAL_FRAME)
     expect(runs).toBe(1)
     expect(renewals).toBe(0)
     const host = forHost(final)
@@ -304,13 +309,19 @@ describe("host labels for Cursor's ErrorDetails", () => {
     expect(suppressed).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
   })
 
-  it("reads a content refusal from Cursor's message when its details are missing or carry no enum", () => {
-    const bare = connectFrameError(JSON.stringify({
+  it("reads a content refusal from Cursor's message when its details are missing or carry no enum", async () => {
+    const bareFrame = JSON.stringify({
       error: { code: "unauthenticated", message: "The provider refused to serve this request based on the content" },
-    }))
+    })
+    const bare = connectFrameError(bareFrame)
     expect(bare).not.toBeInstanceOf(CursorAuthError)
     expect(bare).toMatchObject({ retryable: false, transient: false })
     expect(forHost(bare)).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
+
+    const { failure: final, runs, renewals } = await pumpRefusedWithRenewal(bareFrame)
+    expect(runs).toBe(1)
+    expect(renewals).toBe(0)
+    expect(forHost(final)).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
 
     const unnamed = connectFrameError(detailsFrame("unauthenticated", 0, {
       detail: "The provider refused to serve this request based on the content",
