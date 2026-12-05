@@ -3045,6 +3045,32 @@ describe("native compaction edge cases", () => {
       expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
     })
 
+  it.each(["", " after a restart"])("rebuilds from the host history%s after a later turn held on its first tool call ended unfinished and its import failed", async (restart) => {
+    let imports = 0
+    script = (run, message) => {
+      if (isImport(message) && ++imports === 1) return rejectRun(run, "permission_denied")
+      if (runs.indexOf(run) !== 1) return answer(run, message)
+      // No checkpoint before the first tool call, and the Run ends without turn_ended.
+      if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      else if (message.exec_client_message) run.end()
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    expect(hasLostRequest(SESSION)).toBe(true)
+    const history: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+    ]
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    if (restart) await restartProcess()
+    const opened = runs.length
+    await read({ prompt: [...history, user("Next step")], tools })
+    expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
+  })
+
   it.each(["", " across a restart"])("keeps a lost request for the retry%s after a held turn ended without turn_ended and its import failed", async (restart) => {
     const { history, liveId } = await unendedHeldTurn()
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
