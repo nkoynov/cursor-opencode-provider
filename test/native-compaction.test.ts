@@ -2941,6 +2941,69 @@ describe("native compaction edge cases", () => {
     expect(runs).toHaveLength(3)
   })
 
+  async function restartProcess(): Promise<void> {
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    resetTurnProvenanceForTests()
+  }
+  const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" as const }
+  const isImport = (message: Record<string, any>) =>
+    message.run_request?.action?.user_message_action?.user_message?.text === HISTORY_IMPORT_ACK
+  async function unendedHeldTurn(): Promise<{ history: LanguageModelV3Prompt; liveId: string }> {
+    const ends = heldFirst({ endsWithoutTurnEnded: true })
+    let imports = 0
+    script = (run, message) => {
+      if (isImport(message) && ++imports === 1) return rejectRun(run, "permission_denied")
+      ends(run, message)
+    }
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    return {
+      liveId: runs[0]!.request.conversation_id,
+      history: [
+        user("Run make"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+      ],
+    }
+  }
+
+  it.each(["", " (restart before the next turn)", " (restart before the next compaction)"])(
+    "rebuilds from the host history after a held turn ended without turn_ended and its import failed%s", async (restart) => {
+      const { history, liveId } = await unendedHeldTurn()
+      expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      if (restart.includes("next turn")) await restartProcess()
+      const opened = runs.length
+      await read({ prompt: [...history, user("Next step")], tools })
+      expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
+      if (restart.includes("next compaction")) await restartProcess()
+      const before = runs.length
+      expect(textOf(await compaction([...history, user("Next step"), assistant("Cursor answer")], hook))).toBe("CURSOR SUMMARY")
+      // The summary is of a conversation that holds the tool result, not of the held turn's checkpoint.
+      const summary = runs.slice(before).find((run) => run.request.action.summarize_action)
+      expect(Array.from(summary!.request.conversation_state)).not.toEqual(Array.from(checkpoint(1)))
+      expect(runs.slice(opened).some((run) => run.request.conversation_id === liveId
+        && Array.from(run.request.conversation_state ?? []).join() === Array.from(checkpoint(1)).join())).toBe(false)
+    })
+
+  it("keeps a lost request for the retry after a held turn ended without turn_ended and its import failed", async () => {
+    const { history, liveId } = await unendedHeldTurn()
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const before = runs.length
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    const imported = runs.slice(before).find((run) => isImport({ run_request: run.request }))
+    expect(imported).toBeDefined()
+    expect(seedText(imported!.request.action.user_message_action)).toContain("Use blue")
+  })
+
   it.each(["", " after a restart"])("imports again on a retry%s after the import over a checkpoint before tool completion failed", async (restarted) => {
     const ends = heldFirst({ checkpointBeforeCompletion: true })
     let imports = 0

@@ -1967,7 +1967,15 @@ async function compactHostHistory(
       // for delivered tool results. Import if the checkpoint still lacks them.
       drainedHeldTurn = prepared === "drained" && !held.checkpointMissingToolResults
       unfinished = prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
-      if (unfinished) supersedeHeld()
+      if (unfinished) {
+        supersedeHeld()
+        // Should the import fail, the checkpoint may lack the results: the next turn rebuilds from the host history,
+        // unless a lost request waits on this checkpoint, which a rebuild would drop; a later compaction imports then.
+        if (isActiveConversationBinding(sessionKey, held.conversationId)) {
+          if (peekLostRequest(sessionKey)?.conversationId === held.conversationId) markTurnCheckpointIncomplete(sessionKey, held.conversationId)
+          else rememberPostCompactionRebase(sessionKey)
+        }
+      }
     }
     // A Run gone without ending its turn carried its user turn's notes only live: they wait for the next user turn.
     if (heldAtStart?.closed && prepared !== "drained") {
