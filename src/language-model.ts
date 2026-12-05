@@ -540,7 +540,7 @@ const answeredSummaryBySession = processShared("answered-compaction-summary.v1",
   () => new Map<string, { conversationId: string; summary: string }>())
 
 function rememberAnsweredSummary(sessionKey: string, conversationId: string, summary: string): void {
-  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary: summary.trim() })
+  rememberBounded(answeredSummaryBySession, sessionKey, { conversationId, summary })
 }
 
 /**
@@ -552,7 +552,7 @@ function takeAnsweredSummary(sessionKey: string, conversationId: string): string
   const answered = answeredSummaryBySession.get(sessionKey)
   if (answered?.conversationId !== conversationId) return undefined
   answeredSummaryBySession.delete(sessionKey)
-  return answered.summary || undefined
+  return answered.summary.trim() ? answered.summary : undefined
 }
 
 /** Set `key` as the newest entry and drop the oldest past MAX_TURN_STATE_SESSIONS. */
@@ -3927,27 +3927,29 @@ async function startSession(
       if (!answeredSummaryBySession.has(sessionKey!)) rememberAnsweredSummary(sessionKey!, conversationId, answeredSummary)
     }
   }
-  let omittedSummary = false
+  let summaryCopy: string | undefined
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, answeredSummary ? {
       omit: (text) => {
-        if (omittedSummary) return false
-        omittedSummary = text.startsWith("<conversation-checkpoint>\n")
-          && text.includes(`\n<summary>\n${answeredSummary}\n</summary>\n`)
+        if (summaryCopy !== undefined) return false
+        // OpenCode keeps the hook's summary verbatim; a host that trims it keeps the trimmed text.
+        const matched = text.startsWith("<conversation-checkpoint>\n")
+          && [answeredSummary, answeredSummary.trim()].some((summary) => text.includes(`\n<summary>\n${summary}\n</summary>\n`))
           && text.endsWith("\n</conversation-checkpoint>")
-        return omittedSummary
+        if (matched) summaryCopy = text
+        return matched
       },
     } : undefined)
     : undefined
+  const omittedSummary = summaryCopy !== undefined
   // Only the summary copy and host notes: the turn goes on, the notes ride along.
   const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) => message.role === "user" && !hostTailNote(message)) : []
   const messageText = (message: (typeof prompt)[number]) => extractUserText(message as unknown as Record<string, unknown>)
-  const continuesSummary = !!answeredSummary
-    && turnMessages.some((message) => messageText(message).includes(answeredSummary))
+  const continuesSummary = summaryCopy !== undefined
     && !turnMessages.some((message) => {
       if (Array.isArray(message.content) && message.content.some((part) => part.type === "file")) return true
       const text = messageText(message)
-      return !!text && text !== "." && !text.includes(answeredSummary)
+      return !!text && text !== "." && !text.includes(summaryCopy!)
     })
   const summaryContinuation = continuesSummary ? [COMPACTION_CONTINUE_TEXT, liveTurn?.text].filter(Boolean).join("\n\n") : undefined
   // A history import retried after a lost Run is still the import: its request stays the acknowledgement.
