@@ -2207,7 +2207,8 @@ function compactionHistoryEndsWithRequest(
   let suffix = ""
   for (let index = end - 1; index >= 0; index--) {
     const message = history[index]!
-    if (message.role === "system" || hostTailNote(message)) continue
+    // A lost request holds the text of its turn's notes; only notes without text (tool media) are not part of it.
+    if (message.role === "system" || (hostTailNote(message) && hostTailNote(message)!.text === undefined)) continue
     if (message.role !== "user") break
     const request = compactionUserText(extractUserText(message), classic)
     suffix = suffix ? `${request}\n\n${suffix}` : request

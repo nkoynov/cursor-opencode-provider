@@ -1908,6 +1908,26 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
+  it.each(["after", "before"])("imports a lost request whose turn carried a host note %s it once", async (where) => {
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1 && message.run_request) return rejectRun(run, "permission_denied")
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const note = user("<system-update>BG SHELL DONE</system-update>")
+    const prompt: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"),
+      ...(where === "after" ? [user("Use blue"), note] : [note, user("Use blue")])]
+    expect(await read({ prompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    expect(hasLostRequest(SESSION)).toBe(true)
+    const opened = runs.length
+    await compaction(prompt, hook)
+    const imported = runs[opened]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const seed = seedText(imported.action.user_message_action)
+    expect(seed.split("Use blue")).toHaveLength(2)
+    expect(seed.split("BG SHELL DONE")).toHaveLength(2)
+  })
+
   it("keeps the lost request through a Stop of a staged import when another copy of the provider is loaded", async () => {
     // OpenCode 2 can load the plugin and the model as separate copies; each copy's Stop listener runs.
     await import(`../src/language-model.js?copy=${crypto.randomUUID()}`)
