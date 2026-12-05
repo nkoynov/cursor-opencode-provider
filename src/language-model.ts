@@ -1828,7 +1828,7 @@ type HostCompactionInput = {
 }
 
 /** A Stop during a compaction stops the compaction, not the uncheckpointed request it would import. */
-const compactingSessions = new Set<string>()
+const compactingSessions = new Map<string, number>()
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
@@ -1839,11 +1839,13 @@ export async function summarizeForHostCompaction(
 ): Promise<{ summary: string; mode: CompactionMode; conversationId: string }> {
   const sessionKey = opencodeSessionKey(input.callOptions)
   if (!sessionKey) return compactHostHistory(input)
-  compactingSessions.add(sessionKey)
+  compactingSessions.set(sessionKey, (compactingSessions.get(sessionKey) ?? 0) + 1)
   try {
     return await compactHostHistory(input)
   } finally {
-    compactingSessions.delete(sessionKey)
+    const left = compactingSessions.get(sessionKey)! - 1
+    if (left > 0) compactingSessions.set(sessionKey, left)
+    else compactingSessions.delete(sessionKey)
   }
 }
 

@@ -1907,6 +1907,31 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
+  it("keeps the lost request through a Stop of a compaction that started while another one's Stop was settling", async () => {
+    script = (run, message) => {
+      const index = runs.indexOf(run)
+      if (index === 0) return answer(run, message)
+      if (message.conversation_action?.cancel_action) setTimeout(() => run.end(), index === 1 ? 50 : 0)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
+    const settled = (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error)
+    const opened = async (count: number) => { while (runs.length < count) await new Promise((resolve) => setTimeout(resolve, 2)) }
+    const first = settled(compaction([user("Hello")], hook))
+    await opened(2)
+    const firstStop = notifyHostInterrupt(SESSION, "host-stop")
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = settled(compaction([user("Hello")], hook))
+    expect(await first).toBeInstanceOf(Error)
+    await firstStop
+    await Promise.race([opened(3), second])
+    expect(runs).toHaveLength(3)
+    await notifyHostInterrupt(SESSION, "host-stop")
+    expect(await second).toBeInstanceOf(Error)
+    expect(hasLostRequest(SESSION)).toBe(true)
+  })
+
   it("discards an in-flight summary when a newer request failed on the same checkpoint", async () => {
     let acknowledgeSummary: () => void = () => {}
     const summaryPumping = new Promise<void>((resolve) => { acknowledgeSummary = resolve })
