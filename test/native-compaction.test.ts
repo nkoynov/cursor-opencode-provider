@@ -26,6 +26,7 @@ import {
   COMPACTION_CONTINUE_TEXT,
   COMPACTION_PENDING_CANCEL_REASON,
   compactionCallHistory,
+  HELD_RUN_SAVE_DELAY_MS,
   HISTORY_IMPORT_ACK,
   resetTurnStateForTests,
   restorePersistedHostNotes,
@@ -3013,10 +3014,42 @@ describe("native compaction edge cases", () => {
         && Array.from(run.request.conversation_state ?? []).join() === Array.from(checkpoint(1)).join())).toBe(false)
     })
 
-  it("keeps a lost request for the retry after a held turn ended without turn_ended and its import failed", async () => {
+  it.each(["drained on a checkpoint before tool completion", "ended without turn_ended after its held-Run save"])(
+    "keeps the rebuild across a restart after a held turn %s and a failed import", async (shape) => {
+      const opts = shape.startsWith("drained") ? { checkpointBeforeCompletion: true } : { endsWithoutTurnEnded: true }
+      const ends = heldFirst(opts)
+      let imports = 0
+      script = (run, message) => {
+        if (isImport(message) && ++imports === 1) return rejectRun(run, "permission_denied")
+        ends(run, message)
+      }
+      const first = await read({ prompt: [user("Run make")], tools })
+      const call = first.find((part) => part.type === "tool-call")
+      if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+      if (!shape.startsWith("drained")) {
+        await Bun.sleep(HELD_RUN_SAVE_DELAY_MS + 150)
+        await settleRunSavesForTests()
+      }
+      const history: LanguageModelV3Prompt = [
+        user("Run make"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+      ]
+      expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      await restartProcess()
+      const opened = runs.length
+      await read({ prompt: [...history, user("Next step")], tools })
+      expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
+    })
+
+  it.each(["", " across a restart"])("keeps a lost request for the retry%s after a held turn ended without turn_ended and its import failed", async (restart) => {
     const { history, liveId } = await unendedHeldTurn()
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
     expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    if (restart) {
+      await restartProcess()
+      resetLostRequestsForTests()
+    }
     const before = runs.length
     expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
     const imported = runs.slice(before).find((run) => isImport({ run_request: run.request }))

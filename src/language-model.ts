@@ -1974,6 +1974,8 @@ async function compactHostHistory(
         if (isActiveConversationBinding(sessionKey, held.conversationId)) {
           if (peekLostRequest(sessionKey)?.conversationId === held.conversationId) markTurnCheckpointIncomplete(sessionKey, held.conversationId)
           else rememberPostCompactionRebase(sessionKey)
+          // Saved when the compaction ends, so a restart keeps the mark.
+          rescued.conversationId ??= held.conversationId
         }
       }
     }
