@@ -1909,27 +1909,33 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
-  it.each(["a note after it in its turn", "a note before it in its turn", "a note that came after its turn", "no note"])(
-    "imports a lost request once, with %s", async (shape) => {
+  it.each([
+    "a note after it in its turn", "a note before it in its turn", "a note that came after its turn", "no note",
+    "a note in its turn and one after it", "only a note in its turn and one after it",
+  ])("imports a lost request once, with %s", async (shape) => {
     script = (run, message) => {
       if (runs.indexOf(run) === 1 && message.run_request) return rejectRun(run, "permission_denied")
       answer(run, message)
     }
     await read({ prompt: [user("Hello")], tools })
     const note = user("<system-update>BG SHELL DONE</system-update>")
-    const turn = shape === "a note after it in its turn" ? [user("Use blue"), note]
-      : shape === "a note before it in its turn" ? [note, user("Use blue")] : [user("Use blue")]
+    const later = user("<system-update>LATER NOTE</system-update>")
+    const request = shape.startsWith("only") ? [] : [user("Use blue")]
+    const turn = shape === "a note before it in its turn" ? [note, ...request]
+      : shape === "a note that came after its turn" || shape === "no note" ? request : [...request, note]
     const lostPrompt: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), ...turn]
     expect(await read({ prompt: lostPrompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
     expect(hasLostRequest(SESSION)).toBe(true)
-    const prompt = shape === "a note that came after its turn" ? [...lostPrompt, note] : lostPrompt
+    const prompt = shape === "a note that came after its turn" ? [...lostPrompt, note]
+      : shape.endsWith("one after it") ? [...lostPrompt, later] : lostPrompt
     const opened = runs.length
     await compaction(prompt, hook)
     const imported = runs[opened]!.request
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     const seed = seedText(imported.action.user_message_action)
-    expect(seed.split("Use blue")).toHaveLength(2)
+    expect(seed.split("Use blue")).toHaveLength(shape.startsWith("only") ? 1 : 2)
     expect(seed.split("BG SHELL DONE")).toHaveLength(shape === "no note" ? 1 : 2)
+    expect(seed.split("LATER NOTE")).toHaveLength(shape.endsWith("one after it") ? 2 : 1)
   })
 
   it("keeps the lost request through a Stop of a staged import when another copy of the provider is loaded", async () => {
