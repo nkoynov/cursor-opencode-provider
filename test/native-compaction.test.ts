@@ -1261,6 +1261,59 @@ describe("native compaction", () => {
     expect(seedText(next.action.user_message_action)).toContain("FOREIGN MODEL DID IMPORTANT WORK")
   })
 
+  const failFirstSummary = () => {
+    let failSummary = true
+    return (run: Run, message: Record<string, any>) => {
+      if (message.run_request?.action?.summarize_action && failSummary) {
+        failSummary = false
+        run.raw(connectEndFrame(JSON.stringify({ error: { code: "resource_exhausted" } })))
+        return
+      }
+      answer(run, message)
+    }
+  }
+  const toolCallImports: Array<[string, LanguageModelV3Prompt]> = [["text and a tool call", [
+    user("Build it"),
+    { role: "assistant", content: [{ type: "text", text: "Running make" }, { type: "tool-call", toolCallId: "call_other", toolName: "bash", input: { command: "make" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call_other", toolName: "bash", output: { type: "text", value: "built" } }] },
+  ]], ["a tool call", [
+    user("Build it"),
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_other", toolName: "bash", input: { command: "make" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call_other", toolName: "bash", output: { type: "text", value: "built" } }] },
+  ]]]
+
+  it.each(toolCallImports)("resumes an import whose latest answer is %s after its summary failed", async (_, hookPrompt) => {
+    script = failFirstSummary()
+    expect(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    const imported = runs[0]!.request.conversation_id
+    await read({ prompt: [...hookPrompt, user("Next")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(imported)
+    expect(runs[2]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+  })
+
+  it.each(toolCallImports)("summarizes an import whose latest answer is %s in place when the compaction is sent again", async (_, hookPrompt) => {
+    script = failFirstSummary()
+    expect(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).then(() => undefined, (error: unknown) => error))
+      .toBeInstanceOf(Error)
+    const imported = runs[0]!.request.conversation_id
+    expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+    expect(runs).toHaveLength(3)
+    expect(runs[2]!.request.action.summarize_action).toEqual({})
+    expect(runs[2]!.request.conversation_id).toBe(imported)
+  })
+
+  it("resumes an OpenCode 1.x import after its summary failed", async () => {
+    script = failFirstSummary()
+    const transcript = [user("<conversation>\n[User]: Build it\n[Assistant]: Built it\n</conversation>\n\nSummarize.")]
+    expect(await compaction(transcript).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const imported = runs[0]!.request.conversation_id
+    expect(runs[0]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await read({ prompt: [user("Build it"), assistant("Built it"), user("Next")], tools })
+    expect(runs[2]!.request.conversation_id).toBe(imported)
+    expect(runs[2]!.request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+  })
+
   it("notices another model's answer after a failed summary of an import without an assistant message", async () => {
     let failSummary = true
     script = (run, message) => {

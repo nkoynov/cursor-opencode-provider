@@ -297,6 +297,19 @@ export function settleRecordedStep(sessionKey: string, conversationId: string): 
 }
 
 /**
+ * A history import put the host history in this conversation. Its latest
+ * assistant message is recorded as the step before an empty stopped one: the
+ * same history is not foreign, a later answer is, and this provider owes no
+ * tool results for it.
+ */
+export function recordImportedHistory(sessionKey: string, conversationId: string, prompt: LanguageModelV3CallOptions["prompt"]): boolean {
+  const previous = latestHostStep(prompt)
+  if (!previous) return false
+  touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous, stepPending: false })
+  return true
+}
+
+/**
  * Decide whether the host history moved past this Cursor conversation.
  * Returns undefined when there is no evidence either way (no record for this
  * conversation, or no assistant turn yet), so unknown state never forces a

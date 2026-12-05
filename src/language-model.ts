@@ -270,6 +270,7 @@ import {
   finishEmittedStep,
   markTurnCheckpointIncomplete,
   recordEmittedPart,
+  recordImportedHistory,
   recordSettledToolNotice,
   resumeEmittedStep,
   settleRecordedStep,
@@ -2121,7 +2122,10 @@ async function compactHostHistory(
       // fails: a steer the host already promoted is in the imported history, one it promotes later goes out then.
       clearUnansweredEarlySteers(sessionKey)
       forgetModelFallbackStop(sessionKey)
-      trackTurnProvenance(sessionKey, conversationId, importedAssistant)
+      // Without an assistant message, any later answer is someone else's; OpenCode 1.x's transcript has none at all.
+      if (!recordImportedHistory(sessionKey, conversationId, input.history) && !input.recordStep) {
+        trackTurnProvenance(sessionKey, conversationId, importedAssistant)
+      }
       rememberPromptIdentity(sessionKey, {
         hostAgent: session.hostAgent || promptIdentityBySession.get(sessionKey)?.hostAgent,
         systemPromptHash: session.stableSystemPromptHash,
