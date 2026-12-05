@@ -3427,6 +3427,28 @@ describe("native compaction state across a failed history import", () => {
     await read({ prompt: [...step, assistant("Built"), user("Next")], tools })
     expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).toContain("NOTE-5150")
   })
+  it("refuses the next turn, as too long, when the import's trimming dropped the latest answer and its summary failed", async () => {
+    const mini = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools, providerOptions: { cursor: mini } })
+    const big = "Long other-model answer FACT-5512. " + "lorem ipsum dolor sit amet ".repeat(8_000)
+    const history = [user("Hello"), assistant("Cursor answer"), user("Explain"), assistant(big)]
+    script = (run, message) => {
+      if (message.run_request?.action.summarize_action) rejectRun(run, "permission_denied")
+      else answer(run, message)
+    }
+    expect(await compaction(history, { ...hook, ...mini }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const imported = runs[1]!.request
+    expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(seedText(imported.action.user_message_action)).not.toContain("FACT-5512")
+    script = (run, message) => answer(run, message)
+    const opened = runs.length
+    const next = await read({ prompt: [...history, user("Next")], tools, providerOptions: { cursor: mini } })
+      .then(() => undefined, (error: unknown) => error)
+    expect(APICallError.isInstance(next)).toBe(true)
+    expect((next as APICallError).statusCode).toBe(413)
+    expect(runs).toHaveLength(opened)
+  })
 })
 
 describe("compactionCallHistory", () => {

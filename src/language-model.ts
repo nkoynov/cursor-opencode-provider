@@ -2060,6 +2060,7 @@ async function compactHostHistory(
   // The summary goes out on the token the import last opened with, renewed or not.
   let importToken = target.token
   const imports = new Map<string, string | undefined>()
+  const latestAssistantTrimmed = new Set<string>()
   let importRun: CursorSession | undefined
   const openImport = async (recovery?: CursorRunRecovery) => {
     const forceRefresh = forceCredentialRefresh
@@ -2069,6 +2070,7 @@ async function compactHostHistory(
       recovery,
       importHistory: {
         conversations: imports,
+        latestAssistantTrimmed,
         previousId: previous?.conversationId,
         requiredLostText,
         classic: input.recordStep,
@@ -2146,7 +2148,8 @@ async function compactHostHistory(
       clearUnansweredEarlySteers(sessionKey)
       forgetModelFallbackStop(sessionKey)
       // Without an assistant message, any later answer is someone else's; OpenCode 1.x's transcript has none at all.
-      if (!recordImportedHistory(sessionKey, conversationId, input.history) && !input.recordStep) {
+      if ((latestAssistantTrimmed.has(conversationId) || !recordImportedHistory(sessionKey, conversationId, input.history))
+        && !input.recordStep) {
         trackTurnProvenance(sessionKey, conversationId, importedAssistant)
       }
       rememberPromptIdentity(sessionKey, {
@@ -3689,6 +3692,8 @@ async function startSession(
      */
     importHistory?: {
       conversations: Map<string, string | undefined>
+      /** Imports whose trimmed seed left out the history's latest assistant message. */
+      latestAssistantTrimmed: Set<string>
       previousId?: string
       requiredLostText?: string
       classic: boolean
@@ -4150,6 +4155,8 @@ async function startSession(
           throw new CursorSummarizeError("Cursor compaction would discard an uncheckpointed request")
         }
       }
+      const latestAssistant = history.filter((message) => message.role === "assistant").at(-1)
+      if (latestAssistant && !trimmed.includes(latestAssistant)) historyImport.latestAssistantTrimmed.add(conversationId)
       history = trimmed
     } else {
       assertMeasuredContextFits({ cursorModelId, history, systemPrompt, userText })
