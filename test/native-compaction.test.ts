@@ -1907,6 +1907,33 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
+  it("keeps the lost request through a Stop of a staged import when another copy of the provider is loaded", async () => {
+    // OpenCode 2 can load the plugin and the model as separate copies; each copy's Stop listener runs.
+    await import(`../src/language-model.js?copy=${crypto.randomUUID()}`)
+    let acknowledgeImport: () => void = () => {}
+    const importPumping = new Promise<void>((resolve) => { acknowledgeImport = resolve })
+    script = (run, message) => {
+      if (message.run_request?.action.user_message_action?.user_message.text === HISTORY_IMPORT_ACK) {
+        run.send({ exec_server_message: { id: 9, request_context_args: {} } })
+      } else if (message.exec_client_message?.request_context_result) {
+        acknowledgeImport()
+      } else if (message.conversation_action?.cancel_action) {
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      } else {
+        answer(run, message)
+      }
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const liveId = runs[0]!.request.conversation_id
+    rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
+    const pending = compaction([user("Hello")], hook).then(() => undefined, (error: unknown) => error)
+    await importPumping
+    await stopAfterEarlierCalls()
+    expect(await pending).toBeInstanceOf(Error)
+    expect(hasLostRequest(SESSION)).toBe(true)
+  })
+
   it("keeps the lost request through a Stop of a compaction that started while another one's Stop was settling", async () => {
     script = (run, message) => {
       const index = runs.indexOf(run)

@@ -1828,7 +1828,7 @@ type HostCompactionInput = {
 }
 
 /** A Stop during a compaction stops the compaction, not the uncheckpointed request it would import. */
-const compactingSessions = new Map<string, number>()
+const compactingSessions = processShared("compacting-sessions.v1", () => new Map<string, number>())
 
 /**
  * Summarize the session's Cursor conversation for a host compaction. `history`
