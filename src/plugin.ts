@@ -85,7 +85,7 @@ function stepToolResults(message: unknown): StepToolResult[] {
 }
 
 /**
- * Raw `crsr_` key behind an API-key login: under `metadata.apiKey` (saved at
+ * Raw `crsr_` or `grok_` key behind an API-key login: under `metadata.apiKey` (saved at
  * login, and merged there from the prompt inputs by OpenCode's CLI), or as
  * `key` itself when OpenCode stored the typed key without our exchange.
  */
@@ -186,7 +186,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
   /**
    * What a compaction needs from the session (OpenCode 1.x `session.messages`):
    * which provider gave the latest real answer (assistant `providerID`,
-   * compaction summaries skipped; `unknown` when the messages cannot be read,
+   * only completed compaction summaries count; `unknown` when messages cannot be read,
    * so the provider imports the transcript rather than summarize a checkpoint
    * that may miss turns), and the tool results of the latest Cursor step, which
    * end the held turn before the summary. 1.19.6 `message-v2.ts` gives those to
@@ -211,17 +211,25 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       const newestUser = (list as Array<{ info?: Record<string, unknown> } | undefined>)
         .filter((entry) => entry?.info?.role === "user").at(-1)?.info
       const agent = typeof newestUser?.agent === "string" && newestUser.agent ? newestUser.agent : undefined
+      let sawCursor = false
       for (let index = list.length - 1; index >= 0; index--) {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
         const info = entry?.info
         if (info?.role !== "assistant") continue
-        // Another model's summary replaced the history Cursor's checkpoint holds.
+        if (info.summary === true || info.mode === "compaction") {
+          // OpenCode creates the summary message before it calls this hook.
+          if (!info.finish || info.error) continue
+          return { latestAnswer: info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other", toolResults: [], agent }
+        }
         if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [], agent }
-        if (info.summary === true || info.mode === "compaction") continue
         const toolResults = stepToolResults(entry)
         // A Cursor turn that failed without running tools may have left the checkpoint where it was.
-        if (info.error && toolResults.length === 0) continue
-        return { latestAnswer: "cursor", toolResults, agent }
+        // Its older step's results already reached Cursor; replaying them would invent a call.
+        if (info.error && toolResults.length === 0) {
+          sawCursor = true
+          continue
+        }
+        return { latestAnswer: "cursor", toolResults: sawCursor ? [] : toolResults, agent }
       }
       return { latestAnswer: "cursor", toolResults: [], agent }
     } catch {
@@ -600,9 +608,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
               type: "text",
               key: "apiKey",
               message: "Cursor API key",
-              placeholder: "crsr_...",
+              placeholder: "crsr_... or grok_...",
               validate(value: string) {
-                if (!value.startsWith("crsr_")) return "API key should start with crsr_"
+                if (!isExchangeableApiKey(value)) return "API key should start with crsr_ or grok_"
                 return undefined
               },
             },

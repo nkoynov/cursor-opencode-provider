@@ -1508,11 +1508,11 @@ describe("loadModels on cache miss", () => {
     expect((await readCache(cacheDir))?.models[0]?.id).toBe("fetched-model")
   })
 
-  it("re-exchanges the stored api key for an expired JWT and drops the unused refresh token", async () => {
+  it.each(["crsr_s", "grok_s"])("re-exchanges stored api key %s for an expired JWT and drops the unused refresh token", async (apiKey) => {
     await writeAuth({
       type: "api",
       key: fakeJwt(-60),
-      metadata: { apiKey: "crsr_s", refreshToken: "example-refresh-token", note: "keep-me" },
+      metadata: { apiKey, refreshToken: "example-refresh-token", note: "keep-me" },
     })
 
     const plugin = await CursorPlugin(pluginInput())
@@ -1520,27 +1520,27 @@ describe("loadModels on cache miss", () => {
     await plugin.config?.(config as never)
 
     expect(config.provider?.cursor?.models).toHaveProperty("fetched-model")
-    expect(exchangeKeys).toEqual(["crsr_s"])
+    expect(exchangeKeys).toEqual([apiKey])
     expect(persisted).toHaveLength(1)
     const saved = persisted[0] as { type: string; key: string; metadata: Record<string, string> }
     expect(saved.type).toBe("api")
     expect(isExpiringSoon(saved.key)).toBe(false)
-    expect(saved.metadata).toEqual({ apiKey: "crsr_s", note: "keep-me" })
+    expect(saved.metadata).toEqual({ apiKey, note: "keep-me" })
   })
 
-  it("exchanges a raw api key the host stored as `key`", async () => {
-    await writeAuth({ type: "api", key: "crsr_i" })
+  it.each(["crsr_i", "grok_i"])("exchanges raw api key %s the host stored as `key`", async (apiKey) => {
+    await writeAuth({ type: "api", key: apiKey })
 
     const plugin = await CursorPlugin(pluginInput())
     const config: { provider?: Record<string, { models?: Record<string, unknown> }> } = {}
     await plugin.config?.(config as never)
 
     expect(config.provider?.cursor?.models).toHaveProperty("fetched-model")
-    expect(exchangeKeys).toEqual(["crsr_i"])
+    expect(exchangeKeys).toEqual([apiKey])
     expect(persisted).toHaveLength(1)
     const saved = persisted[0] as { key: string; metadata: Record<string, string> }
-    expect(saved.key.startsWith("crsr_")).toBe(false)
-    expect(saved.metadata).toEqual({ apiKey: "crsr_i" })
+    expect(saved.key.startsWith(apiKey.slice(0, 5))).toBe(false)
+    expect(saved.metadata).toEqual({ apiKey })
   })
 
   it("explains that an expired API-key login saved without the key needs a new sign-in", async () => {
@@ -1646,17 +1646,29 @@ describe("loadModels on cache miss", () => {
     }
   })
 
-  it("api key login stores only the raw key next to the exchanged JWT", async () => {
+  it.each(["crsr_g", "grok_g"])("api key login stores only raw key %s next to the exchanged JWT", async (apiKey) => {
     const plugin = await CursorPlugin(pluginInput())
     const method = plugin.auth?.methods.find((m) => m.type === "api")
     if (!method || method.type !== "api" || !method.authorize) throw new Error("missing api method")
 
-    const result = await method.authorize({ apiKey: "crsr_g" })
+    const result = await method.authorize({ apiKey })
 
     expect(result.type).toBe("success")
     if (result.type !== "success") return
     expect(isExpiringSoon(result.key)).toBe(false)
-    expect(result.metadata).toEqual({ apiKey: "crsr_g" })
+    expect(result.metadata).toEqual({ apiKey })
+  })
+
+  it("accepts both key formats in the API-key login prompt", async () => {
+    const plugin = await CursorPlugin(pluginInput())
+    const method = plugin.auth?.methods.find((candidate) => candidate.type === "api")
+    if (!method || method.type !== "api") throw new Error("missing api method")
+    const prompt = method.prompts?.[0]
+    if (!prompt || prompt.type !== "text") throw new Error("missing API-key prompt")
+
+    expect(prompt.validate?.("crsr_legacy")).toBeUndefined()
+    expect(prompt.validate?.("grok_fine_grained")).toBeUndefined()
+    expect(prompt.validate?.("other_key")).toBe("API key should start with crsr_ or grok_")
   })
 
   it("loader skips discoverModels when config already wrote a fresh cache", async () => {
@@ -1725,7 +1737,7 @@ describe("chat.params on a compaction turn", () => {
 
   it("counts another model's summary as its answer, and looks past a Cursor turn that failed without tools", async () => {
     expect((await compactionParams(async () => ({ data: [
-      user, assistant("cursor"), assistant("anthropic", { summary: true, mode: "compaction" }), user,
+      user, assistant("cursor"), assistant("anthropic", { summary: true, mode: "compaction", finish: "stop" }), user,
       assistant("cursor", { summary: true, mode: "compaction" }),
     ] }))).opencodeCompactionLatestAnswer).toBe("other")
     expect((await compactionParams(async () => ({ data: [
@@ -1734,6 +1746,37 @@ describe("chat.params on a compaction turn", () => {
     const ran = assistant("cursor", { error: { name: "MessageAbortedError" } })
     ran.parts = [{ type: "tool", callID: "cursor_c1", tool: "bash", state: { status: "completed", output: "built", time: {} } }] as never
     expect((await compactionParams(async () => ({ data: [user, assistant("anthropic"), user, ran] }))))
+      .toMatchObject({ opencodeCompactionLatestAnswer: "cursor", opencodeCompactionToolResults: [
+        { toolCallId: "cursor_c1", toolName: "bash", output: { type: "text", value: "built" } },
+      ] })
+  })
+
+  it("keeps an empty history and a Cursor-only summary as Cursor, and does not replay an older step after a failed turn", async () => {
+    expect((await compactionParams(async () => ({ data: [] }))).opencodeCompactionLatestAnswer).toBe("cursor")
+    expect((await compactionParams(async () => ({ data: [
+      assistant("cursor", { summary: true, mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("cursor")
+    expect((await compactionParams(async () => ({ data: [
+      assistant("anthropic", { summary: true, mode: "compaction", finish: "stop" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+    expect((await compactionParams(async () => ({ data: [
+      assistant("anthropic", { summary: true }), assistant("openai"), assistant("cursor", { mode: "compaction" }),
+    ] }))).opencodeCompactionLatestAnswer).toBe("other")
+    const older = assistant("cursor")
+    older.parts = [{ type: "tool", callID: "cursor_old", tool: "bash", state: { status: "completed", output: "old", time: {} } }] as never
+    const failed = assistant("cursor", { error: { name: "UnknownError" } })
+    const lookedPast = await compactionParams(async () => ({ data: [user, older, user, failed] }))
+    expect(lookedPast.opencodeCompactionLatestAnswer).toBe("cursor")
+    expect(lookedPast.opencodeCompactionToolResults).toBeUndefined()
+  })
+
+  it("uses the last committed summary and skips a failed or in-progress compaction", async () => {
+    const cursor = assistant("cursor", { summary: true, mode: "compaction", finish: "stop" })
+    const failed = assistant("anthropic", { summary: true, mode: "compaction", finish: "error", error: { name: "UnknownError" } })
+    const current = assistant("cursor", { summary: true, mode: "compaction" })
+    expect((await compactionParams(async () => [user, assistant("anthropic"), cursor, failed, current])))
+      .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
+    expect((await compactionParams(async () => [user, assistant("cursor"), failed, current])))
       .toMatchObject({ opencodeCompactionLatestAnswer: "cursor" })
   })
 

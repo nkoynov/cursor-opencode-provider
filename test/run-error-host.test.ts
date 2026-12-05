@@ -62,6 +62,7 @@ function frame(payload: Uint8Array, flags = 0): Buffer {
 }
 
 beforeAll(async () => {
+  // Compaction fixtures use short placeholder summaries.
   setMinSummaryCharsForTests(1)
   for (const key of PROXY_KEYS) {
     savedProxy[key] = process.env[key]

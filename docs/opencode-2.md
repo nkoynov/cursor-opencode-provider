@@ -54,31 +54,37 @@ same and the next turn continues on the summarized checkpoint.
 
 - **Mid-turn** (Cursor waits on tool results): the provider first ends that
   turn with the tool results in the hook's messages, cancels any call without
-  one (saying the tool may have run) and waits for Cursor to end the turn. Then
-  the conversation is summarized in place, once. OpenCode does not resume the
+  one (saying the tool may have run) and waits for Cursor to end the turn. If
+  Cursor has checkpointed those replies, the provider summarizes the
+  conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
   `<conversation-checkpoint>` user message. Cursor's checkpoint already holds the
   summary, so the first Run after the compaction leaves that message out and
-  continues the task. If Cursor does not end the turn cleanly, the hook's
-  messages are imported instead.
+  continues the task. If the drain ends without a checkpoint covering the
+  delivered replies, the provider imports the hook's messages. It remembers a
+  stopped turn's incomplete checkpoint across restarts, including when the
+  assistant had started replying after the tool result.
 - The summary runs with the session's model variant: the plugin adds the
   model's and the variant's settings, as OpenCode's own model call would.
-- **History Cursor does not hold** (another model answered, no checkpoint, a
-  history rewrite, a restart with unanswered tool calls): the hook's messages
-  are imported into a fresh conversation as earlier turns, then summarized.
+- **History Cursor does not hold** (another model answered, no checkpoint, an
+  uncheckpointed request, a history rewrite, or a restart with unanswered tool
+  calls): the hook's messages are imported into a fresh conversation as
+  earlier turns, then summarized.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
+  A failed history import leaves the prior checkpoint eligible for a retry.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
   `compaction.background: false` to skip them.
+- A summary Cursor reports as failed, or that is empty, model marker tokens
+  or under 100 visible characters, or whose Run stores no new checkpoint, is
+  asked for once more.
 - A failed summary fails the compaction (`compaction.failed`) without a 413 or
-  an overflow message, so OpenCode neither shrinks nor retries it. A summary
-  Cursor returns empty, as model marker tokens or under 100 visible characters (seen once:
-  `[toxicity=0]<bos>`), or whose Run stores no new checkpoint, is asked for again
-  once, then fails the same way; the conversation keeps its checkpoint. The
-  host's error names the cause ("Cursor compaction failed: …").
+  an overflow message, so OpenCode neither shrinks nor retries it. The
+  conversation keeps its checkpoint. The host's error names the cause
+  ("Cursor compaction failed: …").
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider

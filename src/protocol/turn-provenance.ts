@@ -29,6 +29,8 @@ type EmittedStep = {
    * OpenCode 2 does the same for an assistant message that ended in error.
    */
   textWithReasoning: string
+  /** Exact text of a local tool acknowledgment the host may keep or drop. */
+  settledToolNotice?: string
 }
 
 /** The latest non-empty step, as fields of the record itself. */
@@ -41,6 +43,8 @@ export type TurnProvenance = EmittedStep & {
   unfinished?: boolean
   /** The step before an unfinished one, which the host's history may still end on. */
   previous?: EmittedStep
+  /** A closed Run left delivered tool results outside this conversation's checkpoint. */
+  checkpointIncomplete?: true
 }
 
 export type ForeignHistoryReason = "foreign-assistant"
@@ -78,11 +82,16 @@ function appendCapped(value: string, delta: string): string {
 }
 
 function hasContent(step: EmittedStep): boolean {
-  return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning
+  return step.toolCallIds.length > 0 || !!step.text || !!step.textWithReasoning || !!step.settledToolNotice
 }
 
 function copyStep(step: EmittedStep): EmittedStep {
-  return { toolCallIds: [...step.toolCallIds], text: step.text, textWithReasoning: step.textWithReasoning }
+  return {
+    toolCallIds: [...step.toolCallIds],
+    text: step.text,
+    textWithReasoning: step.textWithReasoning,
+    ...(step.settledToolNotice ? { settledToolNotice: step.settledToolNotice } : {}),
+  }
 }
 
 function contentEntry(sessionKey: string, conversationId: string): Entry {
@@ -94,6 +103,7 @@ function contentEntry(sessionKey: string, conversationId: string): Entry {
     entry.toolCallIds = []
     entry.text = ""
     entry.textWithReasoning = ""
+    delete entry.settledToolNotice
   }
   return entry
 }
@@ -144,11 +154,26 @@ export function resumeEmittedStep(sessionKey: string, conversationId: string): v
 
 /**
  * Bind provenance to the conversation a Run was opened on. A reminted
- * conversation starts with an empty record, so it never inherits the previous
- * conversation's steps.
+ * conversation can recognize the latest assistant text it actually imported.
  */
-export function trackTurnProvenance(sessionKey: string, conversationId: string): void {
-  entryFor(sessionKey, conversationId)
+export function trackTurnProvenance(sessionKey: string, conversationId: string, importedAssistant?: string): void {
+  const entry = entryFor(sessionKey, conversationId)
+  if (importedAssistant) {
+    entry.text = appendCapped("", normalizeText(importedAssistant))
+    entry.textWithReasoning = entry.text
+  }
+}
+
+export function markTurnCheckpointIncomplete(sessionKey: string, conversationId: string): void {
+  entryFor(sessionKey, conversationId).checkpointIncomplete = true
+}
+
+export function recordSettledToolNotice(sessionKey: string, conversationId: string, notice: string): boolean {
+  const entry = entryFor(sessionKey, conversationId)
+  const text = normalizeText(notice)
+  if (entry.settledToolNotice === text) return false
+  entry.settledToolNotice = text
+  return true
 }
 
 /** The session moved to a new conversation id that continues the old one: its record moves along unchanged. */
@@ -165,6 +190,7 @@ export function getTurnProvenance(sessionKey: string): TurnProvenance | undefine
     ...copyStep(entry),
     ...(entry.unfinished ? { unfinished: true } : {}),
     ...(entry.unfinished && entry.previous ? { previous: copyStep(entry.previous) } : {}),
+    ...(entry.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
   }
 }
 
@@ -174,6 +200,7 @@ export function restoreTurnProvenance(sessionKey: string, value: TurnProvenance)
     ...copyStep(value),
     ...(value.unfinished ? { unfinished: true } : {}),
     ...(value.unfinished && value.previous ? { previous: copyStep(value.previous) } : {}),
+    ...(value.checkpointIncomplete ? { checkpointIncomplete: true } : {}),
     stepPending: false,
   })
 }
@@ -199,6 +226,9 @@ function parseStep(value: Partial<EmittedStep>): EmittedStep {
     textWithReasoning: typeof value.textWithReasoning === "string"
       ? value.textWithReasoning.slice(0, MAX_TEXT_CHARS)
       : "",
+    ...(typeof value.settledToolNotice === "string"
+      ? { settledToolNotice: value.settledToolNotice.slice(0, MAX_TEXT_CHARS) }
+      : {}),
   }
 }
 
@@ -215,6 +245,7 @@ export function parseTurnProvenance(raw: string): TurnProvenance | undefined {
       ...parseStep(value),
       ...(unfinished ? { unfinished } : {}),
       ...(previous ? { previous } : {}),
+      ...(value.checkpointIncomplete === true ? { checkpointIncomplete: true } : {}),
     }
   } catch {
     return undefined
@@ -263,19 +294,6 @@ export function settleRecordedStep(sessionKey: string, conversationId: string): 
 }
 
 /**
- * A history import put the host history in this conversation. Its latest
- * assistant message is recorded as the step before an empty stopped one: the
- * same history is not foreign, a later answer is, and this provider owes no
- * tool results for it.
- */
-export function recordImportedHistory(sessionKey: string, conversationId: string, prompt: LanguageModelV3CallOptions["prompt"]): boolean {
-  const previous = latestHostStep(prompt)
-  if (!previous) return false
-  touch(sessionKey, { conversationId, toolCallIds: [], text: "", textWithReasoning: "", unfinished: true, previous, stepPending: false })
-  return true
-}
-
-/**
  * Decide whether the host history moved past this Cursor conversation.
  * Returns undefined when there is no evidence either way (no record for this
  * conversation, or no assistant turn yet), so unknown state never forces a
@@ -291,14 +309,16 @@ export function detectForeignHistory(input: {
   if (!entry || entry.conversationId !== input.conversationId) return undefined
   const host = latestHostStep(input.prompt)
   if (!host) return undefined
+  const matchesStep = (step: EmittedStep) =>
+    (host.toolCallIds.length === 0 && step.settledToolNotice === host.textWithReasoning) || sameStep(step, host)
   // Compare against the latest step only: a foreign "Done." must not match an
   // older Cursor turn that happened to contain the same words.
-  if (sameStep(entry, host)) return undefined
+  if (matchesStep(entry)) return undefined
   if (entry.unfinished) {
     // A stopped step: the host drops it when it holds nothing, so its history
     // still ends on the step before. Otherwise it keeps what it had read,
     // which can miss the last parts this provider emitted.
-    if (entry.previous && sameStep(entry.previous, host)) return undefined
+    if (entry.previous && matchesStep(entry.previous)) return undefined
     // A tool call this provider did not emit makes the turn someone else's.
     if (host.toolCallIds.length === 0) {
       if (host.text && entry.text.startsWith(host.text)) return undefined

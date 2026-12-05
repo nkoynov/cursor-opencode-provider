@@ -60,6 +60,7 @@ import {
   deletePersistedConversation,
   discardPersistedConversation,
   forgetCachedConversation,
+  getPersistedConversation,
   getPersistedTurnProvenance,
   loadPersistedConversation,
   MAX_CONVERSATION_SNAPSHOT_BLOB_BYTES,
@@ -550,6 +551,50 @@ export function rekeyConversation(
   rebindTurnProvenance(sessionKey, fromId, toId)
   rebindHeldHistoryImages(sessionKey, fromId, toId)
   return toId
+}
+
+/** Apply host-only changes in the write lane. False asks the caller to restore and retry. */
+export async function persistSettledToolReplay(
+  cacheDir: string, sessionKey: string, conversationId: string,
+  applyReplay: () => { hostNote: string | undefined } | undefined,
+): Promise<boolean> {
+  let needsRestore = false
+  await trackedSnapshotWrite(cacheDir, sessionKey, () => queueConversationStateWrite(cacheDir, sessionKey, async () => {
+    if (supersededTurnEnd({ sessionKey, conversationId, requestContext: {} })) return false
+    // A different package copy may have finished a newer turn since the
+    // replay loaded this session. Check before changing notes or provenance.
+    if (!holdsLatestSnapshot(snapshotKey(cacheDir, sessionKey))) {
+      needsRestore = true
+      return false
+    }
+    const update = applyReplay()
+    if (!update) return false
+    // A replay may refer to an older tool step. Keep the current snapshot's
+    // checkpoint, context and other fields instead of saving from that Run.
+    const snapshot = await getPersistedConversation(cacheDir, sessionKey)
+    const provenance = getTurnProvenance(sessionKey)
+    if (snapshot?.conversationId !== conversationId || provenance?.conversationId !== conversationId
+      || !isActiveConversationBinding(sessionKey, conversationId)) return false
+    try {
+      await persistConversation(cacheDir, {
+        ...snapshot,
+        hostNote: update.hostNote,
+        turnProvenance: serializeTurnProvenance(provenance),
+      })
+    } catch (error) {
+      // As a failed turn save: the snapshot on disk lacks these notes, so nothing may resume it.
+      await discardPersistedConversation(cacheDir, sessionKey).then(
+        () => trace(`conversation persistence: invalidated older snapshot after failed save sessionKey=${sessionKey}`),
+        (discardError) => trace(
+          `conversation persistence: older snapshot kept after failed save sessionKey=${sessionKey}: ` +
+            String(discardError),
+        ),
+      )
+      throw error
+    }
+    return true
+  }))
+  return !needsRestore
 }
 
 export async function clearPersistedConversationState(

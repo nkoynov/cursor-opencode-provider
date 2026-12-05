@@ -73,26 +73,44 @@ export class CursorSummarizeError extends CursorProviderError {
 }
 
 /**
- * Every summary Cursor wrote in our live runs was 3,783 to 9,491 characters
- * (74 of 75, the shortest for a three-message conversation); the other was
- * "[toxicity=0]<bos>". The headings of Cursor's summary template alone
- * ("Summary:", "1. Primary Request and Intent:" ...) are about 150 or more.
- * Counted without whitespace and zero-width characters.
+ * A summarize Run that finished without a summary the conversation can resume
+ * from: Cursor reported the summary `failed`, or the text is empty or
+ * degenerate. The caller asks once more, then fails the compaction.
+ */
+export class CursorUnusableSummaryError extends CursorSummarizeError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = "CursorUnusableSummaryError"
+  }
+}
+
+/**
+ * Shortest summary text accepted once model marker tokens are removed. Cursor
+ * writes its summaries to a sectioned template: 74 of 75 live summaries in
+ * issue #208 were 3,783 to 9,491 characters, even for a three-message
+ * conversation; the other was `[toxicity=0]<bos>`. Counted without whitespace
+ * and zero-width characters.
  */
 export const MIN_SUMMARY_CHARS = 100
-const SUMMARY_MARKER_TOKENS =
+// Special tokens (`<|endoftext|>`, fullwidth `<｜…｜>`, `<bos>`, `</s>`,
+// `<start_of_turn>`) and classifier tags (`[toxicity=0]`).
+const MARKER_TOKENS =
   /<[|｜][^|｜<>\s]{1,40}[|｜]>|<\/?(?:bos|eos|pad|unk|s|start_of_turn|end_of_turn)>|\[[a-z_]{1,30}=[^\]\s]{0,20}\]/gi
 const INVISIBLE = /[\s\u200B-\u200D\u2060\uFEFF]/g
 let minSummaryChars = MIN_SUMMARY_CHARS
 
-/** A summary that is mostly model control or marker tokens, or too short to carry a conversation. */
-export function isDegenerateSummary(summary: string): boolean {
-  return summary.replace(SUMMARY_MARKER_TOKENS, "").replace(INVISIBLE, "").length < minSummaryChars
+/** True for summary text that is model marker tokens, or too short to carry a conversation. */
+export function isDegenerateSummary(text: string): boolean {
+  return text.replace(MARKER_TOKENS, "").replace(INVISIBLE, "").length < minSummaryChars
 }
 
-/** Test hook: placeholder summaries are shorter than any real one. */
+/** Test hook: lets fixtures use short placeholder summaries. Omit the argument to restore the floor. */
 export function setMinSummaryCharsForTests(chars?: number): void {
   minSummaryChars = chars ?? MIN_SUMMARY_CHARS
+}
+
+function preview(text: string): string {
+  return JSON.stringify(text.length > 80 ? `${text.slice(0, 80)}…` : text)
 }
 
 function bytesOf(raw: unknown): Uint8Array | undefined {
@@ -101,7 +119,11 @@ function bytesOf(raw: unknown): Uint8Array | undefined {
   return undefined
 }
 
-/** Summary text from a checkpoint's `summary` blob (#6 → ConversationSummary), if Cursor stored one. */
+/**
+ * Summary text from a checkpoint's `summary` blob (#6 → ConversationSummary):
+ * `undefined` when the checkpoint holds no summary we can read, otherwise the
+ * stored text, which may be blank.
+ */
 export function checkpointSummaryText(
   checkpoint: Uint8Array | undefined,
   blob: (id: Uint8Array) => Uint8Array | undefined,
@@ -111,9 +133,10 @@ export function checkpointSummaryText(
     const state = decodeMessage<{ summary?: Uint8Array }>("ConversationStateStructure", checkpoint)
     const id = bytesOf(state.summary)
     const data = id?.length ? blob(id) : undefined
-    if (!data?.length) return undefined
-    const text = decodeMessage<{ summary?: string }>("ConversationSummary", data).summary
-    return typeof text === "string" && text.trim() ? text : undefined
+    if (!data) return undefined
+    // A stored summary with empty text encodes to zero bytes: it is there, and blank.
+    const text = data.length ? decodeMessage<{ summary?: string }>("ConversationSummary", data).summary : ""
+    return typeof text === "string" ? text : ""
   } catch {
     return undefined
   }
@@ -163,6 +186,7 @@ export async function pumpSummarizeRun(
   if (input.signal?.aborted) cancel()
 
   let summary = ""
+  let summaryFailed = false
   let checkpoint: Uint8Array | undefined
   let turnEnded: Record<string, unknown> | undefined
   try {
@@ -195,8 +219,12 @@ export async function pumpSummarizeRun(
           if (typeof text === "string") summary = text
         }
         if (iu.summary_completed) {
-          const hook = (iu.summary_completed as { hook_message?: unknown }).hook_message
+          const completed = iu.summary_completed as { hook_message?: unknown; failed?: unknown; fallback?: unknown }
+          const hook = completed.hook_message
+          if (completed.failed === true) summaryFailed = true
           trace(`summarize: completed conversationId=${input.conversationId} chars=${summary.length}` +
+            (completed.failed === true ? " failed=true" : "") +
+            (completed.fallback === true ? " fallback=true" : "") +
             (typeof hook === "string" && hook ? ` hookMessage=${JSON.stringify(hook.slice(0, 200))}` : ""))
         }
         if (iu.turn_ended) {
@@ -241,12 +269,20 @@ export async function pumpSummarizeRun(
       if (!checkpoint) throw new CursorSummarizeError("Cursor's import turn returned no checkpoint")
       return { summary: "", source: "update", checkpoint, turnEnded }
     }
-    // An empty or degenerate summary goes back to the caller, which asks for it once more.
-    const fromCheckpoint = isDegenerateSummary(summary) ? checkpointSummaryText(checkpoint, (id) =>
-      kvSession.blobs.get(Buffer.from(id).toString("hex")) ?? getConversationBlob(kvSession.conversationId, id)) : undefined
-    return fromCheckpoint
-      ? { summary: fromCheckpoint, source: "checkpoint", checkpoint, turnEnded }
-      : { summary, source: "update", checkpoint, turnEnded }
+    if (summaryFailed) throw new CursorUnusableSummaryError("Cursor reported that the summary failed")
+    // The checkpoint's summary is what the conversation resumes from; the
+    // update text is what the host keeps. Both must be usable.
+    const fromCheckpoint = checkpointSummaryText(checkpoint, (id) =>
+      kvSession.blobs.get(Buffer.from(id).toString("hex")) ?? getConversationBlob(kvSession.conversationId, id))
+    const text = summary.trim() ? summary : fromCheckpoint
+    if (!text?.trim()) throw new CursorUnusableSummaryError("Cursor's summary Run returned no summary")
+    for (const [where, candidate] of [["summary", text], ["checkpoint summary", fromCheckpoint]] as const) {
+      if (candidate !== undefined && isDegenerateSummary(candidate)) {
+        throw new CursorUnusableSummaryError(
+          `Cursor's ${where} is not usable (${candidate.length} chars: ${preview(candidate)})`)
+      }
+    }
+    return { summary: text, source: summary.trim() ? "update" : "checkpoint", checkpoint, turnEnded }
   } finally {
     clearInterval(heartbeat)
     clearTimeout(cancelDeadline)

@@ -29,7 +29,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - **Parallel tool calls** — when a step requests several calls, Cursor reports how many (`tool_requests_listed`); the provider emits them in one AI SDK step so OpenCode runs them at once. Only calls it can tell are read-only run together: reads, searches, web fetches, subagents, waits, MCP tools whose name says they read, and shell lines made only of known read-only commands (`git status`, `rg`, `ls`, `gh pr view`, …). An edit, a write, any other shell command (including every background shell) or MCP tool starts only after the calls the model wrote before it finish, and the calls after it wait for it, in Cursor's `tool_call_started` order. Debug logs show `step-order: HELD` / `released`.
 - **Retries** — an error Cursor sends three minutes or more into a step gets one retry; a second one with no progress in between ends the turn and suggests smaller steps. A Run Cursor refuses for capacity (`resource_exhausted`, `unavailable`, HTTP 429/503) gets six attempts per turn over about a minute, apart from the normal budget. The stall deadline is held for the length of a Cursor-side AwaitShell wait.
 - **Background shells on OpenCode 2.x** — when a managed background shell ends, the plugin posts a completion note like OpenCode's own (exit code, last lines, record path), which starts a turn when the session is idle. Watches live in memory, so a server restart drops them.
-- **Compaction** — when Cursor does not hold the host history (another model answered, no checkpoint, a history rewrite, a restart or a lost Run while tool calls were unanswered, a held turn that ended without `turn_ended`, a request or steer Cursor never checkpointed or answered, or a model-switch stop rolled back past host tools or its own request), the history is first imported into a fresh conversation, then summarized. A summary that is empty, model marker tokens or under 100 visible characters once they are removed, or whose Run stores no new checkpoint, is asked for again once; a second one fails the compaction and the conversation keeps its checkpoint.
+- **Compaction** — when Cursor does not hold the host history (another model answered, no checkpoint, a history rewrite, a restart or a lost Run while tool calls were unanswered, a held turn that ended without `turn_ended`, a request or steer Cursor never checkpointed or answered, or a model-switch stop rolled back past host tools or its own request), the history is first imported into a fresh conversation, then summarized. A summary Cursor reports as failed, or that is empty, model marker tokens or under 100 visible characters once they are removed (in its text or in the checkpoint's copy), or whose Run stores no new checkpoint, is asked for again once; a second one fails the compaction and the conversation keeps its checkpoint.
 
 ## Demo
 
@@ -37,7 +37,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 
 ## Features
 
-- Auth via browser OAuth (PKCE) or API key from [cursor.com/settings](https://cursor.com/settings)
+- Auth via browser OAuth (PKCE) or a [Grok Build API key](https://docs.grok.com/build/agents-window/security/api-keys#create-a-key)
 - Live model discovery with local cache; OpenCode 2.x refreshes an expired catalog on host activity without reloading the Location
 - Streaming Runs with HTTP/2 health checks, held-tool continuations, and checkpoint-based recovery
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
@@ -95,7 +95,7 @@ Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) 
 | **1.x** | `opencode auth login` → **cursor** |
 | **2.x** | `/connect` → **Cursor** (`CURSOR_API_KEY` is also picked up) |
 
-Then use **browser login** (PKCE) or paste an API key (`crsr_…`) from [cursor.com/settings](https://cursor.com/settings).
+Then use **browser login** (PKCE) or paste a legacy (`crsr_…`) or fine-grained (`grok_…`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). For a fine-grained key, select the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions).
 
 After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). OpenCode 2.x also rechecks the model catalog after expiry on host activity; a failed refresh keeps the last good catalog.
 
@@ -138,7 +138,7 @@ Max mode follows Cursor's variant markers (including `*-1m` and other max tiers)
 
 #### Compaction
 
-On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action` in place (same conversation), not a reminted history dump. Mid-turn compaction ends the held turn first, then summarizes once. OpenCode 2.x answers the `compaction` hook with that summary. Foreign-provider compaction still rebases from host history — see [OpenCode 2.x](docs/opencode-2.md#compaction-with-another-provider).
+On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. See the [OpenCode 2.x guide](docs/opencode-2.md#compaction-with-another-provider).
 
 ## Programmatic usage
 
@@ -154,7 +154,7 @@ const cursor = createCursor({
 const model = cursor.languageModel("composer-2.5")
 ```
 
-One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
+One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…` or `grok_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
 
 Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; 180 s stall window). Unlike Cursor CLI, a Run that owes the host nothing and sends only heartbeats for 15 minutes (`continuation.heartbeatOnlyIdleMs`) after its last other frame, delivered result, finished upload, or the block of a Cursor-side AwaitShell, ends with `CURSOR_HEARTBEAT_ONLY_TIMEOUT` and is retried like a server failure (at most 3 per turn); the debug log notes every 5 minutes of such silence.
 

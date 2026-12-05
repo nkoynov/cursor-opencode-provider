@@ -401,7 +401,29 @@ These are failure lessons shared by both hosts, not a replacement for
   2's identical interruption note ten times. Deduplicating any carried part
   then swallowed a deliberate repeat (red, blue, red); only a repeat of the
   previous attempt's own text is a retry (`carryLostRequest`,
-  `test/lost-request-run.test.ts`).
+  `test/lost-request-run.test.ts`). A compaction that sees that same record
+  imports the host transcript, and appends the text when the transcript omitted
+  it at the end of the user history. An older quote cannot stand in for the
+  latest request. A Run can reach `turn_ended` on its starting checkpoint,
+  which still lacks the request. Adopt the imported conversation only when
+  its turn produces a checkpoint, so a failed import keeps the prior
+  checkpoint and recovery record. A pending, restored, or explicitly marked
+  history rewrite closes a Run still waiting on tools, then imports the
+  rewritten history. OpenCode 1.x counts completed summaries and skips earlier
+  tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
+  `compactionFacts`, `test/native-compaction.test.ts`, `test/plugin.test.ts`).
+- **A held Run is not proof the compaction ended its turn.** Compaction skipped
+  the import whenever a held Run existed when it started. A 2.x Stop still
+  cancelling that Run ended it without the host's results, so the summary came
+  from a checkpoint taken before the tool ran (#216). Only a turn the compaction
+  drained itself skips the checks; one that waited on a cancel decides as if it
+  had started after that cancel. Even `turn_ended` is insufficient when a
+  delivered result revoked the checkpoint and no checkpoint followed its
+  completion. Use the same result-acknowledgement gate as Run recovery. Save an
+  incomplete terminal checkpoint in provenance: partial assistant text can
+  replace the tool-call step before Stop, and a later compaction or restart
+  still needs to import the tool result
+  (`summarizeForHostCompaction`, `test/native-compaction.test.ts`).
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A
@@ -661,6 +683,11 @@ These are failure lessons shared by both hosts, not a replacement for
   do not reinject results already delivered or notes already in seeded history.
   Reserve hook context for notices about one result
   (`test/host-notes-run.test.ts`, `test/host-notes.test.ts`).
+- **Do not rebase an acknowledged terminal tool result.** A host can retry an
+  empty assistant step with the same tool result after Cursor accepted it and
+  ended the Run. Give quiet plan completions their terminal outcome, and
+  distinguish a settled result from a transport write that never reached
+  terminal completion (`SessionManager.settleTurn`, `test/create-plan.test.ts`).
 - **Empty tools are not compaction evidence.** Waiting for a sibling catalog
   stalled standalone titles. Tool-less Runs advertise empty tools; explicit
   compaction metadata controls reset (`resolveTurnToolState`).
@@ -743,6 +770,15 @@ These are failure lessons shared by both hosts, not a replacement for
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).
+  A local acknowledgment of settled tool results can become the latest
+  assistant message. Keep it as provenance alongside the last real step and
+  save any new host notes from the replay with the existing checkpoint.
+  Keep the acknowledgment in the prior step's provenance until the following
+  step finishes. The host can stop that step before reading any of its output
+  (`test/turn-provenance.test.ts`).
+  If another package copy advanced the snapshot, restore it before merging
+  the replay so the acknowledgment cannot leave the new note behind
+  (`test/host-notes-run.test.ts`).
 - **Atomic replacement does not prevent lost writers.** Partition by host
   session; gzip protobuf bytes rather than base64 JSON. Revalidate cleanup
   candidates, expire loaded sessions too, and avoid decoded snapshot duplicates
@@ -860,6 +896,12 @@ These are failure lessons shared by both hosts, not a replacement for
   Cursor's final error details precede the Connect login code; reading
   `unauthenticated` first reopened final usage refusals with a renewed token
   (`test/run-interruption.test.ts`).
+  A new `grok_` key format was silently passed through as a Bearer token and
+  left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
+  and cover both prefixes through each host's credential flow. Cover the
+  rejected-key error in `resolveApiKeyToken` as well; a changed error line was
+  missing from the patch coverage
+  ([#212](https://github.com/oakimov/cursor-opencode-provider/issues/212)).
 - **Keep secrets out of serializable SDK options.** OpenCode exposes provider
   options. Resolve credentials on demand, persist only unchanged credentials,
   and hash secrets only for private lookup keys (`test/plugin.test.ts`).
@@ -919,6 +961,12 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Make tests capable of failing.** Type guards once sat outside tsc's include;
   root ignored permission fixtures. Use real usages, deterministic faults and
   independent host/frame evidence (`test/workspace-facts.test.ts`).
+- **A Stop in the request's millisecond is not after it.** Stop handling cancels
+  only a call with `requestedAt < at`, both `Date.now()`. Over a local stub a
+  summary Run can open within the compaction's millisecond, so a test's Stop
+  was ignored now and then and its stream failure surfaced as a summary error.
+  Move the clock past what the test saw before stopping (`stopAfterEarlierCalls`,
+  `test/native-compaction.test.ts`); a forced equal `at` reproduces the failure.
 - **Publication checks must stop publication.** A failed history scan did not
   stop later pushes in the same shell sequence. Require successful exit before
   publishing, and scan commit bodies and coauthor trailers as well as author /
@@ -1014,6 +1062,9 @@ These are failure lessons shared by both hosts, not a replacement for
   sparse exclusions without restoring them in the operator's checkout, and
   parser fixtures need their own Git origin. Archived evaluation tools report
   unavailable Git provenance explicitly rather than using an enclosing repo.
+  Review fixtures that stub contract execution must provide its pinned merge
+  base and honor the pricing diff's path filter
+  (`test/review-compaction-contracts.test.ts`).
   Select native tools or a local Linux-container engine from OS capabilities;
   Cursor agent availability does not select the test backend. Windows enters
   through native Python and runs the POSIX suite in Linux containers
