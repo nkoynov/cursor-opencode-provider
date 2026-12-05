@@ -1911,7 +1911,7 @@ describe("compaction when the checkpoint is missing host history", () => {
 
   it.each([
     "a note after it in its turn", "a note before it in its turn", "a note that came after its turn", "no note",
-    "a note in its turn and one after it", "only a note in its turn and one after it",
+    "a note in its turn and one after it", "only a note in its turn and one after it", "a file-only message after it in its turn",
   ])("imports a lost request once, with %s", async (shape) => {
     script = (run, message) => {
       if (runs.indexOf(run) === 1 && message.run_request) return rejectRun(run, "permission_denied")
@@ -1921,7 +1921,9 @@ describe("compaction when the checkpoint is missing host history", () => {
     const note = user("<system-update>BG SHELL DONE</system-update>")
     const later = user("<system-update>LATER NOTE</system-update>")
     const request = shape.startsWith("only") ? [] : [user("Use blue")]
+    const fileOnly: LanguageModelV3Prompt[number] = { role: "user", content: [{ type: "file", mediaType: "image/png", data: "AQID" }] }
     const turn = shape === "a note before it in its turn" ? [note, ...request]
+      : shape === "a file-only message after it in its turn" ? [...request, fileOnly]
       : shape === "a note that came after its turn" || shape === "no note" ? request : [...request, note]
     const lostPrompt: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), ...turn]
     expect(await read({ prompt: lostPrompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
@@ -1934,7 +1936,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     const seed = seedText(imported.action.user_message_action)
     expect(seed.split("Use blue")).toHaveLength(shape.startsWith("only") ? 1 : 2)
-    expect(seed.split("BG SHELL DONE")).toHaveLength(shape === "no note" ? 1 : 2)
+    expect(seed.split("BG SHELL DONE")).toHaveLength(shape === "no note" || shape.startsWith("a file-only") ? 1 : 2)
     expect(seed.split("LATER NOTE")).toHaveLength(shape.endsWith("one after it") ? 2 : 1)
   })
 
@@ -3084,6 +3086,41 @@ describe("native compaction edge cases", () => {
     await read({ prompt: [...history, user("Next step")], tools })
     expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
   })
+
+  const caption = (): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text: "Attached media from tool result:" },
+    { type: "file", mediaType: "image/png", data: "AQID" }] })
+  const steps: Record<string, (callId: string) => LanguageModelV3Prompt> = {
+    "a tool-media caption after the result": () => [caption()],
+    "a host note after the result": () => [user("<system-update>BG SHELL DONE</system-update>")],
+    "a reminder after the result": () => [user("<system-reminder>Plan mode is active.</system-reminder>")],
+    "a caption between two tool steps": () => [caption(),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_two", toolName: "bash", input: { command: "make test" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "call_two", toolName: "bash", output: { type: "text", value: "tested" } }] }],
+  }
+  it.each(Object.keys(steps).flatMap((tail) => [[tail, false], [tail, true]] as const))(
+    "imports a later turn's uncheckpointed request once with %s (held Run lost first: %p)", async (tail, lostFirst) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) !== 1) return answer(run, message)
+        if (message.run_request) run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        else if (message.exec_client_message) run.end()
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+      const first = await read({ prompt: turn, tools })
+      const call = first.find((part) => part.type === "tool-call")
+      if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+      expect(hasLostRequest(SESSION)).toBe(true)
+      if (lostFirst) sessionManager.close(sessionManager.findOpenByOpenCodeSessionId(SESSION)!, "remote-error")
+      const history: LanguageModelV3Prompt = [...turn,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+        ...steps[tail]!(call.toolCallId),
+      ]
+      const opened = runs.length
+      expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+      const imported = runs.slice(opened).find((run) => isImport({ run_request: run.request }))
+      expect(seedText(imported!.request.action.user_message_action).split("Run make")).toHaveLength(2)
+    })
 
   it.each(["", " across a restart"])("rebuilds from the host history%s over a lost request after a held turn ended without turn_ended and its import failed", async (restart) => {
     const { history, liveId } = await unendedHeldTurn()

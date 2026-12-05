@@ -2208,8 +2208,19 @@ function compactionUserText(text: string, classic: boolean): string {
 function compactionHistoryEndsWithRequest(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
 ): boolean {
+  const isNote = (message: LanguageModelV3CallOptions["prompt"][number]) => message.role === "user" && !!hostTailNote(message)
+  const isStep = (message: LanguageModelV3CallOptions["prompt"][number] | undefined) => message?.role === "tool"
+    || (message?.role === "assistant" && Array.isArray(message.content) && message.content.some((part) => part.type === "tool-call"))
   let end = history.length
   while (end > 0 && history[end - 1]?.role !== "user") end--
+  // The turn's tool steps, and the host notes after each, follow its request.
+  for (;;) {
+    let index = end
+    while (index > 0 && isNote(history[index - 1]!)) index--
+    if (!isStep(history[index - 1])) break
+    while (index > 0 && isStep(history[index - 1])) index--
+    end = index
+  }
   // A lost request holds the text of its own turn's notes, not of notes that came after it, which trail it.
   for (;;) {
     if (historyEndsWithRequest(history, end, text, classic)) return true
@@ -2229,7 +2240,10 @@ function historyEndsWithRequest(
     // Tool media is not part of a request.
     if (message.role === "system" || (note && note.text === undefined)) continue
     if (message.role !== "user") break
-    const request = compactionUserText(extractUserText(message), classic)
+    const userText = extractUserText(message)
+    // A message of files alone, as the lost request's own text leaves it out.
+    if (!userText || userText === ".") continue
+    const request = compactionUserText(userText, classic)
     suffix = suffix ? `${request}\n\n${suffix}` : request
     if (suffix === text) return true
     if (suffix.length >= text.length) return false
