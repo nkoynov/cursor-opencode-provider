@@ -3051,7 +3051,14 @@ describe("native compaction edge cases", () => {
       expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
     })
 
-  it.each(["", " after a restart"])("rebuilds from the host history%s after a later turn held on its first tool call ended unfinished and its import failed", async (restart) => {
+  const tails: Record<string, LanguageModelV3Prompt> = {
+    "": [],
+    ", a tool-media caption after the result,": [{ role: "user", content: [{ type: "text", text: "Attached media from tool result:" },
+      { type: "file", mediaType: "image/png", data: "AQID" }] }],
+    ", a host note after the result,": [user("<system-update>BG SHELL DONE</system-update>")],
+  }
+  it.each(Object.keys(tails).flatMap((tail) => [[tail, ""], [tail, " after a restart"]]))(
+    "rebuilds from the host history%s%s after a later turn held on its first tool call ended unfinished and its import failed", async (tail, restart) => {
     let imports = 0
     script = (run, message) => {
       if (isImport(message) && ++imports === 1) return rejectRun(run, "permission_denied")
@@ -3069,6 +3076,7 @@ describe("native compaction edge cases", () => {
     const history: LanguageModelV3Prompt = [...turn,
       { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] },
       { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+      ...tails[tail]!,
     ]
     expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
     if (restart) await restartProcess()
@@ -3077,7 +3085,7 @@ describe("native compaction edge cases", () => {
     expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
   })
 
-  it.each(["", " across a restart"])("keeps a lost request for the retry%s after a held turn ended without turn_ended and its import failed", async (restart) => {
+  it.each(["", " across a restart"])("rebuilds from the host history%s over a lost request after a held turn ended without turn_ended and its import failed", async (restart) => {
     const { history, liveId } = await unendedHeldTurn()
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
     expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
@@ -3085,11 +3093,11 @@ describe("native compaction edge cases", () => {
       await restartProcess()
       resetLostRequestsForTests()
     }
-    const before = runs.length
-    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
-    const imported = runs.slice(before).find((run) => isImport({ run_request: run.request }))
-    expect(imported).toBeDefined()
-    expect(seedText(imported!.request.action.user_message_action)).toContain("Use blue")
+    const opened = runs.length
+    await read({ prompt: [...history, user("Next step")], tools })
+    expect(JSON.stringify(runs[opened]!.request)).toContain("BUILT-RESULT")
+    // The rebuild takes the host history as it is; a lost request it lacks is dropped, as on fork main.
+    expect(hasLostRequest(SESSION)).toBe(false)
   })
 
   it.each(["", " after a restart"])("imports again on a retry%s after the import over a checkpoint before tool completion failed", async (restarted) => {

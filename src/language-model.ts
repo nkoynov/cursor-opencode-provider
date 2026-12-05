@@ -1975,18 +1975,10 @@ async function compactHostHistory(
       unfinished = prepared === "settled-only" || (prepared === "drained" && !drainedHeldTurn)
       if (unfinished) {
         supersedeHeld()
-        // Should the import fail, the checkpoint may lack the results: the next turn rebuilds from the host history,
-        // unless a lost request the host history lacks waits on this checkpoint, which a rebuild would drop; a later
-        // compaction imports then. The held turn's own request is such a record until its first checkpoint.
+        // Should the import fail, the checkpoint may lack the results: the next turn rebuilds from the host history.
         if (isActiveConversationBinding(sessionKey, held.conversationId)) {
-          const lostRecord = peekLostRequest(sessionKey)
-          if (lostRecord?.conversationId === held.conversationId
-            && !compactionHistoryEndsWithRequest(input.history, lostRecord.text, input.recordStep)) {
-            markTurnCheckpointIncomplete(sessionKey, held.conversationId)
-          } else {
-            rememberPostCompactionRebase(sessionKey)
-          }
-          // Saved when the compaction ends, so a restart keeps the mark.
+          rememberPostCompactionRebase(sessionKey)
+          // Saved when the compaction ends, so a restart keeps the rebuild.
           rescued.conversationId ??= held.conversationId
         }
       }
