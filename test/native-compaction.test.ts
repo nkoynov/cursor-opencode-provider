@@ -1909,24 +1909,27 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(hasLostRequest(SESSION)).toBe(true)
   })
 
-  it.each(["after", "before"])("imports a lost request whose turn carried a host note %s it once", async (where) => {
+  it.each(["a note after it in its turn", "a note before it in its turn", "a note that came after its turn", "no note"])(
+    "imports a lost request once, with %s", async (shape) => {
     script = (run, message) => {
       if (runs.indexOf(run) === 1 && message.run_request) return rejectRun(run, "permission_denied")
       answer(run, message)
     }
     await read({ prompt: [user("Hello")], tools })
     const note = user("<system-update>BG SHELL DONE</system-update>")
-    const prompt: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"),
-      ...(where === "after" ? [user("Use blue"), note] : [note, user("Use blue")])]
-    expect(await read({ prompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+    const turn = shape === "a note after it in its turn" ? [user("Use blue"), note]
+      : shape === "a note before it in its turn" ? [note, user("Use blue")] : [user("Use blue")]
+    const lostPrompt: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), ...turn]
+    expect(await read({ prompt: lostPrompt, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
     expect(hasLostRequest(SESSION)).toBe(true)
+    const prompt = shape === "a note that came after its turn" ? [...lostPrompt, note] : lostPrompt
     const opened = runs.length
     await compaction(prompt, hook)
     const imported = runs[opened]!.request
     expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     const seed = seedText(imported.action.user_message_action)
     expect(seed.split("Use blue")).toHaveLength(2)
-    expect(seed.split("BG SHELL DONE")).toHaveLength(2)
+    expect(seed.split("BG SHELL DONE")).toHaveLength(shape === "no note" ? 1 : 2)
   })
 
   it("keeps the lost request through a Stop of a staged import when another copy of the provider is loaded", async () => {

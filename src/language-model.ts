@@ -2204,13 +2204,22 @@ function compactionUserText(text: string, classic: boolean): string {
 function compactionHistoryEndsWithRequest(
   history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
 ): boolean {
+  // A lost request holds the text of its own turn's notes, not of notes that came after it or tool media.
+  return historyEndsWithRequest(history, text, classic, (note) => note.text === undefined)
+    || historyEndsWithRequest(history, text, classic, () => true)
+}
+
+function historyEndsWithRequest(
+  history: LanguageModelV3CallOptions["prompt"], text: string, classic: boolean,
+  skipNote: (note: HostTailNote) => boolean,
+): boolean {
   let end = history.length
   while (end > 0 && history[end - 1]?.role !== "user") end--
   let suffix = ""
   for (let index = end - 1; index >= 0; index--) {
     const message = history[index]!
-    // A lost request holds the text of its turn's notes; only notes without text (tool media) are not part of it.
-    if (message.role === "system" || (hostTailNote(message) && hostTailNote(message)!.text === undefined)) continue
+    const note = message.role === "system" ? undefined : hostTailNote(message)
+    if (message.role === "system" || (note && skipNote(note))) continue
     if (message.role !== "user") break
     const request = compactionUserText(extractUserText(message), classic)
     suffix = suffix ? `${request}\n\n${suffix}` : request
