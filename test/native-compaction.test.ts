@@ -1729,11 +1729,10 @@ describe("compaction when the checkpoint is missing host history", () => {
       }
     }
     await read({ prompt: [user("Hello")], tools })
-    // In-process, a Run opened while the turn-end save still writes never sees a reply that ends the stream at once.
-    await settleTerminalCheckpointSavesForTests()
     const liveId = runs[0]!.request.conversation_id
     rememberLostRequest({ sessionKey: SESSION, conversationId: liveId, checkpoint: getCheckpoint(liveId), text: "Use blue" })
-    await expect(compaction([user("Hello")], hook)).rejects.toBeInstanceOf(Error)
+    // Bun's `expect(promise).rejects` can stall this in-process server's replies to the import.
+    expect(await compaction([user("Hello")], hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
     expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(Array.from(checkpoint(1)))
     expect(hasLostRequest(SESSION)).toBe(true)
     await compaction([user("Hello")], hook)
