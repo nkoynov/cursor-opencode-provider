@@ -4,8 +4,10 @@ import {
   CursorAuthError,
   CursorRetryExhaustedError,
   cursorFailureKind,
+  cursorGrpcError,
   hostFacingError,
   isCapacityFailure,
+  isRejectedCredentialError,
   retrySuppressedError,
   type CursorProviderError,
 } from "../src/errors.js"
@@ -53,6 +55,32 @@ const HIGH_LOAD_FRAME = JSON.stringify({
     }],
   },
 })
+
+// Cursor's content refusal of a Gemini subagent's Run on 2026-12-04 (provider debug log; no credentials in it).
+const CONTENT_REFUSAL_FRAME = JSON.stringify({
+  error: {
+    code: "unauthenticated",
+    message: "The provider refused to serve this request based on the content",
+    details: [{
+      type: "aiserver.v1.ErrorDetails",
+      debug: {
+        error: "ERROR_UNAUTHORIZED",
+        details: {
+          title: "Unauthorized request.",
+          detail: "The provider refused to serve this request based on the content",
+          isRetryable: false,
+          analyticsMetadata: { actionRequired: "login" },
+        },
+        isExpected: true,
+      },
+      value: "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXIgcmVmdXNlZCB0byBzZXJ2ZSB0aGlzIHJlcXVlc3QgYmFzZWQgb24gdGhlIGNvbnRlbnQgAFIHCgVsb2dpbhgB",
+    }],
+  },
+})
+const CONTENT_REFUSAL_HOST_MESSAGE =
+  "Cursor refused this request on content grounds (Cursor: The provider refused to serve this request based on the content). " +
+  "This is a content refusal, not your key or your usage, and the same request would be refused again: " +
+  "rephrase it, leave out the refused content, or switch to another model."
 
 /** ErrorDetails{error, details{title, detail, is_retryable}} as Cursor encodes it. */
 function detailsFrame(code: string, error: number, options: { title?: string; detail?: string; retryable?: boolean } = {}): string {
@@ -246,6 +274,73 @@ describe("host labels for Cursor's ErrorDetails", () => {
     const host = forHost(expired)
     expect(host).toMatchObject({ statusCode: 401, message: "Cursor authentication failed (unauthenticated); reauthenticate with Cursor" })
     expect(openCodeErrorType(host)).toBe("provider.auth")
+  })
+
+  it("reports Cursor's content refusal as a content refusal, not a bad key", async () => {
+    const failure = connectFrameError(CONTENT_REFUSAL_FRAME)
+    expect(failure.cursorDetails).toMatchObject({ error: 38, isRetryable: false, actionRequired: "login" })
+    expect(failure).not.toBeInstanceOf(CursorAuthError)
+    expect(failure).toMatchObject({ code: "unauthenticated", retryable: false, transient: false })
+    expect(cursorFailureKind(failure)).toBe("content-refusal")
+
+    let renewals = 0
+    let runs = 1
+    const final = await pumpWithRecovery({
+      initialSession: refusing("refused", CONTENT_REFUSAL_FRAME),
+      controller: { enqueue() {}, close() {}, error() {} } as unknown as ReadableStreamDefaultController<any>,
+      retryPolicy: { baseDelayMs: 0, maxDelayMs: 0, capacityMaxAttempts: 6 },
+      recover: async () => refusing(`refused-${runs++}`, CONTENT_REFUSAL_FRAME),
+      renewRejectedCredential: () => { renewals++ },
+    }).then(() => undefined, (error: unknown) => error as CursorProviderError)
+    expect(runs).toBe(1)
+    expect(renewals).toBe(0)
+    const host = forHost(final)
+    expect(host.statusCode).toBe(400)
+    expect(host.message).toBe(CONTENT_REFUSAL_HOST_MESSAGE)
+    expect(openCodeErrorType(host)).toBe("provider.invalid-request")
+    expect(t3Title(openCodeErrorType(host))).toBe("Provider error")
+
+    const suppressed = forHost(retrySuppressedError(failure, "after visible output", 1, 4))
+    expect(suppressed).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
+  })
+
+  it("reads a content refusal from Cursor's message when its details are missing or carry no enum", () => {
+    const bare = connectFrameError(JSON.stringify({
+      error: { code: "unauthenticated", message: "The provider refused to serve this request based on the content" },
+    }))
+    expect(bare).not.toBeInstanceOf(CursorAuthError)
+    expect(bare).toMatchObject({ retryable: false, transient: false })
+    expect(forHost(bare)).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
+
+    const unnamed = connectFrameError(detailsFrame("unauthenticated", 0, {
+      detail: "The provider refused to serve this request based on the content",
+    }))
+    expect(unnamed).not.toBeInstanceOf(CursorAuthError)
+    expect(forHost(unnamed)).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
+
+    const trailers = cursorGrpcError("Cursor Run failed by remote:", "16", {
+      serverMessage: "The provider refused to serve this request based on the content",
+    })
+    expect(trailers).not.toBeInstanceOf(CursorAuthError)
+    expect(isRejectedCredentialError(trailers)).toBe(false)
+    expect(forHost(trailers)).toMatchObject({ statusCode: 400, message: CONTENT_REFUSAL_HOST_MESSAGE })
+  })
+
+  it("keeps Cursor's other ERROR_UNAUTHORIZED and unauthenticated refusals authentication errors", () => {
+    const unauthorized = connectFrameError(detailsFrame("unauthenticated", 38, {
+      title: "Unauthorized request.",
+      detail: "Please sign in again.",
+      retryable: false,
+    }))
+    expect(cursorFailureKind(unauthorized)).toBe("auth")
+    const host = forHost(unauthorized)
+    expect(host.statusCode).toBe(401)
+    expect(host.message).toStartWith("Cursor authentication failed; check the Cursor API key or sign in again.")
+    expect(openCodeErrorType(host)).toBe("provider.auth")
+
+    const trailers = cursorGrpcError("Cursor Run failed by remote:", "16", { serverMessage: "invalid token" })
+    expect(trailers).toBeInstanceOf(CursorAuthError)
+    expect(isRejectedCredentialError(trailers)).toBe(true)
   })
 
   it("keeps the Connect status for details it cannot name", () => {

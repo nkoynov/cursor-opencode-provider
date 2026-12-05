@@ -337,6 +337,7 @@ import {
   hostFacingError,
   hostRetryError,
   isCapacityFailure,
+  isContentRefusalText,
   isRejectedCredentialError,
   isTransientGrpcStatus,
   CursorLateFailureError,
@@ -1004,7 +1005,9 @@ export function connectFrameError(payload: string): CursorProviderError {
     if (debugDetails && !cursorDetails?.title && !cursorDetails?.detail) cursorDetails = debugDetails
     // Cursor CLI shows `${title} ${detail}` and follows its own retry verdict.
     const explanation = [cursorDetails?.title, cursorDetails?.detail].filter(Boolean).join(" ")
-    const retryable = cursorCliRetryable(code, cursorDetails)
+    const retryable = isContentRefusalText(serverMessage, cursorDetails?.title, cursorDetails?.detail)
+      ? false
+      : cursorCliRetryable(code, cursorDetails)
     // Cursor's final details take precedence over the Connect login code.
     // Only a bare credential rejection is eligible for one forced renewal.
     if (code === "unauthenticated" && retryable !== false) {
