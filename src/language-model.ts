@@ -525,7 +525,9 @@ const interruptedRunHostNotesBySession = new Map<string, HostNoteBatch>()
 // checkpoint must never become the base for the resumed normal agent: doing so
 // suppresses OpenCode's compacted prompt/system seed and makes Cursor narrate
 // tool use instead of emitting exec requests. Rebase once on the next turn.
-const postCompactionRebaseBySession = new Set<string>()
+// The value says why: a held turn a compaction left unfinished, or a saved
+// rebuild restored from a snapshot, which may be another provider's rewrite.
+const postCompactionRebaseBySession = new Map<string, "unfinished-held-turn" | "restored">()
 /**
  * The summary each session's last compaction returned to the host, with the
  * conversation it summarized in place: sessionKey → { conversationId, summary }.
@@ -1117,11 +1119,11 @@ function persistSessionState(cacheDir: string, input: Parameters<typeof persistC
   })
 }
 
-function rememberPostCompactionRebase(sessionKey: string): void {
+function rememberPostCompactionRebase(sessionKey: string, origin: "unfinished-held-turn" | "restored"): void {
   postCompactionRebaseBySession.delete(sessionKey)
-  postCompactionRebaseBySession.add(sessionKey)
+  postCompactionRebaseBySession.set(sessionKey, origin)
   while (postCompactionRebaseBySession.size > MAX_TURN_STATE_SESSIONS) {
-    const oldest = postCompactionRebaseBySession.values().next().value as string | undefined
+    const oldest = postCompactionRebaseBySession.keys().next().value as string | undefined
     if (!oldest) break
     postCompactionRebaseBySession.delete(oldest)
   }
@@ -1897,7 +1899,7 @@ async function compactHostHistory(
   let requiredLostText: string | undefined
   let priorSteers: readonly EarlySteer[] = []
   let historyReplaced = false
-  // The host itself replaced the history, not only a rebuild this provider owes after an unfinished held turn.
+  // The host replaced the history, as far as is known: not a rebuild this process owes after an unfinished held turn.
   let hostRewrote = false
   let previous: {
     conversationId: string
@@ -1927,6 +1929,7 @@ async function compactHostHistory(
     // snapshot, or announced on this call. The host replaced the history, so a
     // Run still waiting on tools belongs to the discarded conversation.
     hostRewrote = rewrite !== undefined || cursorOptions?.[CURSOR_HISTORY_REWRITE_OPTION] === true
+      || postCompactionRebaseBySession.get(sessionKey) === "restored"
     historyReplaced = hostRewrote || postCompactionRebaseBySession.has(sessionKey)
     const held = heldAtStart && !heldAtStart.closed ? heldAtStart : undefined
     // The import replaces the held Run's history; a Run with pending execs would refuse to be superseded and stay open.
@@ -1985,7 +1988,7 @@ async function compactHostHistory(
         supersedeHeld()
         // Should the import fail, the checkpoint may lack the results: the next turn rebuilds from the host history.
         if (isActiveConversationBinding(sessionKey, held.conversationId)) {
-          rememberPostCompactionRebase(sessionKey)
+          rememberPostCompactionRebase(sessionKey, "unfinished-held-turn")
           // Saved when the compaction ends, so a restart keeps the rebuild.
           rescued.conversationId ??= held.conversationId
         }
@@ -3668,7 +3671,9 @@ async function restoreSessionState(sessionKey: string | undefined, cacheDir: str
         hostAgent: restored.hostAgent, stableSystemPromptHash: restored.systemPromptHash,
       })
     }
-    if (restored?.postCompactionRebase) rememberPostCompactionRebase(sessionKey)
+    if (restored?.postCompactionRebase && !postCompactionRebaseBySession.has(sessionKey)) {
+      rememberPostCompactionRebase(sessionKey, "restored")
+    }
     if (restored) restoreInterruptedRunHostNotes(sessionKey, restored.runHostNote, restored.hostNote)
     restorePersistedHostNotes(sessionKey, restored?.hostNote)
     if (restored?.modelFallbackStop && !peekModelFallbackStop(sessionKey)) {

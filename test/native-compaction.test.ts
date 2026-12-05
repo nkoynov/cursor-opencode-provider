@@ -37,7 +37,12 @@ import { resetConversationBindingsForTests } from "../src/protocol/conversation-
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
-import { getPersistedConversation, resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
+import {
+  getPersistedConversation,
+  persistConversation,
+  resetConversationPersistenceForTests,
+  setConversationPersistenceHookForTests,
+} from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import {
   CURSOR_COMPACTION_HOOK_OPTION,
@@ -56,7 +61,7 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { announceHostSteer, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
+import { announceHostSteer, recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { hasLostRequest, peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-fallback.js"
@@ -1984,6 +1989,21 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(next.action.user_message_action?.user_message.text).not.toBe(HISTORY_IMPORT_ACK)
     },
   )
+
+  it.each([false, true])("compacts over another provider's rewrite whose summary absorbed a promoted steer (restart: %p)", async (restarted) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    unansweredSteer({ promoted: true, checkpointed: false, hostTurn: steerBoundary })
+    await settleRunSavesForTests()
+    const saved = (await getPersistedConversation(root, SESSION))!
+    await persistConversation(root, { ...saved, earlySteers: serializeEarlySteers(SESSION) })
+    await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+    if (restarted) await restart()
+    const attempt = () => compaction(transcript(["<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>"]), hook)
+      .then((result) => textOf(result), (error: unknown) => String(error))
+    expect(await attempt()).toBe("CURSOR SUMMARY")
+    expect(await attempt()).toBe("CURSOR SUMMARY")
+  })
 
   it("imports a lost request on the current checkpoint, then summarizes the next compaction in place", async () => {
     script = (run, message) => answer(run, message)
