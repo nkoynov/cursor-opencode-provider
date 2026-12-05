@@ -3284,6 +3284,90 @@ describe("native compaction across OpenCode Locations", () => {
   })
 })
 
+describe("native compaction state across a failed history import", () => {
+  const hook = { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" as const }
+  async function restartAll(): Promise<void> {
+    await notifyHostInterrupt(SESSION, "shutdown")
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    resetTurnProvenanceForTests()
+    resetLostRequestsForTests()
+    resetHostHistoryRewritesForTests()
+  }
+
+  async function stopForSwitch(): Promise<LanguageModelV3Prompt> {
+    const answerText = "OPUS 4.8 ANSWER"
+    const stored = new Uint8Array(Buffer.from(JSON.stringify({
+      role: "assistant", id: "1", content: [{ type: "text", text: answerText }],
+      providerOptions: { cursor: { anthropicNativeContent: JSON.stringify([
+        { type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
+        { type: "text", text: answerText },
+      ]) } },
+    })))
+    script = (run, message) => {
+      if (runs.indexOf(run) === 1) {
+        if (message.run_request) {
+          run.send({ interaction_update: { text_delta: { text: answerText } } })
+          run.send({ kv_server_message: { id: 1, set_blob_args: {
+            blob_id: crypto.createHash("sha256").update(stored).digest(), blob_data: stored,
+          } } })
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { step_completed: { step_id: 1, step_duration_ms: 5 } } })
+          run.send({ interaction_update: { turn_ended: {} } })
+        }
+        if (message.conversation_action?.cancel_action) run.end()
+        return
+      }
+      answer(run, message)
+    }
+    await read({ prompt: [user("Hello")], tools })
+    const opus = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root })
+      .languageModel("claude-opus-5-5")
+    const { stream } = await opus.doStream({
+      headers: { "x-opencode-session-id": SESSION }, prompt: [user("Hello"), assistant("Cursor answer"), user("Explain it")], tools,
+    } as LanguageModelV3CallOptions)
+    const parts: LanguageModelV3StreamPart[] = []
+    for await (const part of stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) parts.push(part)
+    const stopped = textOf(parts)
+    expect(stopped).toContain("**Stopped:**")
+    expect(peekModelFallbackStop(SESSION)?.checkpointHoldsTurn).toBe(false)
+    return [user("Hello"), assistant("Cursor answer"), user("Explain it"), assistant(stopped)]
+  }
+
+  it.each(["fails", "is stopped"])("keeps a model-switch stop across a restart after its import %s, so the retry imports again", async (ending) => {
+    const history = await stopForSwitch()
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    script = (run, message) => {
+      if (message.run_request) {
+        if (ending === "fails") rejectRun(run, "permission_denied")
+      } else if (message.conversation_action?.cancel_action) {
+        run.end()
+      }
+    }
+    const compacted = compaction(history, hook).then(() => undefined, (error: unknown) => error)
+    if (ending === "is stopped") {
+      while (runs.length < 3) await new Promise((resolve) => setTimeout(resolve, 5))
+      await stopAfterEarlierCalls()
+    }
+    expect(await compacted).toBeInstanceOf(Error)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await restartAll()
+    script = (run, message) => answer(run, message)
+    await compaction(history, hook)
+    const retried = runs[3]!.request
+    expect(retried.action.summarize_action).toBeUndefined()
+    expect(retried.action.user_message_action?.user_message.text).toBe(HISTORY_IMPORT_ACK)
+  })
+
+})
+
 describe("compactionCallHistory", () => {
   it("takes OpenCode 1.x's transcript, split at each user entry, with its prior summary and without the template", () => {
     const history = compactionCallHistory([user(

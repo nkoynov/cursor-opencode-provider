@@ -1795,12 +1795,14 @@ async function saveSessionSnapshot(
   postCompactionRebase?: boolean,
 ): Promise<void> {
   const identity = promptIdentityBySession.get(sessionKey)
+  const stop = peekModelFallbackStop(sessionKey)
   const save = persistConversationState(opencodeGlobalCacheDir(), {
     sessionKey,
     conversationId,
     requestContext,
     toolCatalog: snapshotToolCatalog(sessionKey),
     postCompactionRebase,
+    ...(stop ? { modelFallbackStop: serializeModelFallbackStop(stop) } : {}),
     hostAgent: identity?.hostAgent,
     systemPromptHash: identity?.systemPromptHash,
     hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
