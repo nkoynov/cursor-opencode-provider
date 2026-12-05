@@ -1108,6 +1108,14 @@ function storeMirroredTodos(
   rememberMirroredTodos(session.openCodeSessionId, session.mirroredTodos)
 }
 
+/** Every snapshot keeps a rebuild from host history this process still owes the session. */
+function persistSessionState(cacheDir: string, input: Parameters<typeof persistConversationState>[1]): Promise<void> {
+  return persistConversationState(cacheDir, {
+    ...input,
+    postCompactionRebase: input.postCompactionRebase || postCompactionRebaseBySession.has(input.sessionKey),
+  })
+}
+
 function rememberPostCompactionRebase(sessionKey: string): void {
   postCompactionRebaseBySession.delete(sessionKey)
   postCompactionRebaseBySession.add(sessionKey)
@@ -1792,16 +1800,14 @@ async function saveSessionSnapshot(
   sessionKey: string,
   conversationId: string,
   requestContext: Record<string, unknown> = getLatestRequestContext(conversationId) ?? {},
-  postCompactionRebase?: boolean,
 ): Promise<void> {
   const identity = promptIdentityBySession.get(sessionKey)
   const stop = peekModelFallbackStop(sessionKey)
-  const save = persistConversationState(opencodeGlobalCacheDir(), {
+  const save = persistSessionState(opencodeGlobalCacheDir(), {
     sessionKey,
     conversationId,
     requestContext,
     toolCatalog: snapshotToolCatalog(sessionKey),
-    postCompactionRebase,
     ...(stop ? { modelFallbackStop: serializeModelFallbackStop(stop) } : {}),
     hostAgent: identity?.hostAgent,
     systemPromptHash: identity?.systemPromptHash,
@@ -1851,7 +1857,7 @@ export async function summarizeForHostCompaction(
     if (conversationId && isActiveConversationBinding(sessionKey, conversationId)
       && !sessionManager.findOpenByOpenCodeSessionId(sessionKey) && !sessionManager.hasOpenRunElsewhere(sessionKey)
       && getLatestRequestContext(conversationId)) {
-      await saveSessionSnapshot(sessionKey, conversationId, undefined, postCompactionRebaseBySession.has(sessionKey))
+      await saveSessionSnapshot(sessionKey, conversationId)
     }
     const left = compactingSessions.get(sessionKey)! - 1
     if (left > 0) compactingSessions.set(sessionKey, left)
@@ -4601,7 +4607,7 @@ async function persistTerminalCheckpoint(session: Pick<CursorSession,
   | "postCompactionRebase" | "hostAgent" | "stableSystemPromptHash" | "checkpointMissingToolResults">): Promise<void> {
   if (!session.openCodeSessionId) return
   rememberIncompleteTerminalCheckpoint(session)
-  await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
+  await persistSessionState(session.cacheDir ?? opencodeGlobalCacheDir(), {
     sessionKey: session.openCodeSessionId,
     conversationId: session.conversationId,
     requestContext: session.requestContext,
@@ -4993,7 +4999,7 @@ const runSavesInFlight = new Set<Promise<void>>()
 function persistRunInProgress(session: CursorSession, where: string): Promise<void> {
   const sessionKey = session.openCodeSessionId
   if (!sessionKey) return Promise.resolve()
-  const save = persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
+  const save = persistSessionState(session.cacheDir ?? opencodeGlobalCacheDir(), {
     sessionKey,
     conversationId: session.conversationId,
     requestContext: session.requestContext,
@@ -5020,7 +5026,7 @@ async function persistPlanOperations(session: CursorSession): Promise<void> {
     }
   }
   assertOwner()
-  await persistConversationState(session.cacheDir, {
+  await persistSessionState(session.cacheDir, {
     sessionKey: session.openCodeSessionId,
     conversationId: session.conversationId,
     requestContext: session.requestContext,
@@ -7980,7 +7986,7 @@ export async function pump(
         `conversation ${previousId} → ${conversationId} rollback=${detected.rollback?.length ?? 0}B ` +
         `holdsTurn=${detected.holdsTurn} toolsKept=${detected.toolsKept.length} toolsSwitched=${detected.toolsSwitched.length}`,
     )
-    await persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
+    await persistSessionState(session.cacheDir ?? opencodeGlobalCacheDir(), {
       sessionKey,
       conversationId,
       requestContext: session.requestContext,
@@ -8594,7 +8600,7 @@ export async function pump(
         const conversationId = rekeyConversation(sessionKey, previousId, checkpoint)
         session.conversationId = conversationId
         trace(`model switch: accepted turn ended served=${session.servedBySwitch} conversation ${previousId} → ${conversationId}`)
-        const saveAccepted = () => persistConversationState(session.cacheDir ?? opencodeGlobalCacheDir(), {
+        const saveAccepted = () => persistSessionState(session.cacheDir ?? opencodeGlobalCacheDir(), {
           sessionKey,
           conversationId,
           requestContext: session.requestContext,

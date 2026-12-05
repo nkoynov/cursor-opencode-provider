@@ -3560,7 +3560,7 @@ describe("native compaction state across a failed history import", () => {
     const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
     const step: LanguageModelV3Prompt = [...turn,
       { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-5150" } }] },
     ]
     await Bun.sleep(2)
     expect(await read({ prompt: step, tools: [], abortSignal: controller.signal,
@@ -3569,9 +3569,46 @@ describe("native compaction state across a failed history import", () => {
     expect(runs).toHaveLength(2)
     await restartAll()
     script = (run, message) => answer(run, message)
-    await read({ prompt: [...step, assistant("Built"), user("Next")], tools })
+    await read({ prompt: [...step, user("Next")], tools })
     expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).toContain("NOTE-5150")
+    expect(JSON.stringify(runs.at(-1)!.request)).toContain("BUILT-5150")
   })
+
+  it.each(["a canceled end-stream", "a plain end", "turn_ended without a new checkpoint"])(
+    "rebuilds after a restart when a host Stop during the compaction's drain of the held turn gets %s", async (reply) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+        } else if (index === 1 && message.exec_client_message) {
+          // A Stop in the compaction's own millisecond would not stop it.
+          setTimeout(() => void notifyHostInterrupt(SESSION, "user"), 2)
+        } else if (index === 1 && message.conversation_action?.cancel_action) {
+          if (reply === "a canceled end-stream") run.raw(connectEndFrame(JSON.stringify({ error: { code: "canceled" } })))
+          else if (reply === "turn_ended without a new checkpoint") run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        } else if (index !== 1) {
+          answer(run, message)
+        }
+      }
+      const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+      const first = await read({ prompt: turn, tools })
+      const call = first.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      const step: LanguageModelV3Prompt = [...turn,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] },
+      ]
+      await Bun.sleep(2)
+      expect(await compaction(step, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      await restartAll()
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [...step, user("Next")], tools })
+      expect(JSON.stringify(runs.at(-1)!.request)).toContain("BUILT-RESULT")
+    })
   it("refuses the next turn, as too long, when the import's trimming dropped the latest answer and its summary failed", async () => {
     const mini = { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
     script = (run, message) => answer(run, message)
