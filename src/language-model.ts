@@ -1792,6 +1792,7 @@ async function saveSessionSnapshot(
   sessionKey: string,
   conversationId: string,
   requestContext: Record<string, unknown> = getLatestRequestContext(conversationId) ?? {},
+  postCompactionRebase?: boolean,
 ): Promise<void> {
   const identity = promptIdentityBySession.get(sessionKey)
   const save = persistConversationState(opencodeGlobalCacheDir(), {
@@ -1799,6 +1800,7 @@ async function saveSessionSnapshot(
     conversationId,
     requestContext,
     toolCatalog: snapshotToolCatalog(sessionKey),
+    postCompactionRebase,
     hostAgent: identity?.hostAgent,
     systemPromptHash: identity?.systemPromptHash,
     hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
@@ -2148,6 +2150,10 @@ async function compactHostHistory(
       if (!importRun.closed) sessionManager.close(importRun)
     }
     for (const conversationId of imports.keys()) clearCompactionConversation(conversationId)
+    // Notes taken off a superseded held Run are only in memory while the previous conversation stays.
+    if (sessionKey && previous && isActiveConversationBinding(sessionKey, previous.conversationId)) {
+      await saveSessionSnapshot(sessionKey, previous.conversationId, undefined, postCompactionRebaseBySession.has(sessionKey))
+    }
   }
 }
 

@@ -904,6 +904,54 @@ describe("native compaction", () => {
     expect(runs.at(-1)!.request.action.user_message_action.user_message.text).toContain("DEFERRED-NOTE-4417")
   })
 
+  it.each(["fails", "is stopped"])("keeps a superseded held Run's note across a restart when the import over a rewrite %s", async (ending) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    restorePersistedHostNotes(SESSION, encodePersistedHostNotes(["<system-update>\nNOTE-9120\n</system-update>"]))
+    script = (run, message) => {
+      const index = runs.indexOf(run)
+      if (index === 1 && message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+      } else if (index === 2 && message.run_request) {
+        if (ending === "fails") rejectRun(run, "permission_denied")
+      } else if (index === 2 && message.conversation_action?.cancel_action) {
+        run.end()
+      } else if (index !== 1) {
+        answer(run, message)
+      }
+    }
+    const turn: LanguageModelV3Prompt = [user("Hello"), assistant("Cursor answer"), user("Run make")]
+    const first = await read({ prompt: turn, tools })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toContain("NOTE-9120")
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const step: LanguageModelV3Prompt = [...turn,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    const compacted = compaction(step, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook", [CURSOR_HISTORY_REWRITE_OPTION]: true })
+      .then(() => undefined, (error: unknown) => error)
+    if (ending === "is stopped") {
+      while (runs.length < 3) await new Promise((resolve) => setTimeout(resolve, 5))
+      await notifyHostInterrupt(SESSION, "host-stop")
+    }
+    expect(await compacted).toBeInstanceOf(Error)
+    expect(runs[2]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await notifyHostInterrupt(SESSION, "shutdown")
+    await settleRunSavesForTests()
+    await settleTerminalCheckpointSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    resetFrozenRequestContextsForTests()
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [...step, assistant("Built"), user("Next")], tools })
+    expect(JSON.stringify(runs.at(-1)!.request.action.user_message_action)).toContain("NOTE-9120")
+  })
+
   it("keeps a lost Run's notes for the host's retry after its rebuild failed for good", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })
@@ -1801,7 +1849,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     await restart()
     script = (run, message) => { if (message.run_request) rejectRun(run, "permission_denied") }
     const history = [user("Rewritten host history")]
-    await expect(compaction(history, hook)).rejects.toBeInstanceOf(Error)
+    expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
     expect(Array.from(getCheckpoint(liveId) ?? [])).toEqual(before)
     expect(getCheckpoint(runs[1]!.request.conversation_id)).toBeUndefined()
     await restart()
