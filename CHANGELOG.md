@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A compaction over a steer Cursor took but never answered imports the host history instead of summarizing Cursor's checkpoint in place. Before, the next turn rebuilt the conversation from host history because of that steer, so it started a new Cursor conversation without the summary's checkpoint. A compaction retried after its summary failed, also after a restart, now summarizes the imported conversation in place instead of importing again.
+
 ## [0.9.1] - 2026-12-05
 
 ### Added
