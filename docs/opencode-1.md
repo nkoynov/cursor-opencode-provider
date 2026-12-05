@@ -148,9 +148,8 @@ read them, the provider imports too. Only completed compaction summaries count.
 A failed history import leaves the prior checkpoint eligible for a retry.
 A Stop cancels a summary in progress and
 the conversation keeps its checkpoint. A summary Cursor reports as failed, or
-that is empty, model marker tokens or under 100 visible characters, or whose
-Run stores no new checkpoint, is asked for once more. A failed summary fails
-the compaction; nothing is reseeded.
+that is empty, model marker tokens or under 100 visible characters, is asked
+for once more. A failed summary fails the compaction; nothing is reseeded.
 
 ## Planning and session edit rules
 

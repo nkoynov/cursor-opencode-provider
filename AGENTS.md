@@ -488,7 +488,14 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed
-  recovery, and deliver all pending user messages in order.
+  recovery; a compaction imports host history over such a receipt and clears it
+  once the import is adopted. Compaction fails if that import would discard a
+  promoted steer. When adopting an import, retain answered receipts only for
+  host copies already observed at their boundary and included in the imported
+  seed. After compaction, omit only the first matching host
+  `<conversation-checkpoint>` wrapper, and only when Cursor updated its
+  checkpoint for the summary; otherwise send the host summary. Deliver all
+  pending user messages in order.
 - Fork (CP-10): a message promoted after tool results with no early copy is
   injected into the held Run after the results when that Run waits on exactly
   them (`heldRunTakesSteers`); otherwise it goes to a follow-up Run. In a steer
