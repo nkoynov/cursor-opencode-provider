@@ -43,6 +43,7 @@ type WatchedShell = {
   targetedLastIsKill?: boolean
   targetedByLast?: boolean
   targetedVerified?: boolean
+  targetedSupervisor?: boolean
   stoppedByAgent?: boolean
   posting?: boolean
   retried?: boolean
@@ -206,6 +207,7 @@ export function noteAgentShellCommand(sessionID: string, executionID: string, co
     watch.targetedLastIsKill = matching.length === 1 && matching[0]!.last && matching[0]!.pids.length === 1 && matching[0]!.names.length === 0
     watch.targetedByLast = matching.some((entry) => entry.last)
     watch.targetedVerified = false
+    watch.targetedSupervisor = rightAway.some((entry) => entry.pids.includes(watch.pid))
     trace(`background shell: shell=${watch.shellId} named by kill command execution=${executionID}${rightAway.length > 0 ? "" : " (later)"}`)
   }
   // A target that can't be resolved (`pkill "$NAME"`, `fuser -k PORT/tcp`, `xargs kill`) falls back to timing, but only
@@ -251,6 +253,7 @@ function forgetKill(executionID: string): void {
 function untarget(watch: WatchedShell): void {
   watch.targetedAt = watch.targetedBy = watch.targetSignals = watch.targetedUntil = undefined
   watch.targetedLater = watch.targetedLastIsKill = watch.targetedByLast = watch.targetedVerified = undefined
+  watch.targetedSupervisor = undefined
 }
 
 export function forgetBackgroundShells(sessionID: string): void {
@@ -309,6 +312,8 @@ function stoppedByAgent(watch: WatchedShell): boolean {
   if (signal !== undefined && CRASH_SIGNALS.has(signal)) return false
   if (watch.targetedAt !== undefined && seen > watch.targetedAt
     && seen <= (watch.targetedUntil ?? watch.targetedAt + STOPPED_HOLD_MS)) {
+    // A supervisor killed outright writes no exit code; one that names it and runs right away is what stopped it.
+    if (watch.end!.exitCode === undefined && watch.targetedSupervisor) return true
     // A kill behind other commands may never have run, and any shell can end by itself: unless the kill is known to
     // have signalled this shell, only a right-away kill's own signal counts.
     if (signal !== undefined && !sends(watch.targetSignals, signal)) return false
@@ -719,7 +724,7 @@ function descendsFrom(pid: number, ancestor: number, stat: (pid: number) => Proc
 }
 
 function post(notifier: BackgroundShellNotifier, watch: WatchedShell, stopped = false): void {
-  const end = watch.end!
+  const end: ShellEnd = stopped && watch.end!.state === "error" ? { ...watch.end!, state: "cancelled" } : watch.end!
   const session = state.sessions.get(watch.sessionID)
   const note: BackgroundShellNote = {
     sessionID: watch.sessionID,

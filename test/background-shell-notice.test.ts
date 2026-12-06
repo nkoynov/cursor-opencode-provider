@@ -765,6 +765,48 @@ describe("shells the agent stopped itself", () => {
     }
   })
 
+  test.skipIf(process.platform !== "linux")("a right-away kill of the supervisor itself is the agent's stop even though no exit code is left", async () => {
+    // [command, how the kill call ended, when the supervisor is gone, the agent's stop?]
+    for (const [shape, ended, goneAt, stopped] of [
+      ["kill -9 SUP 2>/dev/null || true", "ok", 2000, true],
+      ["kill -9 SUP; tail -n 5 server.log", "ok", 2000, true],
+      ["cd /w && kill -KILL -SUP || true", "ok", 2000, true],
+      ["kill -9 SUP", "ok", 2000, true],
+      ["kill -9 CHILD 2>/dev/null || true", "ok", 2000, false],
+      ["sleep 1; kill -9 SUP || true", "ok", 2000, false],
+      ["kill -9 SUP 2>/dev/null || true", "failed", 2000, false],
+      ["kill -9 SUP 2>/dev/null || true", "ok", 1100 + TARGETED_STOP_MS + 1000, false],
+      ["echo no kill here", "ok", 2000, false],
+    ] as const) {
+      notes.length = 0
+      resetBackgroundShellNotices({ manualPolling: true })
+      registerBackgroundShellNotifier(notifier)
+      // Stands in for the supervisor, with a payload of its own.
+      const supervisor = Bun.spawn(["/bin/sh", "-c", "sleep 30 & wait"])
+      children.push(supervisor)
+      let child: number | undefined
+      for (const deadline = Date.now() + 3000; child === undefined && Date.now() < deadline; Bun.sleepSync(20)) {
+        const pids = readFileSync(`/proc/${supervisor.pid}/task/${supervisor.pid}/children`, "utf8").trim()
+        if (pids) child = Number(pids.split(" ")[0])
+      }
+      const file = terminalFile(supervisor.pid)
+      watch(supervisor.pid, file)
+      const command = shape.replace("SUP", String(supervisor.pid)).replace("CHILD", String(child))
+      const id = `call_${shape}_${ended}_${goneAt}`
+      noteAgentShellCommand("ses_a", id, command, 1000)
+      noteAgentShellCommandEnded(id, 1100, ended === "ok" ? 0 : undefined, ended === "failed")
+      noteSessionExecution("ses_a", "succeeded")
+      supervisor.kill("SIGKILL")
+      await supervisor.exited
+      if (child !== undefined) process.kill(child, "SIGKILL")
+      pollBackgroundShells(goneAt)
+      pollBackgroundShells(goneAt + RUNNER_GONE_GRACE_MS)
+      expect({ shape, ended, goneAt, count: notes.length, resume: notes[0]?.resume, state: notes[0]?.metadata.state })
+        .toEqual({ shape, ended, goneAt, count: 1, resume: stopped ? false : undefined, state: stopped ? "cancelled" : "error" })
+      expect(notes[0]!.text).toContain(stopped ? "was stopped after" : "ended without reporting an exit code")
+    }
+  })
+
   test.skipIf(process.platform !== "linux")("each kill of a command counts for its own targets and signal", () => {
     // [command shape, each shell's exit, the command's exit, which shells are the agent's stop]
     for (const [shape, exitCode, commandExit, stopped] of [
@@ -1091,5 +1133,20 @@ describe("completion notes from supervised terminal records", () => {
     expect(note?.text).toContain(`state="error"`)
     expect(note?.text).toContain("ended without reporting an exit code")
     expect(note?.text).toContain("start")
+  }, 20_000)
+
+  test.skipIf(process.platform !== "linux")("a supervisor the agent kills by its pid is reported as stopped without starting a turn", async () => {
+    const command = "printf 'start\\n'; sleep 30"
+    const { terminal, outcome } = await run("cursor_note_killed_supervisor", {
+      command, workingDirectory: dir, timeoutMs: 0, timeoutBehavior: 0, backgroundSpawn: true,
+    }, { background_shell_spawn: true, command, working_directory: dir })
+    await Bun.sleep(300)
+    noteAgentShellCommand("ses_run", "call_kill_supervisor", `kill -9 ${outcome.pid} 2>/dev/null || true`)
+    process.kill(outcome.pid, "SIGKILL")
+    noteAgentShellCommandEnded("call_kill_supervisor", Date.now(), 0)
+    const note = await noteWithin(RUNNER_GONE_GRACE_MS + 6000)
+    expect(note?.text).toContain(`state="cancelled"`)
+    expect(note?.text).toContain(`Background shell ${terminal.shellId} was stopped after`)
+    expect(note?.resume).toBe(false)
   }, 20_000)
 })
