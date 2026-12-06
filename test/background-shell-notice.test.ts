@@ -615,6 +615,9 @@ describe("shells the agent stopped itself", () => {
     expect(parseKillCommand("pkill -fx node")?.names[0]).toMatchObject({ full: true, exact: true })
     expect(parseKillCommand("curl x; kill -9 1; kill 2")?.kills.map((entry) => [entry.signals, entry.rightAway, entry.last]))
       .toEqual([[[9], false, false], [[15], false, true]])
+    expect(parseKillCommand("curl x || kill 4242")?.kills.map((entry) => [entry.last, entry.orElse])).toEqual([[true, true]])
+    expect(parseKillCommand("curl x && kill 4242")?.kills.map((entry) => [entry.last, entry.orElse])).toEqual([[true, false]])
+    expect(parseKillCommand("curl x || true; kill 4242")?.kills.map((entry) => [entry.last, entry.orElse])).toEqual([[true, false]])
     expect(leading("test -f /tmp/x.pid && kill 4242")).toBe(false)
     expect(leading("true || kill 4242")).toBe(false)
     expect(leading("cd /w && kill 4242")).toBe(true)
@@ -743,6 +746,7 @@ describe("shells the agent stopped itself", () => {
       [`curl -s localhost:8000 -o page.html; kill ${payload()}`, 0, 0, true],
       [`curl -s localhost:8000 -o page.html; kill ${payload()}`, 0, 1, false],
       [`curl -s localhost:8000 -o page.html; kill ${payload()} || true`, 0, 0, false],
+      [`curl -sf localhost:8000/health || kill ${payload()}`, 143, 0, false],
       [`curl -f localhost:8000/crash && kill ${payload()}`, 134, 22, false],
       [`curl -f localhost:8000/crash && kill ${payload()}`, 139, 22, false],
       [`curl -s localhost:8000; kill ${payload()}`, 137, 0, false],
@@ -796,6 +800,13 @@ describe("shells the agent stopped itself", () => {
       ["kill -9 CHILD 2>/dev/null || true", "ok", 2000, false],
       ["kill -9 CHILD", "ok", 2000, false],
       ["kill -USR1 SUP || true", "ok", 2000, false],
+      ["kill -HUP SUP || true", "ok", 2000, false],
+      ["kill -QUIT SUP || true", "ok", 2000, false],
+      ["kill -INT SUP || true", "ok", 2000, true],
+      ["kill SUP 2>/dev/null || true", "ok", 2000, true],
+      ["curl -sf localhost:8000/health && kill -9 SUP", "ok", 2000, true],
+      ["curl -sf localhost:8000/health; kill -9 SUP", "ok", 2000, true],
+      ["curl -sf localhost:8000/health || kill -9 SUP", "ok", 2000, false],
       ["sleep 1; kill -9 SUP || true", "ok", 2000, false],
       ["kill -9 SUP 2>/dev/null || true", "failed", 2000, false],
       ["kill -9 SUP 2>/dev/null || true", "ok", 1100 + TARGETED_STOP_MS + 1000, false],

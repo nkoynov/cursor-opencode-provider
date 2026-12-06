@@ -203,12 +203,13 @@ export function noteAgentShellCommand(sessionID: string, executionID: string, co
     watch.targetSignals = [...new Set(counted.flatMap((entry) => entry.signals))]
     watch.targetedLater = rightAway.length === 0
     // The command's exit status is its last kill's, and that proves a signal reached this shell only when it is the
-    // kill's one target.
-    watch.targetedLastIsKill = matching.length === 1 && matching[0]!.last && matching[0]!.pids.length === 1 && matching[0]!.names.length === 0
+    // kill's one target; after `||` a 0 may be the command before it.
+    watch.targetedLastIsKill = matching.length === 1 && matching[0]!.last && !matching[0]!.orElse
+      && matching[0]!.pids.length === 1 && matching[0]!.names.length === 0
     watch.targetedByLast = matching.some((entry) => entry.last)
     watch.targetedVerified = false
-    // The supervisor wakes on USR1 and outlives it.
-    const stopsSupervisor = (entry: KillEntry) => entry.pids.includes(watch.pid) && !entry.signals.includes(SIGUSR1)
+    const stopsSupervisor = (entry: KillEntry) =>
+      entry.pids.includes(watch.pid) && entry.signals.length > 0 && entry.signals.every((signal) => SUPERVISOR_STOPS.has(signal))
     watch.targetedSupervisor = rightAway.some(stopsSupervisor) || (watch.targetedLastIsKill && stopsSupervisor(matching[0]!))
     trace(`background shell: shell=${watch.shellId} named by kill command execution=${executionID}${rightAway.length > 0 ? "" : " (later)"}`)
   }
@@ -431,8 +432,8 @@ const NAME_FLAGS: Record<"pkill" | "killall", { flags: string; long: string[]; w
 const PORTABLE_PATTERN = /^[\w./ :=@,+^$|*?()-]+$/
 
 export type KillName = { program: "pkill" | "killall"; pattern: string; full: boolean; exact: boolean; regex: boolean; ignoreCase: boolean }
-/** One simple kill command: what it targets and sends, whether it runs right away, and whether it ends the command. */
-export type KillEntry = { pids: number[]; names: KillName[]; signals: number[]; unresolved: boolean; rightAway: boolean; last: boolean }
+/** One simple kill command: what it targets and sends, whether it runs right away, ends the command, or follows `||`. */
+export type KillEntry = { pids: number[]; names: KillName[]; signals: number[]; unresolved: boolean; rightAway: boolean; last: boolean; orElse: boolean }
 
 export type ParsedKill = {
   kills: KillEntry[]
@@ -486,7 +487,9 @@ const SIGNAL_NUMBERS: Record<string, number> = {
 }
 const SIGTERM = 15
 const SIGKILL = 9
-const SIGUSR1 = 10
+const SIGINT = 2
+// The supervisor starts with HUP and QUIT ignored and wakes on USR1; these signals end it.
+const SUPERVISOR_STOPS = new Set([SIGINT, SIGKILL, SIGTERM])
 // Deaths a process brings on itself; a kill sends one of these only when it names it.
 const CRASH_SIGNALS = new Set([4, 5, 6, 7, 8, 11, 24, 25, 31])
 // Signals that stop or notify a process without ending it.
@@ -534,11 +537,13 @@ export function parseKillCommand(command: string): ParsedKill | undefined {
   let found = false
   let quickSoFar = true
   let previous: string | undefined
+  let orElse = false
   const realTime = { now: false, later: false }
   for (const segment of shellSegments(command)) {
     if (segment[0]?.operator) {
       // What follows `&&` runs only if the command before it succeeded, and what follows `||` only if it failed.
       if (segment[0].text === "||" || !ALWAYS_SUCCEED.has(previous ?? "")) quickSoFar = false
+      orElse = segment[0].text === "||"
       continue
     }
     const run = commandWords(segment)
@@ -549,7 +554,7 @@ export function parseKillCommand(command: string): ParsedKill | undefined {
     if (isKill) {
       if (!found) parsed.leading = quickSoFar
       found = true
-      parsed.kills.push({ pids: kill.pids, names: kill.names, signals: kill.signals, unresolved: kill.unresolved, rightAway: quickSoFar, last: false })
+      parsed.kills.push({ pids: kill.pids, names: kill.names, signals: kill.signals, unresolved: kill.unresolved, rightAway: quickSoFar, last: false, orElse })
       if (quickSoFar) {
         parsed.pids.push(...kill.pids)
         parsed.names.push(...kill.names)
@@ -569,6 +574,7 @@ export function parseKillCommand(command: string): ParsedKill | undefined {
       break
     }
     if (!run || !QUICK_PROGRAMS.has(run.program)) quickSoFar = false
+    orElse = false
   }
   if (realTime.now) parsed.signals = []
   if (realTime.later) parsed.laterSignals = []
