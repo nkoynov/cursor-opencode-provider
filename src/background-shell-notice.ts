@@ -207,7 +207,9 @@ export function noteAgentShellCommand(sessionID: string, executionID: string, co
     watch.targetedLastIsKill = matching.length === 1 && matching[0]!.last && matching[0]!.pids.length === 1 && matching[0]!.names.length === 0
     watch.targetedByLast = matching.some((entry) => entry.last)
     watch.targetedVerified = false
-    watch.targetedSupervisor = rightAway.some((entry) => entry.pids.includes(watch.pid))
+    // The supervisor wakes on USR1 and outlives it.
+    const stopsSupervisor = (entry: KillEntry) => entry.pids.includes(watch.pid) && !entry.signals.includes(SIGUSR1)
+    watch.targetedSupervisor = rightAway.some(stopsSupervisor) || (watch.targetedLastIsKill && stopsSupervisor(matching[0]!))
     trace(`background shell: shell=${watch.shellId} named by kill command execution=${executionID}${rightAway.length > 0 ? "" : " (later)"}`)
   }
   // A target that can't be resolved (`pkill "$NAME"`, `fuser -k PORT/tcp`, `xargs kill`) falls back to timing, but only
@@ -312,8 +314,8 @@ function stoppedByAgent(watch: WatchedShell): boolean {
   if (signal !== undefined && CRASH_SIGNALS.has(signal)) return false
   if (watch.targetedAt !== undefined && seen > watch.targetedAt
     && seen <= (watch.targetedUntil ?? watch.targetedAt + STOPPED_HOLD_MS)) {
-    // A supervisor killed outright writes no exit code; one that names it and runs right away is what stopped it.
-    if (watch.end!.exitCode === undefined && watch.targetedSupervisor) return true
+    // Only the supervisor's own death leaves no exit code, so only a kill of the supervisor itself can explain it.
+    if (watch.end!.exitCode === undefined) return watch.targetedSupervisor === true && (!watch.targetedLater || watch.targetedVerified === true)
     // A kill behind other commands may never have run, and any shell can end by itself: unless the kill is known to
     // have signalled this shell, only a right-away kill's own signal counts.
     if (signal !== undefined && !sends(watch.targetSignals, signal)) return false
@@ -484,6 +486,7 @@ const SIGNAL_NUMBERS: Record<string, number> = {
 }
 const SIGTERM = 15
 const SIGKILL = 9
+const SIGUSR1 = 10
 // Deaths a process brings on itself; a kill sends one of these only when it names it.
 const CRASH_SIGNALS = new Set([4, 5, 6, 7, 8, 11, 24, 25, 31])
 // Signals that stop or notify a process without ending it.

@@ -765,14 +765,37 @@ describe("shells the agent stopped itself", () => {
     }
   })
 
-  test.skipIf(process.platform !== "linux")("a right-away kill of the supervisor itself is the agent's stop even though no exit code is left", async () => {
+  // Stands in for a supervisor, with a payload of its own.
+  function supervisorWithChild(): { supervisor: ReturnType<typeof Bun.spawn>; child: number } {
+    const supervisor = Bun.spawn(["/bin/sh", "-c", "sleep 30 & wait"])
+    children.push(supervisor)
+    let child: number | undefined
+    for (const deadline = Date.now() + 3000; child === undefined && Date.now() < deadline; Bun.sleepSync(20)) {
+      const pids = readFileSync(`/proc/${supervisor.pid}/task/${supervisor.pid}/children`, "utf8").trim()
+      if (pids) child = Number(pids.split(" ")[0])
+    }
+    expect(child).toBeDefined()
+    return { supervisor, child: child! }
+  }
+
+  async function killSupervisor({ supervisor, child }: { supervisor: ReturnType<typeof Bun.spawn>; child: number }) {
+    supervisor.kill("SIGKILL")
+    await supervisor.exited
+    try { process.kill(child, "SIGKILL") } catch { /* already gone */ }
+  }
+
+  test.skipIf(process.platform !== "linux")("a kill of the supervisor itself is the agent's stop even though no exit code is left", async () => {
     // [command, how the kill call ended, when the supervisor is gone, the agent's stop?]
     for (const [shape, ended, goneAt, stopped] of [
       ["kill -9 SUP 2>/dev/null || true", "ok", 2000, true],
       ["kill -9 SUP; tail -n 5 server.log", "ok", 2000, true],
       ["cd /w && kill -KILL -SUP || true", "ok", 2000, true],
       ["kill -9 SUP", "ok", 2000, true],
+      ["sleep 1; kill -9 SUP", "ok", 2000, true],
+      ["sleep 1; kill -9 SUP", "unknown", 2000, false],
       ["kill -9 CHILD 2>/dev/null || true", "ok", 2000, false],
+      ["kill -9 CHILD", "ok", 2000, false],
+      ["kill -USR1 SUP || true", "ok", 2000, false],
       ["sleep 1; kill -9 SUP || true", "ok", 2000, false],
       ["kill -9 SUP 2>/dev/null || true", "failed", 2000, false],
       ["kill -9 SUP 2>/dev/null || true", "ok", 1100 + TARGETED_STOP_MS + 1000, false],
@@ -781,30 +804,53 @@ describe("shells the agent stopped itself", () => {
       notes.length = 0
       resetBackgroundShellNotices({ manualPolling: true })
       registerBackgroundShellNotifier(notifier)
-      // Stands in for the supervisor, with a payload of its own.
-      const supervisor = Bun.spawn(["/bin/sh", "-c", "sleep 30 & wait"])
-      children.push(supervisor)
-      let child: number | undefined
-      for (const deadline = Date.now() + 3000; child === undefined && Date.now() < deadline; Bun.sleepSync(20)) {
-        const pids = readFileSync(`/proc/${supervisor.pid}/task/${supervisor.pid}/children`, "utf8").trim()
-        if (pids) child = Number(pids.split(" ")[0])
-      }
-      const file = terminalFile(supervisor.pid)
-      watch(supervisor.pid, file)
-      const command = shape.replace("SUP", String(supervisor.pid)).replace("CHILD", String(child))
+      const shell = supervisorWithChild()
+      const file = terminalFile(shell.supervisor.pid)
+      watch(shell.supervisor.pid, file)
+      const command = shape.replace("SUP", String(shell.supervisor.pid)).replace("CHILD", String(shell.child))
       const id = `call_${shape}_${ended}_${goneAt}`
       noteAgentShellCommand("ses_a", id, command, 1000)
       noteAgentShellCommandEnded(id, 1100, ended === "ok" ? 0 : undefined, ended === "failed")
       noteSessionExecution("ses_a", "succeeded")
-      supervisor.kill("SIGKILL")
-      await supervisor.exited
-      if (child !== undefined) process.kill(child, "SIGKILL")
+      await killSupervisor(shell)
       pollBackgroundShells(goneAt)
       pollBackgroundShells(goneAt + RUNNER_GONE_GRACE_MS)
       expect({ shape, ended, goneAt, count: notes.length, resume: notes[0]?.resume, state: notes[0]?.metadata.state })
         .toEqual({ shape, ended, goneAt, count: 1, resume: stopped ? false : undefined, state: stopped ? "cancelled" : "error" })
       expect(notes[0]!.text).toContain(stopped ? "was stopped after" : "ended without reporting an exit code")
     }
+  })
+
+  test.skipIf(process.platform !== "linux")("a supervisor that dies by itself next to one the agent killed is still reported", async () => {
+    const shells = [supervisorWithChild(), supervisorWithChild()]
+    const files = shells.map(({ supervisor }, i) => {
+      const file = terminalFile(supervisor.pid, {}, 5000 + i)
+      watchBackgroundShell({ sessionID: "ses_a", shellId: 5000 + i, pid: supervisor.pid, file, command: `server ${i}`, notifier, now: 0 })
+      return file
+    })
+    noteAgentShellCommand("ses_a", "call_kill", `kill -9 ${shells[0]!.supervisor.pid} 2>/dev/null || true`, 1000)
+    noteAgentShellCommandEnded("call_kill", 1100, 0)
+    noteSessionExecution("ses_a", "succeeded")
+    for (const shell of shells) await killSupervisor(shell)
+    pollBackgroundShells(2000)
+    pollBackgroundShells(2000 + RUNNER_GONE_GRACE_MS)
+    const seen = files.map((file) => notes.find((note) => note.metadata.file === file))
+    expect(seen.map((note) => [note?.metadata.state, note?.resume])).toEqual([["cancelled", false], ["error", undefined]])
+  })
+
+  test.skipIf(process.platform !== "linux")("a supervisor killed by a call that is still running waits for the call's end", async () => {
+    const shell = supervisorWithChild()
+    const file = terminalFile(shell.supervisor.pid)
+    watch(shell.supervisor.pid, file)
+    noteAgentShellCommand("ses_a", "call_kill", `kill -9 ${shell.supervisor.pid}; sleep 5`, 1000)
+    await killSupervisor(shell)
+    pollBackgroundShells(1500)
+    pollBackgroundShells(1500 + RUNNER_GONE_GRACE_MS)
+    expect(notes).toEqual([])
+    noteAgentShellCommandEnded("call_kill", 6000, 0)
+    noteSessionExecution("ses_a", "succeeded")
+    pollBackgroundShells(6500)
+    expect(notes.map((note) => [note.metadata.state, note.resume])).toEqual([["cancelled", false]])
   })
 
   test.skipIf(process.platform !== "linux")("each kill of a command counts for its own targets and signal", () => {
