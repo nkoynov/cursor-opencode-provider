@@ -306,6 +306,22 @@ describe("Cursor provider errors", () => {
     })))
   })
 
+  it("keeps a High Load refusal a 400 when the provider stops retrying it as unsafe or without progress", () => {
+    // ErrorDetails{error:ERROR_RESOURCE_EXHAUSTED, details{title:"High Load", detail, is_retryable:true}}, as Cursor sent it.
+    const value = "CCkSlwEKCUhpZ2ggTG9hZBKHAVRoZSBwcm92aWRlciBmb3IgQ2xhdWRlIE9wdXMgNS41IGlzIGN1cnJlbnRseSBleHBlcmllbmNpbmcgaXNzdWVzLiBQbGVhc2Ugc3dpdGNoIHRvIEF1dG8sIGFub3RoZXIgbW9kZWwsIG9yIHRyeSBhZ2FpbiBpbiBhIGZldyBtb21lbnRzLiABGAE"
+    const highLoad = connectFrameError(JSON.stringify({
+      error: { code: "resource_exhausted", details: [{ type: "aiserver.v1.ErrorDetails", value }] },
+    }))
+    expect(highLoad).toMatchObject({ code: "resource_exhausted", transient: true, retryable: true })
+    for (const failure of [retrySuppressedError(highLoad, "after visible output", 1, 3), noProgressResumeError(highLoad, 2)]) {
+      expect(hostFacingError(failure)).toMatchObject({
+        statusCode: 400,
+        isRetryable: false,
+        responseHeaders: { "x-should-retry": "false" },
+      })
+    }
+  })
+
   it("lets the host retry a turn that only showed output, as Cursor CLI resends the action", () => {
     const cause = new CursorTransportError("Cursor Run transport interrupted", {
       transient: true,
