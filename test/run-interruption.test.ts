@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { describe, expect, it, setSystemTime } from "bun:test"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import {
   checkpointBlobGraphConcern,
@@ -12,6 +12,7 @@ import {
   snapshotMirroredTodosBySession,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { CursorRunInterruptedError } from "../src/transport/connect.js"
 import { CursorAuthError, CursorLocalCancellationError, CursorRetryExhaustedError, CursorServerError, CursorTransportError, hostFacingError } from "../src/errors.js"
@@ -581,6 +582,66 @@ describe("interrupted Cursor Run handling", () => {
       expect(finalSession.sessionId).toBe("back-online")
     } finally {
       setOfflineClockForTests(undefined)
+    }
+  })
+
+  const noFrames = () => new CursorTransportError("Cursor Run sent no frames for 30000ms", {
+    transient: true,
+    replaySafe: true,
+    code: "CURSOR_SEMANTIC_IDLE_TIMEOUT",
+  })
+
+  it("retries a stall more than 180 s after an earlier one when a step came in between", async () => {
+    const retryBudget = newRetryBudget()
+    const tools = [{ name: "bash", description: "Run shell command" }]
+    const stepped = fakeSession("stepped", [
+      serverFrame({ interaction_update: { tool_requests_listed: { call_count: 1 } } }),
+      serverFrame({ exec_server_message: { id: 1, shell_stream_args: { command: "echo test", tool_call_id: "call-1" } } }),
+    ])
+    stepped.toolCatalog = tools
+    stepped.toolDescriptors = toolsToDescriptors(tools, "opencode")
+    const parts: any[] = []
+    try {
+      expect(await pumpWithRecovery({
+        initialSession: droppedBy("first-stall", noFrames),
+        controller: controller(parts),
+        retryPolicy: { baseDelayMs: 1, maxDelayMs: 1 },
+        retryBudget,
+        recover: async () => stepped,
+      })).toBe(stepped)
+      expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1)
+      setSystemTime(new Date(Date.now() + 181_000))
+      const finalSession = await pumpWithRecovery({
+        initialSession: droppedBy("second-stall", noFrames),
+        controller: controller([]),
+        retryPolicy: { baseDelayMs: 1, maxDelayMs: 1 },
+        retryBudget,
+        recover: async () => fakeSession("recovered", [turnEnded()]),
+      })
+      expect(finalSession.sessionId).toBe("recovered")
+    } finally {
+      setSystemTime()
+      sessionManager.close(stepped)
+    }
+  })
+
+  it("still ends the turn at a stall 180 s after an earlier one with no step in between", async () => {
+    let opens = 0
+    try {
+      await expect(pumpWithRecovery({
+        initialSession: droppedBy("first-stall", noFrames),
+        controller: controller([]),
+        retryPolicy: { baseDelayMs: 1, maxDelayMs: 1 },
+        retryBudget: newRetryBudget(),
+        recover: async () => {
+          opens++
+          setSystemTime(new Date(Date.now() + 181_000))
+          return droppedBy("second-stall", noFrames)
+        },
+      })).rejects.toThrow("Cursor Run failed after 2 attempts: Cursor Run sent no frames for 30000ms")
+      expect(opens).toBe(1)
+    } finally {
+      setSystemTime()
     }
   })
 
