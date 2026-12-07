@@ -32,6 +32,17 @@ const POLICY_BLOCK = "CA0SlgEKHFJlcXVlc3QgYmxvY2tlZCBieSBBbnRocm9waWMSXVdlIGFyZS
 // ErrorDetails{error:ERROR_UNAUTHORIZED, details{title:"Unauthorized request.", detail:"The provider refused to serve
 // this request based on the content", is_retryable:false, analytics{action_required:"login"}}, is_expected:true}, as Cursor sent it.
 const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXIgcmVmdXNlZCB0byBzZXJ2ZSB0aGlzIHJlcXVlc3QgYmFzZWQgb24gdGhlIGNvbnRlbnQgAFIHCgVsb2dpbhgB"
+// ErrorDetails{error:ERROR_PROVIDER_ERROR, details{title:"Provider Error", detail, is_retryable:false,
+// additional_info{providerStatusCode:"400"}}, is_expected:true}, as Cursor sent it with code resource_exhausted.
+const PROVIDER_ERROR = "CDkSnQEKDlByb3ZpZGVyIEVycm9yEm5XZSdyZSBoYXZpbmcgdHJvdWJsZSBjb25uZWN0aW5nIHRvIHRoZSBtb2RlbCBwcm92aWRlci4gVGhpcyBtaWdodCBiZSB0ZW1wb3JhcnkgLSBwbGVhc2UgdHJ5IGFnYWluIGluIGEgbW9tZW50LiAAOhkKEnByb3ZpZGVyU3RhdHVzQ29kZRIDNDAwGAE"
+// ErrorDetails{error:ERROR_RESOURCE_EXHAUSTED, details{title:"High Load", detail, is_retryable:true}, is_expected:true},
+// as Cursor sent it with code resource_exhausted.
+const HIGH_LOAD = "CCkSlwEKCUhpZ2ggTG9hZBKHAVRoZSBwcm92aWRlciBmb3IgQ2xhdWRlIE9wdXMgNS41IGlzIGN1cnJlbnRseSBleHBlcmllbmNpbmcgaXNzdWVzLiBQbGVhc2Ugc3dpdGNoIHRvIEF1dG8sIGFub3RoZXIgbW9kZWwsIG9yIHRyeSBhZ2FpbiBpbiBhIGZldyBtb21lbnRzLiABGAE"
+/** ErrorDetails{error, details{title, is_retryable}}. */
+function errorDetails(error: number, title: string, retryable: boolean): string {
+  const inner = [0x0a, title.length, ...Buffer.from(title), 0x20, retryable ? 1 : 0]
+  return Buffer.from([0x08, error, 0x12, inner.length, ...inner]).toString("base64")
+}
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -118,13 +129,16 @@ afterEach(() => {
   scripted = undefined
 })
 
-async function streamError(sessionKey: string): Promise<unknown> {
+async function streamError(
+  sessionKey: string,
+  retry: { maxAttempts?: number; baseDelayMs: number; maxDelayMs: number } = { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+): Promise<unknown> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-run-error-"))
   cacheHttp2SessionForTests(ORIGIN, client)
   try {
     const model = createCursor({
       name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
-      retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+      retry,
     })
       .languageModel("composer-2.5")
     const { stream } = await model.doStream({
@@ -1159,6 +1173,34 @@ describe("Run errors as the host sees them", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  }, 30_000)
+
+  // OpenCode 2 reads a 429 as `provider.rate-limit`, which T3 titles "Usage limit reached".
+  it.each([
+    ["a model provider error", PROVIDER_ERROR, 1],
+    ["High Load after the Run retries", HIGH_LOAD, 4],
+  ])("reports %s sent as resource_exhausted as a 400, not a rate limit", async (_, value, expectedRuns) => {
+    trailer = { error: { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails", value }] } }
+    const error = await streamError(`ses_not_a_limit_${expectedRuns}`, { baseDelayMs: 1, maxDelayMs: 1 })
+
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect({ status: (error as APICallError).statusCode, runs }).toEqual({ status: 400, runs: expectedRuns })
+    expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect((error as APICallError).cause).toMatchObject({ code: "resource_exhausted" })
+  }, 30_000)
+
+  it.each([
+    ["a usage limit", 10, false, 1],
+    ["a rate limit", 50, false, 1],
+    ["an API-key rate limit after the Run retries", 34, true, 4],
+  ])("keeps %s sent as resource_exhausted a 429", async (_, cursorError, retryable, expectedRuns) => {
+    const value = errorDetails(cursorError, "Limit", retryable)
+    trailer = { error: { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails", value }] } }
+    const error = await streamError(`ses_limit_${cursorError}`, { baseDelayMs: 1, maxDelayMs: 1 })
+
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect({ status: (error as APICallError).statusCode, runs }).toEqual({ status: 429, runs: expectedRuns })
+    expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
   }, 30_000)
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {
