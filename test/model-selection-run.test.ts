@@ -217,6 +217,57 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
 })
 
 for (const host of ["classic", "modern"] as const) {
+  it(`sends a pick the ${host} catalog published before Cursor added a parameter to the model`, async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-stale-pick-run-"))
+    const efforts = { Low: "low", Medium: "medium", High: "high", "Extra High": "xhigh" }
+    const neon = (contexts: Array<string | undefined>) => mapAvailableModelsResponse({ models: [{
+      name: "gemini-4-neon",
+      client_display_name: "Gemini 4 Neon",
+      supports_max_mode: true,
+      variants: contexts.flatMap((context) => Object.entries(efforts).map(([label, effort]) => ({
+        display_name: `Gemini 4 Neon ${context === "1m" ? "1M " : ""}${label}`,
+        parameter_values: [...(context ? [{ id: "context", value: context }] : []), { id: "reasoning_effort", value: effort }],
+        is_default_non_max_config: context !== "1m" && effort === "high",
+        is_default_max_config: context === "1m" && effort === "high",
+        ...(context === "1m" ? { is_max_mode: true } : {}),
+      }))),
+    }] })
+    try {
+      const old = neon([undefined])
+      const classic = modelsToConfig(old)["gemini-4-neon"]
+      const modern = modelsToCatalogModelMap(old)["gemini-4-neon"]!
+      const settings = host === "classic"
+        ? classic.variants["Extra High"]
+        : modern.variants.find((variant) => variant.id === "Extra High")?.settings
+      expect(settings?.[CURSOR_VARIANT_PARAMETERS_KEY]).toEqual([{ id: "reasoning_effort", value: "xhigh" }])
+      // Another process refreshed the shared cache after Cursor added `context`.
+      await writeCache(directory, { models: neon(["300k", "1m"]), fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+      cacheHttp2SessionForTests(origin, client)
+      const model = createCursor({ name: "cursor", accessToken: "example-token", cacheDir: directory, agentBaseURL: origin })
+        .languageModel(host === "classic" ? "gemini-4-neon" : modern.modelID)
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
+      })
+      const reader = stream.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        expect(value.type).not.toBe("error")
+      }
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.requested_model).toMatchObject({
+        model_id: "gemini-4-neon",
+        max_mode: false,
+        parameters: [{ id: "context", value: "300k" }, { id: "reasoning_effort", value: "xhigh" }],
+      })
+    } finally {
+      await settleRunSavesForTests()
+      sessionManager.dispose()
+      await fs.rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it.each(["__proto__", "constructor", "toString"])(`sends an escaped model and variant from the ${host} catalog (%s)`, async (wireId) => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-escaped-model-run-"))
     const parameters = [{ id: "effort", value: "high" }]
