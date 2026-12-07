@@ -1615,7 +1615,10 @@ export async function summarizeForHostCompaction(input: {
     // (a restart, a lost Run, a host Stop): the checkpoint predates results the host has.
     const step = getTurnProvenance(sessionKey)
     const checkpointIncomplete = step?.conversationId === liveId && (step.checkpointIncomplete || step.unsavedResults)
-    const owesResults = !drainedHeldTurn && step?.conversationId === liveId && step.toolCallIds.length > 0 && !step.imported
+    // A summary made in place since that step holds its results.
+    const summarizedHere = answeredSummaryBySession.get(sessionKey)?.conversationId === liveId
+    const owesResults = !drainedHeldTurn && !summarizedHere && step?.conversationId === liveId && step.toolCallIds.length > 0
+      && !step.imported
     // Even a Run that reached turn_ended can leave the request uncheckpointed.
     // Use the same checkpoint identity as the ordinary turn's carry.
     const lostRequest = !historyReplaced
