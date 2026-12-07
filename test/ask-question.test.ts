@@ -153,6 +153,94 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
     ).toEqual({ question_id: "q1", selected_option_ids: ["opt_redis", "opt_memory"] })
   })
 
+  const commaQuestion: CursorAskQuestionItem = {
+    ...QUESTION,
+    options: [
+      { id: "opt_yes", label: "Yes, lower it (Recommended)" },
+      { id: "opt_leave", label: "Leave it as is" },
+    ],
+  }
+
+  it("maps an OpenCode 1.x label that contains a comma to its option id", () => {
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [commaQuestion], runAsync: false },
+      questionToolOutput([[commaQuestion.prompt, "Yes, lower it (Recommended)"]]),
+      false,
+    )).toEqual({ success: { answers: [{ question_id: "q1", selected_option_ids: ["opt_yes"] }] } })
+  })
+
+  it("maps an OpenCode 2 label that contains a comma to its option id", () => {
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [commaQuestion], runAsync: false },
+      JSON.stringify({ answers: [["Yes, lower it (Recommended)"]] }),
+      false,
+    )).toEqual({ success: { answers: [{ question_id: "q1", selected_option_ids: ["opt_yes"] }] } })
+  })
+
+  it("matches the longest label in an OpenCode 1.x multi-select answer", () => {
+    const question: CursorAskQuestionItem = {
+      ...QUESTION,
+      options: [
+        { id: "opt_yes", label: "Yes" },
+        { id: "opt_yes_push", label: "Yes, and push" },
+        { id: "opt_leave", label: "Leave it as is" },
+      ],
+      allowMultiple: true,
+    }
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [question], runAsync: false },
+      questionToolOutput([[question.prompt, "Yes, and push, Leave it as is, and tell me why"]]),
+      false,
+    )).toEqual({
+      success: {
+        answers: [{
+          question_id: "q1",
+          selected_option_ids: ["opt_yes_push", "opt_leave"],
+          freeform_text: "and tell me why",
+        }],
+      },
+    })
+  })
+
+  it("keeps OpenCode 2's separate multi-select choices apart", () => {
+    const question: CursorAskQuestionItem = {
+      ...QUESTION,
+      options: [
+        { id: "opt_front", label: "Frontend" },
+        { id: "opt_back", label: "Backend, API" },
+        { id: "opt_both", label: "Frontend, Backend" },
+      ],
+      allowMultiple: true,
+    }
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [question], runAsync: false },
+      JSON.stringify({ answers: [["Frontend", "Backend, API", "Docs, mostly"]] }),
+      false,
+    )).toEqual({
+      success: {
+        answers: [{
+          question_id: "q1",
+          selected_option_ids: ["opt_front", "opt_back"],
+          freeform_text: "Docs, mostly",
+        }],
+      },
+    })
+  })
+
+  it("keeps a single-select custom answer whole even when it starts with a label", () => {
+    const freeform = { success: { answers: [{ question_id: "q1", freeform_text: "Redis, but with a TTL" }] } }
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [QUESTION], runAsync: false },
+      questionToolOutput([[QUESTION.prompt, "Redis, but with a TTL"]]),
+      false,
+    )).toEqual(freeform)
+    expect(askQuestionResultFromToolOutput(
+      { title: "t", questions: [QUESTION], runAsync: false },
+      JSON.stringify({ answers: [["Redis, but with a TTL"]] }),
+      false,
+    )).toEqual(freeform)
+  })
+
   it("treats an unrecognised label as the user's freeform answer", () => {
     expect(answerForQuestion(QUESTION, "Postgres with a TTL")).toEqual({
       question_id: "q1",
@@ -162,7 +250,7 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
 
   it("substitutes the literal Other for an empty freeform choice, like the CLI", () => {
     expect(answerForQuestion(QUESTION, "   ")).toEqual({ question_id: "q1" })
-    expect(answerForQuestion(QUESTION, "Redis, Something bespoke")).toEqual({
+    expect(answerForQuestion({ ...QUESTION, allowMultiple: true }, "Redis, Something bespoke")).toEqual({
       question_id: "q1",
       selected_option_ids: ["opt_redis"],
       freeform_text: "Something bespoke",
@@ -199,7 +287,7 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
   })
 
   it("reads OpenCode 2 JSON answers positionally", () => {
-    expect(parseAnswerSegments([QUESTION], JSON.stringify({ answers: [["Redis"]] }))).toEqual(["Redis"])
+    expect(parseAnswerSegments([QUESTION], JSON.stringify({ answers: [["Redis"]] }))).toEqual([["Redis"]])
   })
 
   it("does not split a single answer on a quoted copy of its own question", () => {
