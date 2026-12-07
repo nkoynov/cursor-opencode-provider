@@ -380,6 +380,24 @@ describe("native compaction", () => {
     expect(next.action.user_message_action.user_message.text).toContain("Continue if you have next steps.")
   })
 
+  it("summarizes in place again right after a compaction that ended a held turn", async () => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ]
+    await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await compaction([carrier], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(runs.map((run) => run.request.action.summarize_action ? "summary" : "turn")).toEqual(["turn", "summary", "summary"])
+    expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
+  })
+
   it("cancels a pending exec without a result, saying the tool may have run", async () => {
     script = heldFirst()
     await read({ prompt: [user("Run make")], tools })
