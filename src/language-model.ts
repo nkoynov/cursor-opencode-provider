@@ -1359,8 +1359,19 @@ async function resolveCompactionTarget(
     maxMode: hintMaxMode,
     picked,
   })
+  traceWidenedPick(cursorModelId, picked, parameterValues)
   const maxMode = resolveVariantMaxMode(parameterValues, { picked, maxMode: hintMaxMode, model: modelInfo })
   return { agentBaseUrl, cursorModelId, parameterValues, maxMode }
+}
+
+function traceWidenedPick(
+  cursorModelId: string,
+  picked: ModelParameterValue[] | undefined,
+  parameterValues: ModelParameterValue[],
+): void {
+  if (picked && parameterValues.length !== picked.length) {
+    trace(`variant: stale pick for ${cursorModelId} widened ${JSON.stringify(picked)} → ${JSON.stringify(parameterValues)}`)
+  }
 }
 
 /**
@@ -3419,6 +3430,7 @@ async function startSession(
     maxMode: hintMaxMode,
     picked,
   })
+  traceWidenedPick(cursorModelId, picked, parameterValues)
   // An explicit pick owns the context tier; otherwise honor the maxMode hint.
   // OpenCode's variant paramMap does not include maxMode, so the cataloged
   // variant's isMaxMode marker decides it (1m tiers, Grok 4.7's 500k).

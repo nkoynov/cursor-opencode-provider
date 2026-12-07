@@ -414,6 +414,31 @@ export function findDefaultVariant(
         candidates.find((v) => isTwinOf(v, declared, ["fast", "context"])))
 }
 
+/**
+ * Cursor can add a parameter to a model (Gemini 4 Neon gained `context`) while
+ * a Location still publishes the older tuples. Such a pick keeps every value it
+ * names and takes its tier's non-Fast tuple, else the declared default, for the rest.
+ * Like an exact pick, it ignores the maxMode hint.
+ */
+function widenStalePick(
+  model: ModelInfo,
+  picked: ModelParameterValue[],
+  maxOnly: boolean,
+  isFast: (v: ModelVariant) => boolean,
+): ModelVariant | undefined {
+  const pickedIds = new Set(picked.map((parameter) => parameter.id))
+  if (pickedIds.size !== picked.length) return undefined
+  const containing = model.variants.filter((v) =>
+    picked.every((p) => v.parameterValues.some((q) => q.id === p.id && q.value === p.value)))
+  // Only a pick that names its context (`1m`, Grok's `500k`) may leave the base tier.
+  const maxMode = pickedIds.has("context") && !containing.some((v) => variantIsMaxMode(v) === maxOnly)
+    ? !maxOnly
+    : maxOnly
+  const candidates = containing.filter((v) =>
+    variantIsMaxMode(v) === maxMode && (pickedIds.has("fast") || !isFast(v)))
+  return candidates.length === 1 ? candidates[0] : findDefaultVariant(model, candidates, maxMode)
+}
+
 /** Send an advertised tuple verbatim; never rewrite one of its values. */
 function copyParameters(parameters: ModelParameterValue[]): ModelParameterValue[] {
   return parameters.map((parameter) => ({ ...parameter }))
@@ -596,6 +621,10 @@ export function resolveVariantParameters(
     const exact = model.variants.find((v) => sameParameterTuple(v.parameterValues, picked))
     if (exact) {
       return copyParameters(exact.parameterValues)
+    }
+    const widened = widenStalePick(model, picked, model.supportsNonMaxMode === false, isFast)
+    if (widened) {
+      return copyParameters(widened.parameterValues)
     }
     throw new CursorVariantSelectionError(
       `is stale for model ${JSON.stringify(model.id)}: its exact parameter tuple is unavailable`,
