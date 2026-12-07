@@ -888,6 +888,7 @@ export function connectFrameError(payload: string): CursorProviderError {
       retryable,
       replaySafe: true,
       code,
+      cursorError: cursorDetails?.error || undefined,
       retryAfterMs: retryAfterMs === undefined
         ? undefined
         : Math.min(MAX_RETRY_DELAY_MS, retryAfterMs),

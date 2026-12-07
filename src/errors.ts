@@ -13,6 +13,8 @@ export type CursorErrorDiagnostics = {
   rstCode?: number
   code?: string
   retryAfterMs?: number
+  /** Cursor's `ErrorDetails.error` enum, when its details name one. */
+  cursorError?: number
 }
 
 export type CursorProviderErrorOptions = CursorErrorDiagnostics & {
@@ -40,6 +42,7 @@ export class CursorProviderError extends Error {
   readonly rstCode?: number
   readonly code?: string
   readonly retryAfterMs?: number
+  readonly cursorError?: number
   /** Cursor's classified verdict, or false once provider retries must stop. */
   readonly retryable?: boolean
   /**
@@ -67,6 +70,7 @@ export class CursorProviderError extends Error {
     this.rstCode = options.rstCode
     this.code = options.code
     this.retryAfterMs = options.retryAfterMs
+    this.cursorError = options.cursorError
     this.retryable = options.retryable
     this.hostRetryable = options.hostRetryable
   }
@@ -95,6 +99,17 @@ const CONNECT_CODE_HTTP_STATUS: Readonly<Record<string, number>> = {
 /** Status for a final failure whose Connect code maps to 5xx (internal, unknown, …). */
 const NON_RETRYABLE_SERVER_STATUS = 400
 
+// `ErrorDetails.Error` values that are a limit on the account or key: the rate limits
+// (FREE/PRO_USER_RATE_LIMIT_EXCEEDED, OPENAI_RATE_LIMIT_EXCEEDED, GENERIC_RATE_LIMIT_EXCEEDED,
+// GPT_4_VISION_PREVIEW_RATE_LIMIT, API_KEY_RATE_LIMIT, RATE_LIMITED(_CHANGEABLE)), usage and plan
+// limits (FREE/PRO_USER_USAGE_LIMIT, PRO_USER_ONLY, USAGE_PRICING_REQUIRED(_CHANGEABLE), SLOW_POOL,
+// FREE_TIER_UPGRADE_REQUIRED, RUN_LIMIT_REACHED), and CUSTOM_MESSAGE and CUSTOM, whose text may be one.
+const CURSOR_LIMIT_ERRORS = new Set([
+  7, 8, 14, 22, 28, 34, 50, 51,
+  9, 10, 23, 44, 45, 63, 67, 68,
+  29, 52,
+])
+
 /**
  * The error the host receives. Like Cursor CLI, a request Cursor declared not
  * retryable (see `cursorCliRetryable`), a spent/unsafe provider retry, or an
@@ -105,7 +120,10 @@ const NON_RETRYABLE_SERVER_STATUS = 400
  * ignores both and retries any status >= 500 or a message matching its retry
  * patterns, so the status is the Connect code's HTTP status capped below 500
  * (Cursor CLI decides from the verdict, never the code) and the message is
- * sanitized. The original code stays on `cause`.
+ * sanitized. The original code stays on `cause`. Hosts read a 429 as a rate
+ * limit (OpenCode 2 `provider.rate-limit`), so a `resource_exhausted` failure
+ * whose `ErrorDetails` name something else, such as High Load or a model
+ * provider error, gets the 400 of other final server errors.
  *
  * A `hostRetryable` failure is the opposite: Cursor CLI would send the same
  * action again, but output the host already shows stops the provider from
@@ -134,7 +152,8 @@ export function hostFacingError(error: unknown): Error {
     ? CONNECT_CODE_HTTP_STATUS[error.code]!
     : CONNECT_CODE_HTTP_STATUS.unknown!
   const refused = error instanceof CursorContentRefusalError
-  const status = auth ? (error.statusCode === 403 ? 403 : 401) : refused ? 400 : connectStatus
+  const notALimit = connectStatus === 429 && error.cursorError !== undefined && !CURSOR_LIMIT_ERRORS.has(error.cursorError)
+  const status = auth ? (error.statusCode === 403 ? 403 : 401) : refused ? 400 : notALimit ? NON_RETRYABLE_SERVER_STATUS : connectStatus
   return new APICallError({
     message: sanitizeHostTerminalMessage(error.message),
     url: "cursor://agent.v1.AgentService/Run",
@@ -313,6 +332,7 @@ export class CursorRetryExhaustedError extends CursorProviderError {
         rstCode: last.rstCode,
         code: last.code,
         retryAfterMs: last.retryAfterMs,
+        cursorError: last.cursorError,
         cause: last,
       },
     )
@@ -507,6 +527,7 @@ export function noProgressResumeError(cause: CursorProviderError, resumes: numbe
       replaySafe: false,
       retryable: false,
       code: cause.code,
+      cursorError: cause.cursorError,
       cause,
     },
   )
@@ -533,6 +554,7 @@ export function retrySuppressedError(
       rstCode: cause.rstCode,
       code: cause.code,
       retryAfterMs: cause.retryAfterMs,
+      cursorError: cause.cursorError,
       cause,
     },
   )
