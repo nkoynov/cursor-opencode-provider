@@ -3,7 +3,7 @@
  * → bidiRunStream → pump, against a local HTTP/2 server that plays Cursor's
  * Run endpoint. No network access.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -1184,6 +1184,53 @@ describe("host notes through a full provider Run", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it("keeps a background notice unreported when its step's tool result never reaches the held Run", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-undelivered-step-notice-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const deliver = spyOn(sessionManager, "deliverClaim")
+    try {
+      const sessionKey = "ses_undelivered_step_notice"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const tools: LanguageModelV3CallOptions["tools"] = [{
+        type: "function", name: "shell", description: "Run a native shell command",
+        inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      }]
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        if (runs.length > 1) { endTurn(run, "Ready."); return }
+        const struct = readAllFields(encodeJsonAsValue({ command: "make" })).find((field) => field.fn === 5)!.bytes!
+        run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-shell", args: readAllFields(struct).map((field) => field.bytes!) } } })
+      }
+      const prompt: Prompt = [{ role: "user", content: [{ type: "text", text: "Build it." }] }]
+      const call = (await collect(model, prompt, sessionKey, tools)).find((part) => part.type === "tool-call")
+      if (call?.type !== "tool-call") throw new Error("Expected a shell call")
+      trackNativeShellNotice({ sessionKey, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+      const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+      const step: Prompt = [
+        ...prompt,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "shell", input: JSON.parse(call.input) }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "shell", output: { type: "text", value: "built" } }] },
+        { role: "user", content: [{ type: "text", text: notice }] },
+      ]
+      // What a stream reset while the result's frames drain leaves behind.
+      deliver.mockImplementationOnce(async (claim) => {
+        sessionManager.close(claim.session, "ambiguous-partial-write")
+        return { kind: "terminal", reason: "ambiguous-partial-write", framesWritten: 1 }
+      })
+      expect(String(await collect(model, step, sessionKey, tools).catch((error: unknown) => error))).toContain("automatic retry unsafe")
+      expect(runs).toHaveLength(1)
+      expect(listShellCompletionsForTests(sessionKey)).toMatchObject([{ hostShellId: "sh_bg9", phase: "watching" }])
+
+      await collect(model, [...step, { role: "user", content: [{ type: "text", text: "continue" }] }], sessionKey, tools)
+      const sent = runs.slice(1).map((run) => JSON.stringify(run.received)).join("\n")
+      expect(sent).toContain("BG-OUTPUT-9999")
+    } finally {
+      deliver.mockRestore()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("continues four pending background launches with completion notices without launching them again", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-background-notes-"))
