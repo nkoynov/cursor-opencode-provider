@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- OpenCode 2: the quiet wake for a background shell the session killed itself is saved, so after a restart it stays quiet and the shell's terminal record keeps its real exit instead of a "server stopped" note.
 - Parse OpenCode 2.x background-shell and `<background-result>` notices in linear time so malformed shell output or message text cannot stall the provider ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 - After an in-place `summarize_action`, chronological host instruction and agent updates are sent again on the next turn when they still differ from the frozen baseline. The summary replaces the checkpoint that held those updates; the context epoch now reopens its admitted source snapshot the same way host notes are deferred.
 - OpenCode 2: Cursor cancel-on-timeout shells stop at Cursor's deadline and report `timeout` instead of keeping the process running after the host moves it to the background with exit 0. A user-moved background shell is reported as backgrounded, not as a successful exit. OpenCode 1.x still kills cancel-on-timeout natively.

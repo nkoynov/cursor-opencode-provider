@@ -1172,20 +1172,25 @@ describe("host notes through a full provider Run", () => {
         endTurn(run, "Ready.")
       }
       const initial = [user("Start the server.")]
-      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
       const hostShellId = "sh_wake"
       const view = registerNativeBackgroundedShell({
         sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
       })!
       trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
       if (settle === "killed") beginShellKillCall("cursor_kill_1", sessionKey, "kill 4242")
       recordNativeShellExit(hostShellId, "exited", settle === "killed" ? undefined : 0)
       endShellKillCall("cursor_kill_1")
       if (settle === "seen") markShellCompletionSeen(sessionKey, view.shellId)
       const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nbye\n\nExit code: 143 (SIGTERM)\n</background-result>`
       const wake = [...initial, assistant("Ready."), user(notice)]
-      // The host may repeat the step; it must settle the same way.
+      // The host may repeat the step, a self-kill's also after a restart; it must settle the same way.
       for (let attempt = 0; attempt < (opensRun ? 1 : 2); attempt++) {
+        if (attempt > 0 && settle === "killed") {
+          await settleRunSavesForTests()
+          restartProcess()
+          resetNativeShellViews()
+        }
         const parts = await collect(model, wake, sessionKey)
         expect(textOf(parts)).toBe(opensRun ? "Ready." : "")
         expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
