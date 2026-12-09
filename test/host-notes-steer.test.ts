@@ -265,7 +265,7 @@ describe("host notes on the next user turn", () => {
     const separate = prepareUserTurnHostNotes({ ...base, prompt: [user("next")] as Prompt, turnText: "next" })
     expect(separate.reminders).toEqual([`<system_reminder>\n${NOTE_TEXT}\n</system_reminder>`])
 
-    carried.sent()
+    carried.sent({ closed: false } as CursorSession)
     expect(releaseHostNoteInjectionsForTests(sessionKey).undelivered).toEqual([])
   })
 })

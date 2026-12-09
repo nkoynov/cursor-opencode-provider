@@ -149,6 +149,59 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   payload those options. The payload shell rode in `CURSOR_SHELL_EXECUTABLE`,
   which every payload inherited; pass it and the options as wrapper arguments
   (`payloadShellLines`, `shell create adapter argv` in `test/shell-timeout.test.ts`).
+- **Native job identity and completion come from OpenCode.** Distinct shell
+  handles can share a numeric prefix, and a disappearing PID does not establish
+  exit status. Preserve the full handle across the session snapshot and project
+  the final status from host lifecycle events. Stop jobs through the native job
+  inventory. Test restart in managed server mode with a process-daemon handoff,
+  and verify that the same job produces a completion in the session. An
+  isolated run can still list and cancel jobs when the process daemon falls
+  back to local spawning. Keep its Unix socket inside a short private path
+  and require a daemon handoff ticket (`scripts/live-shell.py`).
+  Bind Stop to the first payload PID and keep later calls from reusing its
+  completion marker. Missing process arguments alone do not prove exit.
+  In a process-group fixture, release the payload after the group signal and
+  publish its proof by rename. Redirection opens the file before writing it.
+- **The host enforces the end of a hard deadline.** The wrapper only exits 124.
+  OpenCode 2.4.5's process daemon then signals the failed leader's group with
+  TERM and, 3 s later, KILL. Run outside that daemon, the payload survives.
+  Prove this with a payload that ignores TERM, on the native host, and keep
+  the payload in the host's group (`scripts/live-shell.py`).
+- **Notices are untrusted text; host fields are structured.** A fallback read
+  the output path from the notice, so a command that printed
+  `Output is streaming to: <path>` could pick a file the provider reads without
+  a host prompt. Take handle, PID and path only from the structured result;
+  use the text only to recognize a notice (`test/shell-timeout.test.ts`), and
+  only in a host message. A tool result yields a note only as the read tool's
+  `Instructions from:` block (`test/host-notes.test.ts`).
+- **Report a completion only where it is kept.** The filter marks a notice
+  reported and drops the host's later copies, so a Run that failed to open, or a
+  stopped replay, lost it. Store the notice in the same step and forget it once
+  the request is written (`test/host-notes.test.ts`, `test/host-notes-run.test.ts`).
+- **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
+  each completion. With the notice filtered out, the request held only `.` and
+  the model replied again. End the host step without a Run when every notice in
+  it is settled, but open one again when the host retries a turn whose Run
+  failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
+- **A dead server reports no exit.** A job that died with it stayed `running`.
+  Derive the end from the PID only for a restored view whose PID was alive here
+  at registration, check for PID reuse, and never store it as the host's final
+  state: a later host notice still wins (`jobLost`, `test/shell-native.test.ts`).
+- **The host shows raw wrapper output.** Private markers on native stdout reached
+  the notice and the record. Signal through a file beside the wrapper and the
+  exit code (`nativeDeadlineExpired`, `test/shell-timeout.test.ts`).
+- **Take host wording from the latest release.** Code and fixtures matched text
+  the host no longer prints, so tests passed while its `Exit code: N` line
+  reached Cursor as stdout. Replace the old form in both
+  (`test/opencode2-tool-results.test.ts`).
+- **Bound views by finished shells.** Evicting the oldest view hid a running
+  job's record from its own session. A view that keeps only part of a log must
+  say so on every page (`test/shell-native.test.ts`, `test/runtime-files.test.ts`).
+- **Scan notices linearly.** Adjacent whitespace and value matches backtracked
+  on shell output, and the `<background-result>` regex that replaced another
+  one rescanned the rest from every `>`. Use literal prefixes, line boundaries
+  and one search per end, and time a 1 MB unclosed input
+  (`test/shell-timeout.test.ts`, `test/host-notes.test.ts`).
 - **The launcher's process group belongs to the host.** OpenCode 2.3.0's daemon
   kept an exited command's group reserved and SIGKILLed it 25 commands later,
   taking a supervisor that still shared it (#191; 2.3.1 reaps at exit and
@@ -179,15 +232,21 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/host-history-rewrite.test.ts`, `test/run-error-host.test.ts`).
   Closing the held Run for that rebase dropped the host notes only it carried,
   and a restart lost them too, even without a rewrite: a late tool result
-  rebuilds from host history. Save a held Run's own notes in its in-progress
+  rebuilds from host history. Save the notes the checkpoint holds in every
   snapshot and deliver them only to a Run without that checkpoint. A warm
-  request must still own the restored notes: a missing-blob recovery can rebase
-  that same request without its checkpoint. Transfer ownership only after the
-  opening upload succeeds (`keeps restored request notes` in
-  `test/run-error-host.test.ts`). An
-  unacknowledged injection may be missing from the checkpoint, so it is
-  deferred; a compaction Run defers the restored notes too, or its snapshot
-  drops them. Decide
+  request must leave them recorded: a missing-blob recovery can rebase
+  that same request without its checkpoint (`keeps restored request notes` in
+  `test/run-error-host.test.ts`). A note no changed checkpoint followed, sent
+  with the request or injected, may be missing from it, so it is
+  deferred. A compaction moves the notes when it adopts its import, or
+  the snapshot drops them; deferring them when the import opened sent them twice
+  once it failed, because the old checkpoint still held them (#228). The same
+  holds for every note only a checkpoint has: an import's seed holds some until
+  the summary replaces it, and the others wait for the next turn. Handing the
+  record to each new Run lost it when that turn ended, so a later summary in
+  place had nothing to send: the record belongs to the checkpoint, not a Run.
+  Keep a repeated note's latest place, and never the provider's own edit-rule
+  reminder, or an old state comes back (#238, `checkpointHostNotesBySession`). Decide
   helper isolation before closing held Runs, or a helper takes the rebase.
   Keep consumed receipts as bounded tombstones: another copy can deliver the
   same event late (#131, `foreign compaction follow-ups`).
@@ -209,7 +268,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   before a no-Run dedup outcome (`test/early-steer.test.ts`).
 - **Dedup is scoped to the consumed host boundary.** Tool-result promotions and
   queued follow-ups also need that scope; otherwise a later identical request
-  disappears (`steerHostTurn`, `test/early-steer.test.ts`).
+  disappears (`steerHostTurn`, `test/early-steer.test.ts`). Identify the boundary
+  by role, text and tool call ids: hashing the whole message never matched in the
+  compaction hook, which lowers a failed tool's output differently from a model
+  request, so every compaction after a repeated steer failed (#232).
 - **Filter matched messages, not the whole range.** One attachment neighbor
   defeated dedup or lost media. Preserve unmatched message order, every part and
   exact image bytes (`test/early-steer.test.ts`).
@@ -238,4 +300,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the first resumed request, omit only the first
   matching checkpoint wrapper, and only after Cursor updates its checkpoint.
   A steer quoting the summary and a summary the checkpoint lacks must still
-  reach Cursor (`test/native-compaction.test.ts`).
+  reach Cursor (`test/native-compaction.test.ts`). A host history rewrite ends
+  the conversation the steers waited in: clear them when the turn consumes it,
+  not after its Run opens. A turn that then failed with 413 left receipts whose
+  copies no longer existed, and compaction refused to discard them (#232). Any
+  other reset keeps receipts and waiting notes until its Run opens: deleting
+  the old snapshot deleted them too, and a restart after a 413 lost them (#242,
+  `replaceSavedConversation`).

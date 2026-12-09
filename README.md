@@ -140,6 +140,8 @@ Max mode follows Cursor's variant markers (including `*-1m` and other max tiers)
 
 On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. See the [OpenCode 2.x guide](docs/opencode-2.md#compaction-with-another-provider).
 
+A history import follows the provider's Run retry policy. Its reply is discarded.
+
 ## Programmatic usage
 
 ```ts
@@ -156,7 +158,7 @@ const model = cursor.languageModel("composer-2.5")
 
 One credential source, first wins: `getAccessToken` (renewable), then `accessToken` (JWT as-is), then `apiKey` (`crsr_…` or `grok_…`, exchanged near expiry). Legacy `baseURL` aliases `agentBaseURL`. Without an explicit agent host, `GetServerConfig` resolves an HTTPS `*.cursor.sh` Run host once per process (in memory only).
 
-Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; 180 s stall window). Unlike Cursor CLI, a Run that owes the host nothing and sends only heartbeats for 15 minutes (`continuation.heartbeatOnlyIdleMs`) after its last other frame, delivered result, finished upload, or the block of a Cursor-side AwaitShell, ends with `CURSOR_HEARTBEAT_ONLY_TIMEOUT` and is retried like a server failure (at most 3 per turn); the debug log notes every 5 minutes of such silence.
+Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). On OpenCode 2.x, soft-background and spawn use the host shell tool with a synthetic AwaitShell view and filtered host completion notices; OpenCode 1.x keeps the classic supervisor fallback. Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; 180 s stall window). Unlike Cursor CLI, a Run that owes the host nothing and sends only heartbeats for 15 minutes (`continuation.heartbeatOnlyIdleMs`) after its last other frame, delivered result, finished upload, or the block of a Cursor-side AwaitShell, ends with `CURSOR_HEARTBEAT_ONLY_TIMEOUT` and is retried like a server failure (at most 3 per turn); the debug log notes every 5 minutes of such silence.
 
 ## Environment variables
 
@@ -233,6 +235,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 |---------|-------------|
 | Disconnects / sleep-wake | `CURSOR_PROVIDER_RECOVERY_DEBUG=1`; search `recovery:` by `hostSessionId` |
 | Auth / 401 mid-session | Browser sessions renew via `/oauth/token`; API keys re-exchange near JWT expiry. Sign in again if the session or key was rejected |
+| Content refusal that looks like auth | A model-provider content refusal can reuse Cursor's unauthenticated/login shape. It is reported as refused (OpenCode 2: content-filter), final, with no token renewal — do not re-authenticate for that message |
 | Local 2.x loads npm package | Rebuild, load the worktree plugin (not `node_modules`), unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, restart; or set `CURSOR_OPENCODE2_DEV_ENTRY` |
 | Silent HTTP 200 | Need `turn_ended` / trailers; enable `CURSOR_PROVIDER_DEBUG=1` |
 | Wire dumps | `CURSOR_PROVIDER_DEBUG=1` or `2`; optional `CURSOR_PROVIDER_DEBUG_FILE` |

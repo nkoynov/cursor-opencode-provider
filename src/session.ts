@@ -1,3 +1,4 @@
+import { releaseRunAwaitShellCalls } from "./shell-completion.js"
 import type { BidiStream, BidiTerminalEvent } from "./transport/connect.js"
 import { trace } from "./debug.js"
 import { releaseUnstartedTerminal } from "./terminal-runner.js"
@@ -23,7 +24,6 @@ import type {
 import type { CursorConversationTokenDetails } from "./protocol/token-details.js"
 import type { HostToolRun, ModelSwitch } from "./model-fallback.js"
 import type { ContextEpoch } from "./context/epoch.js"
-import type { HostNoteBatch } from "./protocol/host-notes.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
 import type { StepOrderState } from "./step-order.js"
 import type { OpenCodeModelCost } from "./pricing.js"
@@ -242,8 +242,6 @@ export type CursorSession = {
    * (Cursor resets them per stream) can't cross-deliver results.
    */
   sessionId: string
-  /** Host notes consumed by this Run's initial user action, retained for a rebase. */
-  userTurnHostNotes?: HostNoteBatch[]
   /**
    * Cursor conversation_id for this Run — used to store/echo
    * conversation_checkpoint_update (CLI parity).
@@ -566,7 +564,6 @@ type SettledToolTurn = {
 export type LostRun = {
   sessionId: string
   replaySafety?: ReplaySafetyState
-  userTurnHostNotes?: HostNoteBatch[]
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
   heldFrames: Frame[]
@@ -1176,6 +1173,7 @@ export class SessionManager {
   ): void {
     if (session.closed) return
     session.closed = true
+    releaseRunAwaitShellCalls(session.sessionId)
     session.closeError = error ?? session.closeError ?? null
     trace(`sessionManager.close: reason=${reason} pendingCount=${session.pending.size} blobs=${session.blobs.size}`)
     if (session.heartbeatCancel) session.heartbeatCancel()
@@ -1195,7 +1193,6 @@ export class SessionManager {
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
         replaySafety: session.replaySafety,
-        userTurnHostNotes: session.userTurnHostNotes,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },

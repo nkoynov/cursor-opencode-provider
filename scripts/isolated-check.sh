@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-compaction]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-compaction] [--live-shell]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -22,12 +22,19 @@
 # --live-compaction uses that same trust decision and this checkout's
 # scripts/live-compaction.sh. It runs only when the diff touches compaction
 # (src/compaction-run.ts, src/opencode2/compaction-hook.ts,
-# src/language-model.ts, src/plugin.ts, or src/plugin-opencode2.ts). A diff
-# that does not is skipped and does not receive the key. The context helper
+# src/language-model.ts, src/plugin.ts, src/plugin-opencode2.ts,
+# src/host-steer.ts, src/host-history-rewrite.ts, src/lost-request.ts, or
+# src/protocol/turn-provenance.ts). A diff that does not is skipped and does
+# not receive the key. The context helper
 # imports this checkout's catalog through scripts/lib → ../../src. That
 # graph includes installed packages. The archived subject is mounted at
 # /src, so the boundary also mounts this checkout's src and node_modules
 # beside the scripts. It does not execute the subject's TypeScript.
+#
+# This checkout's scripts/live-shell.py needs no flag. It runs with that same
+# trust decision whenever the diff touches a CHECK_SHELL_PATHS file, so the
+# trust variables alone pass the key to it. Without them the run reports that
+# the scenario is still needed. --live-shell runs it for any other diff.
 #
 # Exit 0 when install, build, typecheck, unit tests, and any contract failure
 # the pull request introduces all pass. A contract diagnostic that already
@@ -57,9 +64,51 @@ check_blocking=""
 isolate_home=""
 isolate_tmp=""
 isolate_contracts=""
+CHECK_CONTRACT_LABEL=""
 pr=""
 pr_slug=""
 origin_slug=""
+
+# Registered subject contract probes: "LABEL:RUNTIME:SCRIPT".
+# Each entry is copied into the isolated boundary, dispatched as a head/base
+# contract pair with CHECK_CONTRACT_LABEL set, and required to finish with
+# REVIEW_CONTRACT_COMPLETE=<LABEL>:(passed|failed).
+CHECK_CONTRACTS=(
+  "MODEL_CONTRACTS:bun:review-model-contracts.mjs"
+  "MODEL_CACHE_CONTRACTS:node:review-model-cache-contract.mjs"
+  "RETENTION_CONTRACTS:bun:review-retention-contracts.mjs"
+  "SUPERVISOR_CONTRACTS:bun:review-supervisor-contracts.mjs"
+  "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
+  "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
+)
+
+# The shell modules, every source file that imports one, and the parser of the
+# host's completion notices. A change here can break background shells.
+CHECK_SHELL_PATHS=(
+  src/shell-completion.ts
+  src/shell-native.ts
+  src/shell-timeout.ts
+  src/terminal-runner.ts
+  src/classic-tool-results.ts
+  src/language-model.ts
+  src/plugin-opencode2.ts
+  src/plugin.ts
+  src/protocol/conversation-state.ts
+  src/protocol/host-notes.ts
+  src/protocol/tools.ts
+  src/runtime-files.ts
+  src/session.ts
+)
+
+check_is_contract() {
+  local needle="$1" spec
+  for spec in "${CHECK_CONTRACTS[@]}"; do
+    if [[ "${spec%%:*}" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 check_cleanup() {
   cd "$ROOT" 2>/dev/null || true
@@ -90,7 +139,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-compaction]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-compaction] [--live-shell]" >&2
   exit 2
 }
 
@@ -137,9 +186,13 @@ check_begin_sandbox() {
 
 check_tool_path() {
   local tool dir path="/usr/bin:/bin"
-  for tool in bun git python3 node; do
-    if command -v "$tool" >/dev/null 2>&1; then
-      dir="$(dirname "$(command -v "$tool")")"
+  local -a names=(bun git python3 node)
+  if isolate_nix_layout; then
+    names+=("${isolate_system_tools[@]}")
+  fi
+  for tool in "${names[@]}"; do
+    if [[ -n "$(type -P "$tool")" ]]; then
+      dir="$(dirname "$(type -P "$tool")")"
       case ":${path}:" in
         *":${dir}:"*) ;;
         *) path="${path}:${dir}" ;;
@@ -255,15 +308,18 @@ check_supervise() {
 check_run_isolated() {
   if [[ -z "$isolate_contracts" ]]; then
     isolate_contracts="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-contracts.XXXXXX")"
-    cp "$ROOT/scripts/review-model-contracts.mjs" "$isolate_contracts/review-model-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-retention-contracts.mjs" "$isolate_contracts/review-retention-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-model-cache-contract.mjs" "$isolate_contracts/review-model-cache-contract.mjs" || return 2
-    cp "$ROOT/scripts/review-supervisor-contracts.mjs" "$isolate_contracts/review-supervisor-contracts.mjs" || return 2
-    cp "$ROOT/scripts/review-compaction-contracts.mjs" "$isolate_contracts/review-compaction-contracts.mjs" || return 2
+    mkdir -p "$isolate_contracts/scripts" "$isolate_contracts/test" || return 2
+    local spec script
+    for spec in "${CHECK_CONTRACTS[@]}"; do
+      script="${spec##*:}"
+      cp "$ROOT/scripts/$script" "$isolate_contracts/scripts/$script" || return 2
+    done
+    cp "$ROOT/test/node-tmpdir.mjs" "$isolate_contracts/test/node-tmpdir.mjs" || return 2
+    cp "$ROOT/scripts/sandbox-tmpdir-preload.ts" "$isolate_contracts/scripts/" || return 2
   fi
   check_supervise --src "${ISOLATE_SRC:-$PWD}" \
     --tool bun --tool node --tool git --tool python3 \
-    --ro-bind "$isolate_contracts:/opt/harness/scripts" -- "$@"
+    --ro-bind "$isolate_contracts:/opt/harness" -- "$@"
 }
 
 # Load the archived tree with this checkout's harness. Tests replace this.
@@ -298,6 +354,19 @@ check_run_live_compaction() {
     -- bash /opt/harness/scripts/live-compaction.sh
 }
 
+check_run_live_shell() {
+  local worktree="$1"
+  # On macOS the daemon's Unix socket needs a short path inside the sandbox.
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    -- python3 -B /opt/harness/scripts/live-shell.py
+}
+
 # 0 when the diff touches compaction, 1 when it does not, 2 when the base
 # cannot be read. Prints one LIVE_COMPACTION_DIFF line per touched path.
 check_compaction_touching() {
@@ -324,7 +393,7 @@ check_compaction_touching() {
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     case "$path" in
-      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts)
+      src/compaction-run.ts|src/opencode2/compaction-hook.ts|src/language-model.ts|src/plugin.ts|src/plugin-opencode2.ts|src/host-steer.ts|src/host-history-rewrite.ts|src/lost-request.ts|src/protocol/turn-provenance.ts)
         echo "LIVE_COMPACTION_DIFF=$path"
         found=1
         ;;
@@ -337,6 +406,28 @@ EOF
     return 1
   fi
   return 0
+}
+
+# 0 when the diff touches background shells, 1 when it does not, 2 when it
+# cannot be read. Prints one LIVE_SHELL_DIFF line per touched path. The
+# contract comparison already recorded the merge base.
+check_shell_touching() {
+  local head="$1" paths path
+  if [[ ! "$check_base_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    ! paths="$(git -C "$ROOT" diff --no-ext-diff --no-renames --name-only "$check_base_commit" "$head" -- \
+      "${CHECK_SHELL_PATHS[@]}")"; then
+    echo "LIVE_SHELL_DIFF=unavailable"
+    return 2
+  fi
+  if [[ -z "$paths" ]]; then
+    echo "LIVE_SHELL_DIFF=none"
+    return 1
+  fi
+  while IFS= read -r path; do
+    echo "LIVE_SHELL_DIFF=$path"
+  done <<EOF
+$paths
+EOF
 }
 
 check_note_blocking() {
@@ -405,7 +496,7 @@ check_prepare_base() {
     return 1
   fi
   set +e
-  CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated bun install --frozen-lockfile --ignore-scripts
+  CHECK_TREE=base CHECK_CONTRACT_LABEL="" ISOLATE_SRC="$base_tree" check_run_isolated bun install --frozen-lockfile --ignore-scripts
   code=$?
   set -e
   if [[ "$code" -ne 0 ]]; then
@@ -414,7 +505,7 @@ check_prepare_base() {
     return 1
   fi
   set +e
-  CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated bun run build
+  CHECK_TREE=base CHECK_CONTRACT_LABEL="" ISOLATE_SRC="$base_tree" check_run_isolated bun run build
   code=$?
   set -e
   if [[ "$code" -ne 0 ]]; then
@@ -440,7 +531,7 @@ check_write_signatures() {
       next
     }
     /^MODEL_CONTRACT_CASE=/ { print $0; next }
-    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
+    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
     /^RETENTION_CLEANUP=failed([[:space:]]|$)/ { print $0; next }
     /; count=/ {
       line = $0
@@ -528,7 +619,7 @@ check_contract_pair() {
   new_sigs="$compare_dir/${label}.new"
   old_sigs="$compare_dir/${label}.old"
   set +e
-  CHECK_TREE=head ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@" >"$head_log" 2>&1
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="$label" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@" >"$head_log" 2>&1
   head_code=$?
   set -e
   echo "${label}_HEAD_BEGIN"
@@ -542,7 +633,7 @@ check_contract_pair() {
   base_code=2
   if [[ "$base_ready" -eq 1 ]]; then
     set +e
-    CHECK_TREE=base ISOLATE_SRC="$base_tree" check_run_isolated "$@" >"$base_log" 2>&1
+    CHECK_TREE=base CHECK_CONTRACT_LABEL="$label" ISOLATE_SRC="$base_tree" check_run_isolated "$@" >"$base_log" 2>&1
     base_code=$?
     set -e
     echo "${label}_BASE_BEGIN"
@@ -618,17 +709,15 @@ check_contract_pair() {
 check_step() {
   local label="$1" code=0
   shift
-  case "$label" in
-    MODEL_CONTRACTS|MODEL_CACHE_CONTRACTS|RETENTION_CONTRACTS|SUPERVISOR_CONTRACTS|COMPACTION_CONTRACTS)
-      set +e
-      check_contract_pair "$label" "$@"
-      code=$?
-      set -e
-      return "$code"
-      ;;
-  esac
+  if check_is_contract "$label"; then
+    set +e
+    check_contract_pair "$label" "$@"
+    code=$?
+    set -e
+    return "$code"
+  fi
   set +e
-  CHECK_TREE=head ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
+  CHECK_TREE=head CHECK_CONTRACT_LABEL="" ISOLATE_SRC="${worktree:-$PWD}" check_run_isolated "$@"
   code=$?
   set -e
   if [[ "$code" -eq 0 ]]; then
@@ -643,6 +732,16 @@ check_step() {
   echo "${label}=failed exit=${code}"
   check_note_blocking "$label"
   return 1
+}
+
+# macOS cannot mount a private /tmp; the preload redirects those paths. It is
+# read from the harness: the subject's tree can hold symlinks to host files.
+check_unit_tests() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    check_step UNIT_TESTS bun test --preload /opt/harness/scripts/sandbox-tmpdir-preload.ts
+  else
+    check_step UNIT_TESTS bun test
+  fi
 }
 
 check_live_pricing() {
@@ -666,11 +765,12 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_compaction=0 target="" arg
+  local live=0 live_compaction=0 live_shell=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
       --live-compaction) live_compaction=1 ;;
+      --live-shell) live_shell=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -683,7 +783,7 @@ check_main() {
   check_parse_target "$target" || usage
 
   trap check_cleanup EXIT
-  git fetch --no-tags origin "pull/${pr}/head"
+  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
   local fetched
   fetched="$(git -C "$ROOT" rev-parse --verify FETCH_HEAD)"
   check_fetched="$fetched"
@@ -728,29 +828,17 @@ check_main() {
       # whose diagnostics already fail on the merge base does not close the
       # live credential gate. Install, build, typecheck, unit tests, live
       # pricing, and new contract failures do.
-      local phase=0
-      check_step MODEL_CONTRACTS bun /opt/harness/scripts/review-model-contracts.mjs /src || phase=$?
-      checks="$phase"
-      if [[ "$checks" -ne 2 ]]; then
+      local phase=0 spec label runtime script rest
+      for spec in "${CHECK_CONTRACTS[@]}"; do
+        label="${spec%%:*}"
+        rest="${spec#*:}"
+        runtime="${rest%%:*}"
+        script="${rest#*:}"
         phase=0
-        check_step MODEL_CACHE_CONTRACTS node /opt/harness/scripts/review-model-cache-contract.mjs /src || phase=$?
+        check_step "$label" "$runtime" "/opt/harness/scripts/$script" /src || phase=$?
         if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step RETENTION_CONTRACTS bun /opt/harness/scripts/review-retention-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step SUPERVISOR_CONTRACTS bun /opt/harness/scripts/review-supervisor-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
-      if [[ "$checks" -ne 2 ]]; then
-        phase=0
-        check_step COMPACTION_CONTRACTS bun /opt/harness/scripts/review-compaction-contracts.mjs /src || phase=$?
-        if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
-      fi
+        if [[ "$checks" -eq 2 ]]; then break; fi
+      done
       if [[ "$checks" -ne 2 ]]; then
         phase=0
         check_live_pricing "$fetched" || phase=$?
@@ -758,7 +846,7 @@ check_main() {
       fi
       if [[ "$checks" -ne 2 ]]; then
         phase=0
-        check_step UNIT_TESTS bun test || phase=$?
+        check_unit_tests || phase=$?
         if [[ "$phase" -gt "$checks" ]]; then checks="$phase"; fi
       fi
     fi
@@ -788,7 +876,7 @@ check_main() {
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.
-      git fetch --no-tags origin "pull/${pr}/head"
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
       check_refuse_moved_commit "$fetched"
       set +e
       check_run_live "$worktree"
@@ -823,7 +911,7 @@ check_main() {
       set -e
       if [[ "$touched" -eq 0 ]]; then
         echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
-        git fetch --no-tags origin "pull/${pr}/head"
+        git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
         check_refuse_moved_commit "$fetched"
         set +e
         check_run_live_compaction "$worktree"
@@ -845,6 +933,51 @@ check_main() {
   esac
   if [[ "$compaction_code" -gt "$live_code" ]]; then
     live_code="$compaction_code"
+  fi
+
+  local shell_code=0 shell_action shell_touched=0
+  if [[ "$live_shell" -eq 0 && "$checks" -eq 0 ]]; then
+    set +e
+    check_shell_touching "$fetched"
+    shell_touched=$?
+    set -e
+    if [[ "$shell_touched" -eq 0 ]]; then live_shell=1; fi
+  fi
+  shell_action="$(check_live_action "$live_shell" "$checks")"
+  case "$shell_action" in
+    skip)
+      echo "LIVE_SHELL=skipped"
+      if [[ "$shell_touched" -eq 2 ]]; then
+        echo "The diff could not be verified, so the live shell test did not run and did not receive CURSOR_API_KEY."
+        shell_code=2
+      else
+        echo "The diff does not touch background shells. Pass --live-shell to run the live shell test anyway."
+      fi
+      ;;
+    skip-failed)
+      echo "LIVE_SHELL=skipped"
+      echo "Checks failed, so the live shell test did not run and did not receive CURSOR_API_KEY."
+      ;;
+    skip-untrusted)
+      echo "LIVE_SHELL=skipped"
+      echo "This revision needs the live shell test. Passing checks is not a decision to trust it. Set CURSOR_REVIEW_TRUST=1 and CURSOR_REVIEW_TRUST_SHA to the reviewed commit. CURSOR_API_KEY was not passed."
+      ;;
+    run)
+      echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
+      check_refuse_moved_commit "$fetched"
+      set +e
+      check_run_live_shell "$worktree"
+      shell_code=$?
+      set -e
+      ;;
+    *)
+      echo "LIVE_SHELL=failed unknown action" >&2
+      exit 2
+      ;;
+  esac
+  if [[ "$shell_code" -gt "$live_code" ]]; then
+    live_code="$shell_code"
   fi
 
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code}"

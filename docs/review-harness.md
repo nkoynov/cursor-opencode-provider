@@ -20,7 +20,9 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
 
 1. **Isolates untrusted PR code** — `scripts/isolated-check.sh` archives the PR
    head and runs install/build/typecheck/tests inside a Linux namespace or macOS
-   sandbox. Review-posting secrets stay outside that boundary.
+   sandbox. Review-posting secrets stay outside that boundary. NixOS is detected
+   by its missing `/usr/bin` tools: the boundary then mounts `/nix/store`
+   read-only and links a fixed list of system tools into `/usr/bin`.
 2. **Structures the review** — the agent writes a private ledger
    (`scripts/review-ledger.py`) and a structured `review.json`, then
    `scripts/review-publish.py` renders a COMMENT payload.
@@ -29,7 +31,9 @@ It does **not** decide that a diff is correct; a human (or Cloud Agent following
    gitignored `.review-artifacts/` (or `REVIEW_ARTIFACT_DIR`).
 4. **Optionally live-tests the plugin** — after a separate trust decision,
    `--live` runs the reply smoke test and `--live-compaction` checks native
-   compaction on both majors with `CURSOR_API_KEY`.
+   compaction on both majors with `CURSOR_API_KEY`. A trusted diff that touches
+   background shells runs the [shell scenario](#native-shell-lifecycle) without
+   a flag.
 
 Trusted local edits use `scripts/test-harness.py` (full suite / Docker backend).
 That path is not the untrusted-PR boundary.
@@ -41,11 +45,13 @@ That path is not the untrusted-PR boundary.
 | `scripts/review-publish.py` | start → bind → render → stamp → show → approve/deny → post |
 | `scripts/review-ledger.py` | private completion evidence |
 | `scripts/isolated-check.sh` / `isolate-run.sh` | untrusted PR checks |
+| `scripts/live-shell.py` | live completion across a restart, for parallel jobs and during compaction on OpenCode 1.x and 2.x; native job visibility, Stop, daemon handoff, and hard deadline on 2.x |
 | `scripts/review-model-contracts.mjs` | catalog invariants and OpenCode 2.x alias selection against archived source |
 | `scripts/review-model-cache-contract.mjs` | Node localhost Run capture across equal-timestamp cache generations and recovery after corrupt metadata |
 | `scripts/review-retention-contracts.mjs` | expiry, quarantine recovery, provenance, writer temps and inherited test settings against archived source |
 | `scripts/review-supervisor-contracts.mjs` | idle wait cleanup, record finalization and payload shutdown after supervisor or group-leader death on Linux |
 | `scripts/review-compaction-contracts.mjs` | summarize wire shape, history cap, persistence and host hook registration |
+| `scripts/review-compaction-retry.mjs` | history-import replay, shared retry budget, native Stop during backoff, usage settlement, and checkpoint preservation, in Node against the archived build |
 | `scripts/complete-resolutions.py` | finish approved thread resolves after a confirmed review |
 | `scripts/cloud-agent-install.sh` | Cloud Agent bootstrap |
 | `eval/review/` | offline detection fixtures and scorer |
@@ -60,7 +66,7 @@ Cursor. Passing tests do **not** mean the review skill finds real defects.
 |-------|------|-------|
 | Publication | `test/review-publish.test.ts` | App/PAT auth, preview approval, native inline re-review anchors and recovery, privacy refusals, artifact retention, thread resolve, evidence/ledger gate |
 | Isolation / live scripts | `test/review-scripts.test.ts` | Cloud install string, isolated-check targets, sandbox PATH/secrets, live-test skip/deadline/cleanup, pid-targeted cancel |
-| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, independent phase results and broken controls |
+| Subject contracts | `test/review-model-contracts.test.ts`, `test/review-model-cache-contract.test.ts`, `test/review-retention-contracts.test.ts`, `test/review-supervisor-contracts.test.ts`, `test/review-compaction-contracts.test.ts` | catalog and cache behavior, persistence, shell process ownership, compaction retry, independent phase results and broken controls |
 | Eval fixtures / scorer | `test/review-eval.test.ts` | Case orchestration fixtures, mount excludes answer keys, ledger compare, score detection vs false positives |
 
 The test preload clears inherited `CURSOR_PROVIDER_CACHE_TTL_MS` so expiry
@@ -70,10 +76,12 @@ fails that test and is cleared before the next one. Subprocess regressions in
 `test/test-isolation.test.ts` exercise inherited settings and that recovery.
 
 After build and typecheck, isolated PR checks run the harness's catalog,
-model-cache, retention, supervisor and compaction probes and the subject unit suite independently. A contract failure
+model-cache, retention, supervisor, compaction, and compaction-retry probes and the subject unit suite independently. A contract failure
 stays visible while the other checks run; an unavailable boundary stops them.
 Each contract also runs on the merge base. A failure with the same scenario
-and diagnostic on a completed base run is reported as pre-existing.
+and diagnostic on a completed base run is reported as pre-existing and leaves
+the live credential gate open. If the changed behavior reaches that failure,
+report it on the reviewed head and name the base provenance.
 Incomplete output, a newly failing scenario, and disappearance of a feature
 the base exercised block the live credential. A new contract failure, or an
 install, build, typecheck, or unit-test failure, does. Contract probes use synthetic input,
@@ -170,6 +178,54 @@ to select a space-separated subset of `s1 s2 s3 s4`. The grader has its own
 configuration, denies all tools, and reads the summary as data. Set
 `OPENCODE_REVIEW_HOME` for the live check or `OPENCODE_EVAL_HOME` for the eval
 to retain private logs and results in a fresh subdirectory.
+
+#### Native shell lifecycle
+
+Use the live shell scenario when reviewing background shell routing or
+completion delivery. It covers [issue #150](https://github.com/oakimov/cursor-opencode-provider/issues/150)
+and [discussion #132](https://github.com/oakimov/cursor-opencode-provider/discussions/132).
+
+| Check | Evidence |
+|---|---|
+| OpenCode 1.x restart | A detached shell finishes while the server is down. Its original session receives one synthetic notice containing real shell output and finishes a follow-up turn after restart. |
+| OpenCode 2.x visibility and Stop | The owning session lists the Cursor-spawned shell as a native job. Cancelling it through the native job API prevents the payload from writing its completion marker. |
+| OpenCode 2.x restart | A managed daemon handoff restores the same job and shell handles. The original session receives one completion and finishes a follow-up turn. |
+| Parallel jobs, both majors | One turn starts two background shells that finish in reverse order. Each produces exactly one notice, matched on 2.x to its own shell handle. |
+| Completion during compaction, both majors | A shell finishes after Cursor's summary request starts and before it ends. Compaction completes, and the session then receives one notice after the summary and finishes a follow-up turn. |
+| OpenCode 2.x hard deadline | The deadline wrapper from the checkout's build runs through the native shell API, without a model. It exits 124 without signalling its payload. The payload ignores the group SIGTERM the host sends and is gone after the host's SIGKILL. |
+
+Run on a trusted Linux or macOS checkout with both native binaries and Python 3.9+
+available. The script uses private profiles, loopback APIs, and fixed shell
+fixtures. It skips if `CURSOR_API_KEY` is unset. The default live model is
+`cursor/composer-2.5`, which `OPENCODE_LIVE_MODEL` can override.
+
+```bash
+bun run build
+python3 -B scripts/live-shell.py
+```
+
+For a pull request, `scripts/isolated-check.sh` selects this scenario itself. It
+prints `LIVE_SHELL_DIFF` for each changed shell module, file that imports one,
+or completion-notice parser (`CHECK_SHELL_PATHS`). The scenario then runs after
+passing checks under the same head and credential gate as `--live`. Setting the
+trust variables is therefore enough to pass it the key:
+
+```bash
+CURSOR_REVIEW_TRUST=1 CURSOR_REVIEW_TRUST_SHA=<40-char-sha> \
+  scripts/isolated-check.sh <pr-number-or-url>
+```
+
+Without them, the check says that the revision needs the scenario and withholds
+the key. Pass `--live-shell` to run it for a diff that touches none of those
+files. A diff that cannot be read fails the check.
+
+The run ends with `MODEL_STATS` lines, one record for each model call in the
+session transcripts plus subtotals, also after a failed scenario. A call
+without token data in the transcript is `missing`.
+
+Record the `LIVE_SHELL` results separately from the reply smoke test and
+supervisor contract probes. These checks use the native APIs that back job
+controls. Interactive rendering in a client needs separate evidence.
 
 #### Incorporating a live test into a review
 

@@ -6,6 +6,7 @@ import { INSTALLER_WAIT_MS, resolveClientVersion } from "../protocol/client-vers
 import { errorMessage, trace, traceVerbose } from "../debug.js"
 import {
   CONNECT_TIMEOUT_CODE,
+  CursorContentRefusalError,
   CursorLocalCancellationError,
   CursorProtocolError,
   CursorTransportError,
@@ -442,12 +443,11 @@ function cursorRunGrpcError(
   trailers: Record<string, unknown>,
 ): CursorProviderError {
   const message = trailers["grpc-message"] ?? headers["grpc-message"]
-  return withErrorMessageSuffix(
-    cursorGrpcError("Cursor Run failed by remote:", grpcStatus, {
-      ...(message === undefined ? {} : { serverMessage: String(message) }),
-    }),
-    message === undefined ? "" : `: ${message}`,
-  )
+  const error = cursorGrpcError("Cursor Run failed by remote:", grpcStatus, {
+    ...(message === undefined ? {} : { serverMessage: String(message) }),
+  })
+  if (error instanceof CursorContentRefusalError || message === undefined) return error
+  return withErrorMessageSuffix(error, `: ${message}`)
 }
 
 // Cache http2 sessions keyed by origin so a custom baseURL never reuses a
@@ -461,6 +461,8 @@ const _http2SessionAwaitingAnswer = new WeakMap<http2.ClientHttp2Session, Map<ht
 // A Run stream on the session closed after a live window without Cursor's answer; cleared by a ping reply.
 const _http2SessionAnswerStalled = new WeakSet<http2.ClientHttp2Session>()
 const _http2SessionTransportLost = new WeakSet<http2.ClientHttp2Session>()
+// Opened through HTTPS_PROXY. Cursor CLI sends a request on such a connection without a ping.
+const _http2SessionProxied = new WeakSet<http2.ClientHttp2Session>()
 const _http2SessionListenerCleanup = new WeakMap<http2.ClientHttp2Session, () => void>()
 // As in Cursor CLI's transport (@connectrpc/connect-node 1.6.1
 // Http2SessionManager), a cached session keeps the process alive only while a
@@ -1061,6 +1063,7 @@ function connectSession(key: string): Promise<http2.ClientHttp2Session> {
         return
       }
       // The TLS socket (if any) is owned by the HTTP/2 session from here on.
+      if (tunnelSocket) _http2SessionProxied.add(session)
       tunnelSocket = undefined
       cacheReadySession(key, session)
       noteSessionInbound(session)
@@ -1124,9 +1127,15 @@ function connectSession(key: string): Promise<http2.ClientHttp2Session> {
   })
 }
 
+type SessionOptions = {
+  pingTimeoutMs?: number
+  /** Ping a reused connection even when Cursor CLI would send on it without one. */
+  verify?: boolean
+}
+
 export function getSession(
   baseURL: string,
-  options: { pingTimeoutMs?: number } = {},
+  options: SessionOptions = {},
 ): Promise<http2.ClientHttp2Session> {
   return acquireSession(baseURL, options).then((lease) => {
     lease.release()
@@ -1142,7 +1151,7 @@ type SessionLease = { session: http2.ClientHttp2Session; verified: boolean; rele
 
 function acquireSession(
   baseURL: string,
-  options: { pingTimeoutMs?: number },
+  options: SessionOptions,
 ): Promise<SessionLease> {
   const pingTimeoutMs = timeoutMs(
     "Cursor provider pingTimeoutMs",
@@ -1151,7 +1160,7 @@ function acquireSession(
   )
   const origin = pickLane(resolveAgentOrigin(baseURL))
   const release = reserveLane(origin)
-  return acquireLaneSession(origin, pingTimeoutMs).then(
+  return acquireLaneSession(origin, pingTimeoutMs, options.verify === true).then(
     (lease) => ({ ...lease, release }),
     (error: unknown) => {
       release()
@@ -1163,19 +1172,27 @@ function acquireSession(
 function acquireLaneSession(
   origin: string,
   pingTimeoutMs: number,
+  verify: boolean,
 ): Promise<{ session: http2.ClientHttp2Session; verified: boolean }> {
   const inflight = _http2Connecting.get(origin)
   if (inflight) return inflight.then((session) => ({ session, verified: true }))
 
+  // As in Cursor CLI: a proxy connection is never pinged before a request, and a direct one only
+  // once it has received nothing for the live window.
   const cached = _http2Sessions.get(origin)
   const lastInboundAt = cached && _http2SessionLastInboundAt.get(cached)
+  const proxied = cached !== undefined && _http2SessionProxied.has(cached)
   if (
     cached
+    && !verify
     && shouldReuseHttp2Session(cached, _http2SessionCreatedAt.get(cached) ?? 0)
-    && receivedRecently(lastInboundAt)
+    && (proxied || receivedRecently(lastInboundAt))
   ) {
     if (!runAnswerStalled(cached)) {
-      trace(`h2 cached session reused without ping: origin=${origin} idleMs=${Date.now() - lastInboundAt!}`)
+      trace(
+        `h2 cached session reused without ping: origin=${origin} ` +
+          (proxied ? "proxied" : `idleMs=${Date.now() - lastInboundAt!}`),
+      )
       return Promise.resolve({ session: cached, verified: false })
     }
     trace(`h2 cached session left a Run unanswered for ${HTTP2_SESSION_LIVE_WINDOW_MS}ms — pinging it before reuse: origin=${origin}`)
@@ -1244,6 +1261,11 @@ export async function bidiRunStream(
     headers?: Record<string, string>
     readIdleMs?: number
     pingTimeoutMs?: number
+    /**
+     * Ping a reused connection first and never send the Run again on another one: a compaction's
+     * caller owns every attempt of its Runs, with no retry below it.
+     */
+    verifiedConnection?: boolean
   },
 ): Promise<BidiStream> {
   const origin = resolveAgentOrigin(options.baseURL)
@@ -1252,7 +1274,7 @@ export async function bidiRunStream(
     options.readIdleMs,
     DEFAULT_READ_IDLE_MS,
   )
-  const sessionOptions = { pingTimeoutMs: options.pingTimeoutMs }
+  const sessionOptions = { pingTimeoutMs: options.pingTimeoutMs, verify: options.verifiedConnection }
   const leasing = acquireSession(options.baseURL, sessionOptions)
   const [lease, clientVersion] = await Promise.all([
     leasing,
@@ -1313,8 +1335,8 @@ export async function bidiRunStream(
     return opened
   }
   // A Run keeps its frames until Cursor answers, so it can be sent again on a new connection when a
-  // GOAWAY shows Cursor never processed its stream.
-  let unanswered: Uint8Array[] | undefined = []
+  // GOAWAY shows Cursor never processed its stream. A verified-connection Run is never sent again.
+  let unanswered: Uint8Array[] | undefined = options.verifiedConnection ? undefined : []
   // A Run on a session reused without its ping is also sent once more if that session turns out dead.
   let resendOnLoss = !lease.verified
   let resentAfterLoss = false
@@ -1326,6 +1348,9 @@ export async function bidiRunStream(
   // Set at the stream's first terminal event: Node and Bun destroy a closed session (this Run's own
   // close, a GOAWAY, rotation or a failed ping) once its last stream ends, even one Cursor cancelled.
   let connectionLost = false
+  // Read at the stream's terminal events too: Bun no longer reports the refusal once the session closed.
+  let refusedByCursor = false
+  let streamCloseSeen = false
   let stream: http2.ClientHttp2Stream
   try {
     try {
@@ -1475,7 +1500,9 @@ export async function bidiRunStream(
       if (stream.id !== undefined && goawayLastStreamId >= stream.id) return undefined
       return { reason: `GOAWAY lastStreamID=${goawayLastStreamId} stream=${stream.id ?? "unsent"}`, goaway: true }
     }
-    if (stream.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM) return { reason: "stream refused", goaway: false }
+    if (refusedByCursor || stream.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM) {
+      return { reason: "stream refused", goaway: false }
+    }
     if (connectionLost) return { reason: "connection lost", goaway: false }
     return undefined
   }
@@ -1510,6 +1537,8 @@ export async function bidiRunStream(
     writable = true
     remotelyClosed = false
     connectionLost = false
+    refusedByCursor = false
+    streamCloseSeen = false
     let next: http2.ClientHttp2Stream | undefined
     try {
       const replacement = await acquireSession(options.baseURL, sessionOptions)
@@ -1551,6 +1580,8 @@ export async function bidiRunStream(
       return
     }
     if (unanswered) {
+      // Bun can end a refused stream a turn before it reports the refusal; its `close` comes last.
+      if (resendOnLoss && !streamCloseSeen && !streamFailure) return
       const refusal = streamFailure ? undefined : notTakenByCursor()
       if (refusal && resendAllowed(refusal)) {
         void resendOnNewConnection(refusal)
@@ -1627,6 +1658,7 @@ export async function bidiRunStream(
     const replaced = () => generation !== streamGeneration
     let terminalSeen = false
     const noteConnectionState = () => {
+      if (target.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM) refusedByCursor = true
       if (terminalSeen) return
       terminalSeen = true
       connectionLost = owner.destroyed || _http2SessionTransportLost.has(owner)
@@ -1682,6 +1714,7 @@ export async function bidiRunStream(
     target.on("close", () => {
       if (replaced()) return
       noteConnectionState()
+      streamCloseSeen = true
       writable = false
       remotelyClosed = !locallyClosed
       if (remotelyClosed) {
@@ -1727,14 +1760,14 @@ export async function bidiRunStream(
 
   startInboundReader()
 
-  const failing = () => !writable || remotelyClosed || stream.closed || stream.destroyed
+  const streamUnusable = () => !writable || remotelyClosed || stream.closed || stream.destroyed
   // While the Run may still go out on a new connection, its frames wait for that decision.
   const resendQueue = (): Uint8Array[] | undefined => {
     if (locallyClosed || terminalEvent) return undefined
-    return resending ?? (failing() && mayStillResend() ? unanswered : undefined)
+    return resending ?? (streamUnusable() && mayStillResend() ? unanswered : undefined)
   }
   const assertWritable = () => {
-    if (!failing() || resendQueue()) return
+    if (!streamUnusable() || resendQueue()) return
     if (locallyClosed) {
       throw new CursorLocalCancellationError("Cursor Run stream is closed locally")
     }
@@ -1773,7 +1806,7 @@ export async function bidiRunStream(
         const frame = gzip ? await gzipRunFrame(msg) : encodeFrame(0x00, msg)
         if (locallyClosed) throw new CursorLocalCancellationError("Cursor Run stream is closed locally")
         // Cursor ended the Run meanwhile. As for a message buffered just before that, the Run's own error reports it.
-        if (failing() && !resendQueue()) return true
+        if (streamUnusable() && !resendQueue()) return true
         return writeFrame(frame)
       })
       queuedWrites = queued
@@ -1847,6 +1880,7 @@ export async function bidiRunStream(
           if (!resent) return (failLater ?? failOnClose)()
           detach()
           target = stream
+          failLater = undefined
           if (!backpressured) return finish()
           attach()
         }
@@ -1914,9 +1948,10 @@ export async function bidiRunStream(
       closeLocally()
     },
     isClosed() {
-      if (resending) return locallyClosed
+      // A Run that may still go out on a new connection takes writes until that is decided.
+      if (resendQueue()) return false
       // `end` (Cursor finished the response) stops writes before the stream's `close`.
-      return !writable || remotelyClosed || locallyClosed || stream.closed || stream.destroyed
+      return streamUnusable() || locallyClosed
     },
     onTerminal(listener) {
       if (terminalEvent) {

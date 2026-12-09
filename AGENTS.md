@@ -9,6 +9,9 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   for protocol changes; distinguish fixture results from live host validation.
 - Keep fixes targeted and preserve prompt-cache continuity. Consider both OpenCode
   majors unless the behavior belongs to one entrypoint. Do not commit unless asked.
+- Support only the latest OpenCode 1.x and 2.x releases. Add no code, tests or
+  backlog scope for earlier ones; when a host contract changes, replace the old
+  form instead of accepting both.
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.
@@ -145,6 +148,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   after assuming an expired session can be recovered. Inspect `shouldLogout`
   even on HTTP 200; latch final rejection, back off transient errors while the
   credential is valid, and persist only if the stored credential is unchanged.
+  Every Run resolves its own token; one host call, a compaction included,
+  force-renews a rejected one once (`callCredential`).
 - Plugins pass `getAccessToken`, not serializable tokens/keys. A raw `crsr_` or `grok_`
   key is never a Bearer token. Preserve stable OS-derived device identity.
 - `apiBaseURL` owns auth/models/GetServerConfig; `agentBaseURL` owns Run.
@@ -152,12 +157,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   once per process in memory, validate HTTPS `*.cursor.sh`, and fail closed;
   no disk memo or legacy-host fallback. GetServerConfig telemetry defaults off.
 - Serialize every response-required write and await drain. A buffered failure
-  is ambiguous delivery and cannot be replayed. Fork: a new Run's own request
-  upload is the exception: nothing answers that stream's frames before it is
+  is ambiguous delivery and cannot be replayed, except a compaction import,
+  whose attempts each seed their own conversation. Fork: a new Run's own request
+  upload is the exception too: nothing answers that stream's frames before it is
   sent, so a cut upload is transient and replay-safe unless Cursor's verdict (a
   Connect error already in the body, else the stream's terminal error) is final
   (`runUploadFailure`). A bare credential rejection there gets the call's one
-  forced renewal, shared with the pump's (`openSession`). There is no upload deadline;
+  forced renewal (`CallCredential.renewRejected`). There is no upload deadline;
   errors, Run termination and the 120 s inbound read-idle watchdog settle waits.
 - Run messages of 1 KiB or more are gzipped like Cursor CLI's, with async
   `zlib.gzip` and in write order: a Run stream's `write` returns a promise
@@ -179,9 +185,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   Direct and proxy connections use `maxSessionMemory: 256`.
   Idle sessions are unref'd; live streams and health-check pings hold a ref.
 - Fork: Run connections advertise an 8 MiB stream / 16 MiB connection receive
-  window. A cached connection that received data in the last 10 s is reused
-  without its ping, as Cursor CLI does; if it dies before Cursor answers, the
-  Run goes once more on a new connection and a pending drain follows it there.
+  window. A cached connection that received data in the last 10 s, or any
+  proxy connection, is reused without its ping, as Cursor CLI does; if it dies
+  before Cursor answers, the Run goes once more on a new connection and a
+  pending drain follows it there. Compaction Runs (`verifiedConnection`) always
+  ping a reused connection first, through a proxy too, and are never sent again.
   Each stream holds its own session until it closes, a resent one too.
 - Fork: like Cursor CLI's agent transport, every open connection, idle or busy,
   is pinged 10 s after its last PING answer (unref'd timers, no hold). One that
@@ -204,7 +212,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   actions, final error codes, `isRetryable: false` and bare `permission_denied`
   end the turn. Final and auth failures reach both hosts as `APICallError` with
   `x-should-retry: false`, a status below 500 and a message without OpenCode 1.x
-  retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A
+  retry triggers (`src/errors.ts`); the Connect code stays on `cause`. A content
+  refusal sent as `unauthenticated` is a 400 and never renews the token. A
   `hostRetryable` failure is the exception: an `APICallError` with
   `isRetryable: true`, `x-should-retry: true` and no status, so both hosts retry.
 - Fork: a final failure's status comes from Cursor's `ErrorDetails` enum where it
@@ -256,10 +265,16 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved
-  baseline after restart. Deduplicate concurrent builds and reuse equal bytes.
-  One exception: a compaction's history-import Run carries the compaction
-  call's prompt, so its baseline is provisional (snapshot field 23) and the
-  conversation's first ordinary Run replaces it once, with no update.
+  baseline after restart, and reassert live instructions chronologically on
+  recovery (keep that reminder: live A/B showed a post-restart instruction
+  change absent from the checkpoint is dropped without it). An in-place
+  `summarize_action` reopens the admitted source snapshot to that freeze
+  (`reopenContextAdmissionAfterSummary`) so the next turn re-sends live diffs
+  the replaced checkpoint no longer holds.
+  Deduplicate concurrent builds and reuse equal bytes. One exception: a
+  compaction's history-import Run carries the compaction call's prompt, so its
+  baseline is provisional (snapshot field 23) and the conversation's first
+  ordinary Run replaces it once, with no update.
 - Rediscover tools, subagents and plugin metadata, then retain epoch order and
   append new ids. Advertisement is separate from current execution permission:
   a shrinking nonempty catalog keeps frozen advertisement but restricts exec;
@@ -286,6 +301,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   host cache: checkpoint, reachable blobs, baseline, catalogs, provenance, notes,
   lost requests and steer receipts. Keep all blobs if reachability is uncertain.
   A >100 MiB or incomplete transfer graph warns and warm-reuses; it never remints.
+  Track the host notes the checkpoint holds (field 22), across turns, deduplicated
+  and bounded, and send them again when it is replaced. A note counts as held once
+  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts and waiting notes
+  with the new conversation before its Run opens.
 - Fork: a Run still in progress (held on a host tool for a second, at most once
   per `HELD_RUN_SAVE_INTERVAL_MS`; shutdown; a cancel without `turn_ended`)
   saves its latest checkpoint and the blobs it
@@ -373,9 +392,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Fork early rows: a row opens only while no other call of the step is announced
   or started and unfinished and no exec is held back; otherwise the earlier
   call's exec would close it as failed.
-- Drain a held Run before a fresh user turn. Rebuild late tool results from
-  host history; checkpoint resume would request the tool again. Never replay
-  side effects after the replay barrier or treat EOF as successful `stop`.
+- Drain a held Run before a fresh user turn. A result's delivery records
+  `unsavedResults` in turn provenance until a checkpoint holds it; once its Run
+  is gone, the next turn rebuilds from host history and a compaction imports it.
+  A turn that ended keeps its conversation (`checkpointIncomplete`), and only a
+  compaction imports. Rebuild late tool results from host history; checkpoint
+  resume would request the tool again. Never replay side effects after the
+  replay barrier or treat EOF as successful `stop`.
 - Retry like Cursor CLI's Run loop: an attempt without its own checkpoint
   resumes the turn's latest eligible one. Delivered tool results and follow-up
   user messages revoke earlier checkpoints; queued frames use receipt order.
@@ -436,9 +459,7 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   queued host-agent switch belongs to the Run) and a failed CreatePlan (its write
   may have happened in part) are stateful barriers. A Run whose request never
   went out hands back the one-shot mode reminder and plan-agent note
-  (`snapshotModeDelivery` around `startSession` in `openSession`). A provider
-  read that shows a finished background shell's end replaces its completion
-  note, so it makes the interrupted pass not rebuildable. Accepted on purpose: a resent Run whose first upload
+  (`snapshotModeDelivery` around `startSession` in `openSession`). Accepted on purpose: a resent Run whose first upload
   Cursor may have received runs inference twice, as Cursor CLI's resend after
   text does, but the dead stream's execs, KV writes and checkpoints are never
   answered or kept; a provider runtime spill file of the interrupted pass may be
@@ -485,6 +506,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   and reserve hook context for notices about a result. Never use `system_context`.
   Attribute images only to proven pending owners under one 20 MiB continuation
   budget; remember hashes after delivery and preserve cancellation.
+- A host turn that holds only shell notices already reported ends without a Run
+  (`endQuietShellWake`). The notice of a shell the session's own command killed
+  opens no turn and rides with the next user message. Any other note, media, an
+  open Run or a retry of a failed delivery still opens one.
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed
@@ -535,7 +560,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   the user switches agents.
 - SwitchMode never spawns a subagent. Apply native primary-agent switches only
   after the owning Run is terminal; lifecycle turns soft-ack without mutating
-  mode. Same-mode switches auto-approve. Entering plan needs no execution gate.
+  mode. A compaction that ends the owning Run applies that turn's permission
+  rules and hands its switch over: 2.x selects at once, 1.x after the turn it
+  continues. Same-mode switches auto-approve. Entering plan needs no execution gate.
 - Advertise image input only where `src/image-input-data.ts` records that the
   model's Run read the probe image; anything else is text-only. Never use
   Cursor's `supports_images` or a hardcoded model id. Send Cursor every image

@@ -396,13 +396,6 @@ export class AttemptReplaySafety {
     this.state.attempt!.unrepresentable = true
   }
 
-  /** Fork: the interrupted pass changed provider state that a history rebuild cannot carry. */
-  recordUnrepresentable(why: string): void {
-    this.state.attempt!.unrepresentable = true
-    this.state.attempt!.unrebuildable ??= why
-    trace(`replay: attempt not rebuildable from history (${why}) sessionId=${this.sessionId}`)
-  }
-
   /** Fork: text the host shows, which a rebuilt step must continue rather than repeat. */
   recordShownText(text: string): void {
     this.state.attempt!.shownText = (this.state.attempt!.shownText ?? "") + text
@@ -490,7 +483,12 @@ export type DecodedReplayFrame = {
 
 /** Fork: `unverifiedCatalog` marks a frame failing `inlineCatalog` that is a catalog lookup, or whose tool call is too malformed to tell. */
 export type ReplayToolLifecycle = {
-  kind: "started" | "completed"; callId: string; catalog?: true; unverifiedCatalog?: true; waitArgs?: string
+  kind: "started" | "completed"
+  callId: string
+  catalog?: true
+  unverifiedCatalog?: true
+  waitArgs?: string
+  finalWaitArgs?: string
 }
 
 function catalogVariant(topLevel: StrictRawField | undefined): boolean {
@@ -561,7 +559,9 @@ function soleField(bytes: Uint8Array | undefined, fn: number): Uint8Array | unde
  * code, an error, a regex match, a wake reason, a shorter sleep and any unknown field all carry
  * something history lacks, so they stay unaccounted for.
  */
-function cursorWaitArgs(topLevel: StrictRawField | undefined, completed: boolean): string | undefined {
+function cursorWait(
+  topLevel: StrictRawField | undefined, completed: boolean,
+): Pick<ReplayToolLifecycle, "waitArgs" | "finalWaitArgs"> | undefined {
   const update = nestedFields(topLevel, 1).find(field => field.fn === (completed ? 3 : 2))
   const lifecycle = update?.bytes && readAllFieldsStrict(update.bytes)
   const call = lifecycle && lifecycle.find(field => field.fn === 2)
@@ -581,17 +581,21 @@ function cursorWaitArgs(topLevel: StrictRawField | undefined, completed: boolean
   const key = JSON.stringify(args.sort((a, b) => a.fn - b.fn).map(field =>
     [field.fn, field.bytes ? Buffer.from(field.bytes).toString("base64") : field.varint?.toString()]))
   const result = wait.find(field => field.fn === 2)?.bytes
-  if (!completed) return result === undefined ? key : undefined
+  if (!completed) return result === undefined ? { waitArgs: key } : undefined
   const success = soleField(result, 4)
   const outcome = success && readAllFieldsStrict(success)
   if (outcome?.length !== 1 || outcome[0]!.wt !== 2) return
   if (!sleep) {
-    const running = outcome[0]!.fn === 2 ? onlyFields(outcome[0]!.bytes, AWAIT_STILL_RUNNING) : undefined
-    const resultTask = running?.find(field => field.fn === 1)?.bytes
-    return task && resultTask && Buffer.from(task).equals(resultTask) ? key : undefined
+    const variant = outcome[0]!
+    const fields = variant.fn === 2 ? onlyFields(variant.bytes, AWAIT_STILL_RUNNING)
+      : variant.fn === 1 ? onlyFields(variant.bytes, { ...AWAIT_STILL_RUNNING, 6: 2, 7: 0, 8: 0 })
+        : undefined
+    const resultTask = fields?.find(field => field.fn === 1)?.bytes
+    if (!task || !resultTask || !Buffer.from(task).equals(resultTask)) return
+    return variant.fn === 1 ? { finalWaitArgs: key } : { waitArgs: key }
   }
   const slept = outcome[0]!.fn === 1 ? onlyFields(outcome[0]!.bytes, { 2: 0 }) : undefined
-  return slept?.length === 1 && slept[0]!.varint === blockUntil ? key : undefined
+  return slept?.length === 1 && slept[0]!.varint === blockUntil ? { waitArgs: key } : undefined
 }
 
 export type AppendedUserMessage = { messageId: string; text: string }
@@ -642,11 +646,13 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 // `tool_call_delta` #15 (argument stream, like `partial_tool_call` #7),
 // `context_injection_state` #23 (status of a client injection, which Cursor
 // CLI only shows for queued steers), `routed_model` #24 (display name) and
-// `tool_requests_listed` #27 (count) carry no output and no state. Other
+// `tool_requests_listed` #27 (count) carry no output and no state. Cursor's
+// in-turn summary of an input over the model's window (`summary` #9,
+// `summary_started` #10, `summary_completed` #11) changes the conversation only
+// through a later checkpoint; a replay without one summarizes again. Other
 // members stay barriers. `user_message_appended` #6 is recognized but stateful:
 // the shipped CLI commits its pending turn and starts one from the user message.
 // An echo of this client's own injection can still be rebuilt from host history.
-// #9-#11: Cursor's own summary of the conversation (`summary`, `summary_started`, `summary_completed`), server-side only.
 const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27])
 /** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
 const INTERACTION_UPDATE_STARTED_AT = 25
@@ -803,14 +809,14 @@ export function analyzeReplayFrame(
   if (started || completed) {
     const callId = (started ?? completed)?.call_id
     const catalog = !malformed && inlineCatalog(topLevel, !!completed)
-    const waitArgs = !malformed && !catalog ? cursorWaitArgs(topLevel, !!completed) : undefined
+    const wait = !malformed && !catalog ? cursorWait(topLevel, !!completed) : undefined
     return {
       barrier: "display-tool-lifecycle",
       ...(!malformed && typeof callId === "string" && callId.length > 0
         ? { toolLifecycle: { kind: started ? "started" : "completed", callId,
           ...(catalog ? { catalog: true as const }
             : catalogVariant(topLevel) ? { unverifiedCatalog: true as const }
-            : waitArgs ? { waitArgs } : {}),
+            : wait),
         } }
         : {}),
     }

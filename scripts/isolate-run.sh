@@ -13,10 +13,15 @@
 # runs, so a read-only bind cannot be remounted writable. PID 1 then stays a
 # reaper: the command runs in its own session, orphaned zombies are collected,
 # and termination signals are forwarded to that session. The command is not
-# PID 1. macOS uses sandbox-exec. Virtual paths (/src, /tmp, /home/reviewer, /opt/tools, and
+# PID 1. NixOS has almost nothing in /usr/bin and /bin: there the command sees
+# the read-only /nix/store instead of /usr, with the system tools linked into
+# /usr/bin.
+#
+# macOS uses sandbox-exec. Virtual paths (/src, /tmp, /home/reviewer, /opt/tools, and
 # --ro-bind destinations) are translated to private directories. The profile
-# allows the dynamic linker, a read of the root directory itself, and the
-# selected tool files. It does not allow a tool's parent directory or every
+# allows the dynamic linker, a read of the root directory itself, the timezone
+# data, Python's standard library, and the selected tool files with the
+# libraries they link. It does not allow a tool's parent directory or every
 # file read. If neither mechanism works, the script exits 2. It does not fall
 # back to env -i.
 #
@@ -84,6 +89,19 @@ isolate_unavailable() {
   return 2
 }
 
+# The host's python3, found once on PATH as bash finds it and kept as an
+# absolute path. Every host-side step runs this file: a relative PATH entry
+# stops resolving after a cd, and a later lookup must not find another one.
+isolate_python=""
+
+isolate_find_python() {
+  [[ -z "$isolate_python" ]] || return 0
+  local found
+  found="$(type -P python3)" || return 1
+  [[ "$found" == /* ]] || found="$PWD/$found"
+  isolate_python="$found"
+}
+
 # State for isolate_supervise. Traps run in this shell, not in the function's
 # scope, so these are globals.
 isolate_sup_leader=""
@@ -143,7 +161,7 @@ isolate_supervise() {
   shift
   isolate_sup_grace="${ISOLATE_TERM_GRACE:-10}"
   [[ "$isolate_sup_grace" =~ ^[0-9]+$ ]] || isolate_sup_grace=10
-  command -v python3 >/dev/null 2>&1 || isolate_unavailable "python3 is required to supervise the command." || return 2
+  isolate_find_python || isolate_unavailable "python3 is required to supervise the command." || return 2
   isolate_sup_signal=""
   isolate_sup_stopping=""
   isolate_sup_leader=""
@@ -155,8 +173,8 @@ isolate_supervise() {
   # ignored and stdin from /dev/null. Keep stdin; restore both signals so the
   # command handles them as it would in the foreground.
   (
-    cd "$dir"
-    exec python3 -c '
+    cd "$dir" || exit 126
+    exec "$isolate_python" -c '
 import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGQUIT, signal.SIG_DFL)
@@ -183,6 +201,80 @@ os.execvp(sys.argv[1], sys.argv[1:])
   return "$status"
 }
 
+# System tools the harness and the checked commands take from /usr/bin and
+# /bin. Other systems have them there; on NixOS isolate_link_tools links them.
+isolate_system_tools=(
+  awk base64 basename bash cat chmod cmp cp cut date diff dirname du env expr
+  false file find findmnt getent git grep gunzip gzip head hostname id install
+  kill ln ls mkdir mkfifo mktemp mount mv nohup openssl perl pgrep pivot_root
+  pkill printf ps pwd python3 readlink realpath rm rmdir sed seq setsid sh
+  sha256sum sleep sort stat sync tail tar tee test timeout touch tr true umount
+  uname uniq unshare wc which xargs zsh
+)
+isolate_nix_store=/nix/store
+isolate_usr_bin=/usr/bin
+
+# NixOS: the usual tool directories hold only sh and env. A system that merely
+# has Nix installed keeps its own /usr/bin. Inside a boundary made on NixOS,
+# /usr/bin holds links into the store, and a nested boundary needs it as well.
+isolate_nix_layout() {
+  [[ -d "$isolate_nix_store" ]] || return 1
+  [[ -x "$isolate_usr_bin/cat" || -x /bin/cat ]] || return 0
+  [[ "$(readlink "$isolate_usr_bin/cat" || true)" == "$isolate_nix_store"/* ]]
+}
+
+# Whether NAME is one of the tools isolate_link_tools links.
+isolate_system_tool() {
+  case " ${isolate_system_tools[*]} " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
+# Link each system tool into DIR by its real path, from the first PATH
+# directory that has the store's copy. /run/wrappers holds NixOS's setuid
+# copies, which are outside the store and fail in a user namespace. PATH is
+# read as bash reads it, which expands a leading ~ in an entry.
+isolate_link_tools() {
+  isolate_find_python || { echo "python3 is required to link the system tools." >&2; return 1; }
+  "$isolate_python" - "$1" "$isolate_nix_store" "${isolate_system_tools[@]}" <<'PY'
+import os, sys
+target, store, names = sys.argv[1], os.path.join(sys.argv[2], ""), sys.argv[3:]
+os.makedirs(target, exist_ok=True)
+for name in names:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        real = os.path.realpath(os.path.join(os.path.expanduser(directory) or ".", name))
+        if real.startswith(store) and os.path.isfile(real) and os.access(real, os.X_OK):
+            os.symlink(real, os.path.join(target, name))
+            break
+PY
+}
+
+isolate_realpath() {
+  isolate_find_python || return 1
+  "$isolate_python" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null
+}
+
+# Find a writable temp directory: TMPDIR, /tmp, or one inside the source tree.
+isolate_prepare_tmpdir() {
+  local dir probe root
+  for dir in "${TMPDIR:-/tmp}" /tmp; do
+    # mktemp creates a new file; a fixed name could be a planted symlink.
+    if probe="$(mktemp "$dir/.cursor-review-write.XXXXXX" 2>/dev/null)"; then
+      rm -f "$probe"
+      export TMPDIR="$dir"
+      return 0
+    fi
+  done
+  root="$PWD"
+  if [[ -d "$PWD/node_modules" && -w "$PWD/node_modules" ]]; then
+    root="$PWD/node_modules"
+  fi
+  TMPDIR="${root}/.cursor-review-tmp"
+  mkdir -p "$TMPDIR" || return 1
+  export TMPDIR
+}
+
 # Print the regular file that should be placed on the boundary PATH under the
 # requested tool name. /usr/bin and /bin are already on that PATH. /usr/local
 # is not, and a symlink there often points at the reviewer home, which is not
@@ -191,10 +283,15 @@ isolate_tool_file() {
   local name="$1" host real
   host="$(command -v "$name" 2>/dev/null || true)"
   [[ -n "$host" && -e "$host" ]] || return 1
-  real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$host" 2>/dev/null || true)"
+  real="$(isolate_realpath "$host" || true)"
   [[ -n "$real" && -f "$real" && -x "$real" ]] || return 1
   case "$real" in
     /usr/bin/*|/bin/*) return 1 ;;
+    "$isolate_nix_store"/*)
+      if isolate_nix_layout && isolate_system_tool "$name"; then
+        return 1
+      fi
+      ;;
   esac
   printf '%s\n' "$real"
 }
@@ -272,6 +369,8 @@ isolate_main() {
   [[ -n "$src" && -d "$src" ]] || isolate_unavailable "A readable --src directory is required." || return 2
   [[ "$(isolate_count command)" -gt 0 ]] || isolate_unavailable "A command after -- is required." || return 2
   isolate_check_names || return 2
+  # Staging runs python3 before the boundary starts.
+  isolate_find_python || isolate_unavailable "python3 is required to set up the boundary." || return 2
   src="$(cd "$src" && pwd)"
 
   isolate_mechanism >/dev/null || true
@@ -333,8 +432,21 @@ PY
   done <"$root/../readonly-mounts"
   rm -f "$root/../mount-tree.json" "$root/../readonly-mounts"
 }
+nix=""
+if [[ -L "$root/usr/bin/bash" ]]; then
+  # The links resolve both here and after the pivot. The caller's PATH does
+  # not exist there, and starts with setuid copies of mount and umount.
+  nix=1
+  PATH="$root/usr/bin"
+fi
 mkdir -p "$root/usr" "$root/etc" "$root/src" "$root/tmp" "$root/proc" "$root/dev" "$root/oldroot" "$root/opt/tools" "$root/home/reviewer"
-readonly_bind /usr "$root/usr"
+if [[ -n "$nix" ]]; then
+  mkdir -p "$root/nix/store"
+  readonly_bind /nix/store "$root/nix/store"
+  readonly_bind "$root/usr" "$root/usr"
+else
+  readonly_bind /usr "$root/usr"
+fi
 readonly_bind /etc "$root/etc"
 ln -sfn usr/bin "$root/bin"
 ln -sfn usr/lib "$root/lib"
@@ -386,6 +498,7 @@ if [[ -f "$root/tool-binds" ]]; then
 fi
 cd "$root"
 pivot_root . oldroot
+[[ -z "$nix" ]] || PATH=/usr/bin
 mount -t proc proc /proc
 umount -l /oldroot
 rmdir /oldroot 2>/dev/null || true
@@ -400,6 +513,9 @@ EOF
   chmod 0755 "$enter"
   isolate_write_init "$root"
   isolate_write_tools "$root"
+  if isolate_nix_layout; then
+    isolate_link_tools "$root/usr/bin"
+  fi
   local -a bind_args=()
   local spec host dest i n
   n="$(isolate_count ro_binds)"
@@ -505,7 +621,7 @@ isolate_write_argv() {
     echo "A command after -- is required." >&2
     return 2
   fi
-  python3 - "${command[@]}" >"$root/argv.json" <<'PY'
+  "$isolate_python" - "${command[@]}" >"$root/argv.json" <<'PY'
 import json, sys
 json.dump(sys.argv[1:], sys.stdout)
 PY
@@ -696,22 +812,52 @@ isolate_darwin_allow() {
 
 # Allow one executable or one library file. A directory allow would include
 # neighboring credentials, so a selected tool never grants its prefix.
+# Seatbelt checks the resolved file, not a symlink to it.
 isolate_darwin_allow_file() {
-  local path
-  [[ -f "$1" ]] || return 0
-  path="$(isolate_profile_quote "$1")" || return 2
+  local path real i n existing
+  [[ -e "$1" ]] || return 0
+  real="$(isolate_realpath "$1" || true)"
+  [[ -n "$real" && -f "$real" ]] || return 0
+  path="$(isolate_profile_quote "$real")" || return 2
+  n="$(isolate_count darwin_files)"
+  i=0
+  while [[ "$i" -lt "$n" ]]; do
+    existing="$(isolate_at darwin_files "$i")"
+    [[ "$existing" == "$path" ]] && return 0
+    i=$((i + 1))
+  done
   darwin_files+=("$path")
 }
 
-# Record absolute shared libraries the binary names. Do not infer a prefix.
+isolate_darwin_noted() {
+  local path="$1" i n existing
+  n="$(isolate_count darwin_noted)"
+  i=0
+  while [[ "$i" -lt "$n" ]]; do
+    existing="$(isolate_at darwin_noted "$i")"
+    [[ "$existing" == "$path" ]] && return 0
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Record absolute shared libraries the binary names, following symlinks and
+# the libraries those files name. /usr and /System are already readable.
+# Do not infer a prefix.
 isolate_darwin_note_dependencies() {
-  local bin="$1" listing line dep
-  [[ -f "$bin" ]] || return 0
+  local bin="$1" real listing line dep
+  [[ -e "$bin" ]] || return 0
+  real="$(isolate_realpath "$bin" || true)"
+  [[ -n "$real" && -f "$real" ]] || return 0
+  if isolate_darwin_noted "$real"; then
+    return 0
+  fi
+  darwin_noted+=("$real")
   listing=""
   if command -v otool >/dev/null 2>&1; then
-    listing="$(otool -L "$bin" 2>/dev/null || true)"
+    listing="$(otool -L "$real" 2>/dev/null || true)"
   elif command -v ldd >/dev/null 2>&1; then
-    listing="$(ldd "$bin" 2>/dev/null || true)"
+    listing="$(ldd "$real" 2>/dev/null || true)"
   fi
   [[ -n "$listing" ]] || return 0
   while IFS= read -r line; do
@@ -724,9 +870,264 @@ isolate_darwin_note_dependencies() {
     dep="${dep#"${dep%%[![:space:]]*}"}"
     dep="${dep%"${dep##*[![:space:]]}"}"
     case "$dep" in
-      /*) isolate_darwin_allow_file "$dep" || return 2 ;;
+      @executable_path/*|@loader_path/*) dep="${real%/*}/${dep#*/}" ;;
+    esac
+    case "$dep" in
+      /usr/*|/System/*|/bin/*) ;;
+      /*)
+        isolate_darwin_allow_file "$dep" || return 2
+        isolate_darwin_note_dependencies "$dep" || return 2
+        ;;
     esac
   done <<< "$listing"
+}
+
+# Allow Python's standard library and the libraries its extension modules
+# link, not the install prefix.
+isolate_darwin_allow_python_runtime() {
+  local name="$1" bin stdlib dyn so
+  case "$name" in
+    python|python3|python3.*) ;;
+    *) return 0 ;;
+  esac
+  bin="$(command -v "$name" 2>/dev/null || true)"
+  [[ -n "$bin" && -x "$bin" ]] || return 0
+  stdlib="$("$bin" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))' 2>/dev/null || true)"
+  [[ -n "$stdlib" && -d "$stdlib" ]] || return 0
+  stdlib="$(cd "$stdlib" && pwd -P)" || return 0
+  isolate_darwin_allow "$stdlib" || return 2
+  local dep listing
+  # Not a process substitution: the Linux sandbox has no /dev/fd.
+  listing=$("$bin" -c '
+import os, subprocess, sysconfig
+stdlib = os.path.realpath(sysconfig.get_path("stdlib"))
+dyn = os.path.join(stdlib, "lib-dynload")
+pending = []
+if os.path.isdir(dyn):
+    pending.extend(
+        os.path.join(dyn, name)
+        for name in os.listdir(dyn)
+        if os.path.isfile(os.path.join(dyn, name))
+    )
+seen = set()
+while pending:
+    path = pending.pop()
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        continue
+    if real in seen or not os.path.isfile(real):
+        continue
+    seen.add(real)
+    covered = real == stdlib or real.startswith(stdlib + os.sep) or real.startswith(("/usr/", "/System/", "/bin/"))
+    if not covered:
+        print(real)
+    try:
+        out = subprocess.check_output(["otool", "-L", real], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        continue
+    for line in out.splitlines()[1:]:
+        linked = line.strip().split(" (", 1)[0]
+        if linked.startswith("/"):
+            pending.append(linked)
+' || true)
+  while IFS= read -r dep; do
+    [[ -n "$dep" ]] || continue
+    isolate_darwin_allow_file "$dep" || return 2
+  done <<< "$listing"
+}
+
+# macOS's own python3 launches an interpreter outside the system directories.
+isolate_darwin_python_file() {
+  case "$1" in
+    python|python3|python3.*) ;;
+    *) return 1 ;;
+  esac
+  "$1" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null
+}
+
+# Seatbelt refuses setuid ps. This stand-in prints arguments, never the
+# environment that follows them in the same buffer.
+isolate_darwin_install_ps() {
+  local py=""
+  if [[ -e "$darwin_tools/python3" ]]; then
+    py="$(isolate_realpath "$darwin_tools/python3" || true)"
+  elif [[ -e "$darwin_tools/python" ]]; then
+    py="$(isolate_realpath "$darwin_tools/python" || true)"
+  fi
+  [[ -n "$py" && -x "$py" ]] || return 0
+  rm -f "$darwin_tools/ps" || return 2
+  {
+    printf '#!%s\n' "$py"
+    cat << 'EOF'
+import ctypes, struct, sys
+
+lib = libc = ctypes.CDLL(None, use_errno=True)
+PROC_ALL_PIDS = 1
+PROC_PIDTBSDINFO = 3
+INFO_SIZE = 136
+
+def arguments(pid):
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    size = ctypes.c_size_t(ctypes.sizeof(buf))
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    data = buf.raw[: size.value]
+    argc = struct.unpack_from("<i", data, 0)[0]
+    if argc < 0 or argc > 4096:
+        return None
+    offset = 4
+    while offset < len(data) and data[offset] != 0:
+        offset += 1
+    while offset < len(data) and data[offset] == 0:
+        offset += 1
+    args = []
+    for _ in range(argc):
+        if offset >= len(data):
+            return None
+        end = data.find(b"\0", offset)
+        if end < 0:
+            return None
+        args.append(data[offset:end].decode("utf-8", "replace"))
+        offset = end + 1
+    return " ".join(args)
+
+def info(pid):
+    raw = ctypes.create_string_buffer(INFO_SIZE)
+    if lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, raw, INFO_SIZE) != INFO_SIZE:
+        return None
+    data = raw.raw
+    pid_v, ppid = struct.unpack_from("<II", data, 12)
+    pgid = struct.unpack_from("<I", data, 100)[0]
+    status = struct.unpack_from("<I", data, 4)[0]
+    comm = data[48:64].split(b"\0", 1)[0].decode("utf-8", "replace")
+    command = arguments(pid_v)
+    if not command:
+        command = comm
+    if status == 4:
+        stat = "T"
+    elif status == 5:
+        stat = "Z"
+    else:
+        stat = "S"
+    return {
+        "pid": pid_v,
+        "ppid": ppid,
+        "pgid": pgid,
+        "stat": stat,
+        "command": command,
+        "args": command,
+        "comm": comm,
+    }
+
+def all_pids():
+    n = lib.proc_listpids(PROC_ALL_PIDS, 0, None, 0)
+    if n <= 0:
+        return []
+    buf = ctypes.create_string_buffer(n)
+    n = lib.proc_listpids(PROC_ALL_PIDS, 0, buf, n)
+    if n <= 0:
+        return []
+    count = n // 4
+    return [pid for pid in struct.unpack_from("<" + "I" * count, buf.raw) if pid]
+
+def parse(argv):
+    pids = []
+    columns = []
+    selected = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            break
+        if not arg.startswith("-") or arg == "-":
+            i += 1
+            continue
+        j = 1
+        while j < len(arg):
+            flag = arg[j]
+            if flag in "axAeuwdfghjlmrsvc":
+                j += 1
+                continue
+            if flag in ("p", "o"):
+                rest = arg[j + 1 :]
+                if rest == "":
+                    i += 1
+                    if i >= len(argv):
+                        break
+                    rest = argv[i]
+                if flag == "p":
+                    selected = True
+                    pids.extend(part for part in rest.replace(" ", ",").split(",") if part)
+                else:
+                    columns.append(rest)
+                break
+            j += 1
+        i += 1
+    return selected, pids, columns
+
+def main():
+    selected, pids, columns = parse(sys.argv[1:])
+    if not columns:
+        columns = ["pid=", "command="]
+    specs = []
+    for column in columns:
+        for part in column.split(","):
+            part = part.strip()
+            if part:
+                specs.append(part)
+    header = not all(spec.endswith("=") for spec in specs)
+    keys = [spec[:-1] if spec.endswith("=") else spec for spec in specs]
+    if selected:
+        source = []
+        for part in pids:
+            try:
+                source.append(int(part))
+            except ValueError:
+                pass
+    else:
+        source = all_pids()
+    rows = []
+    for pid in source:
+        row = info(pid)
+        if row is not None:
+            rows.append(row)
+    if not selected:
+        rows.sort(key=lambda row: row["pid"])
+    if header:
+        print(" ".join(keys))
+    for row in rows:
+        print(" ".join(str(row.get(key, "")) for key in keys))
+    if selected and not rows:
+        return 1
+    return 0
+
+sys.exit(main())
+EOF
+  } >"$darwin_tools/ps" || return 2
+  chmod 755 "$darwin_tools/ps" || return 2
+}
+
+# A second profile cannot be applied; run the command in the current one.
+isolate_darwin_install_sandbox_exec() {
+  rm -f "$darwin_tools/sandbox-exec" || return 2
+  cat >"$darwin_tools/sandbox-exec" << 'EOF' || return 2
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f|-p|-D) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+EOF
+  chmod 755 "$darwin_tools/sandbox-exec" || return 2
 }
 
 # Materialize selected tools and the profile. Does not call sandbox-exec.
@@ -740,13 +1141,17 @@ isolate_darwin_prepare() {
   # would deny every access to src, the home and the temp directory.
   src="$(cd "$src" && pwd -P)" || return 2
   darwin_files=()
+  darwin_noted=()
   darwin_home="$(mktemp -d "${TMPDIR:-/tmp}/cursor-isolate-home.XXXXXX")"
-  darwin_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-isolate-tmp.XXXXXX")"
+  # Not "isolate": a launcher test rejects "late" in output that has this path.
+  darwin_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-review-tmp.XXXXXX")"
   darwin_tools="$(mktemp -d "${TMPDIR:-/tmp}/cursor-isolate-tools.XXXXXX")"
   darwin_profile="$(mktemp "${TMPDIR:-/tmp}/cursor-isolate-profile.XXXXXX")"
   darwin_home="$(cd "$darwin_home" && pwd -P)" || return 2
   darwin_tmp="$(cd "$darwin_tmp" && pwd -P)" || return 2
   darwin_tools="$(cd "$darwin_tools" && pwd -P)" || return 2
+  # Git's own template directory is unreadable here.
+  mkdir -p "$darwin_tmp/git-templates" || return 2
   virt_from=()
   virt_to=()
   darwin_command=()
@@ -777,17 +1182,20 @@ isolate_darwin_prepare() {
   while [[ "$i" -lt "$n" ]]; do
     name="$(isolate_at tools "$i")"
     i=$((i + 1))
-    real="$(isolate_tool_file "$name" || true)"
+    isolate_darwin_allow_python_runtime "$name" || return 2
+    real="$(isolate_tool_file "$name" || isolate_darwin_python_file "$name" || true)"
     [[ -n "$real" ]] || continue
     ln -sfn "$real" "$darwin_tools/$name"
     isolate_darwin_allow_file "$real" || return 2
     isolate_darwin_note_dependencies "$real" || return 2
   done
+  isolate_darwin_install_ps || return 2
+  isolate_darwin_install_sandbox_exec || return 2
   for path in \
     /usr /bin /System /Library \
     /System/Volumes/Preboot/Cryptexes/OS \
     /System/Volumes/Preboot/Cryptexes/App \
-    /private/etc /private/var/db/dyld /dev \
+    /private/etc /private/var/db/dyld /private/var/db/timezone /dev \
     "$src" "$darwin_home" "$darwin_tmp" "$darwin_tools"
   do
     isolate_darwin_allow "$path" || return 2
@@ -871,13 +1279,18 @@ isolate_darwin() {
   trap isolate_darwin_cleanup EXIT
   isolate_darwin_prepare "$src" || return 2
   env_args=(
-    "PATH=${darwin_tools}:/usr/bin:/bin"
+    "PATH=${darwin_tools}:/usr/bin:/bin:/usr/sbin"
+    "TMPPREFIX=${darwin_tmp}/zsh"
     "HOME=${darwin_home}"
     "TMPDIR=${darwin_tmp}"
     "USER=reviewer"
     "LOGNAME=reviewer"
     "LANG=${LANG:-C.UTF-8}"
     "CI=1"
+    "CURSOR_ISOLATE_SANDBOX=1"
+    # Git's system config can be outside the readable trees.
+    "GIT_CONFIG_NOSYSTEM=1"
+    "GIT_TEMPLATE_DIR=${darwin_tmp}/git-templates"
   )
   n="$(isolate_count env_names)"
   i=0
@@ -905,6 +1318,10 @@ isolate_darwin() {
   trap - EXIT
   return "$status"
 }
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  isolate_prepare_tmpdir || true
+fi
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   isolate_main "$@"

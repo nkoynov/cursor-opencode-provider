@@ -38,23 +38,12 @@ import {
   armCursorShellCreate,
   captureCursorShellResult,
   captureCursorShellFailure,
-  capturedCursorShellOutcome,
-  cursorShellExitCode,
-  forgetCursorShellOutcome,
+  mergeShellCaptureMetadata,
   prepareCursorShellCreate,
   prepareCursorShellArgs,
   releaseCursorShellEnv,
   sanitizeRegisteredCursorShellOutput,
 } from "./shell-timeout.js"
-import {
-  forgetBackgroundShells,
-  noteAgentShellCommand,
-  noteAgentShellCommandEnded,
-  noteSessionExecution,
-  registerBackgroundShellNotifier,
-  watchBackgroundShell,
-  type BackgroundShellNotifier,
-} from "./background-shell-notice.js"
 import { applyCursorProviderInventory, CURSOR_INTEGRATION_ID, shortVariantAliases } from "./opencode2/catalog.js"
 import {
   applyCursorIntegration,
@@ -80,6 +69,8 @@ import {
   hostAgentSwitchPromptText,
   setHostAgentModeSwitch,
 } from "./host-agent-mode.js"
+import { forgetShellCompletions } from "./shell-completion.js"
+import { recordNativeShellExit } from "./shell-native.js"
 import {
   clearActiveCursorMode,
 } from "./protocol/switch-mode.js"
@@ -205,9 +196,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     let disposeHostAgentModeSwitch: (() => void) | undefined
     trace(`opencode2 plugin: setup directory=${workspaceRoot}`)
     const hasShellEnvHook = typeof ctx.shell?.hook === "function"
-    const synthetic = ctx.session.synthetic
-    const shellNotifier: BackgroundShellNotifier | undefined = synthetic ? (note) => synthetic(note) : undefined
-    const disposeShellNotifier = shellNotifier && registerBackgroundShellNotifier(shellNotifier)
     const permissionCalls = new Map<string, PendingPermissionCall>()
     const rememberRefusal = (id: string, refusal: ToolRefusal) => {
       refusals.delete(id)
@@ -279,13 +267,12 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
             ? ctx.session.prompt
             : undefined
       disposeHostAgentModeSwitch = setHostAgentModeSwitch(
-        async ({ sessionID, agent, selectOnly }) => {
+        async ({ sessionID, agent }) => {
           // OpenCode answers a plan/build switch with a synthetic note from an
           // event subscriber. Continuing before that note is enqueued lets it
           // miss the first step's promotion, so the host writes its per-request
           // copy too and both land at the next step. Wait for the host's note.
-          const resumes = continueTurn && !selectOnly
-          const reaction = resumes && hostEventsObserved
+          const reaction = continueTurn && hostEventsObserved
             ? waitForHostSwitchReaction(sessionID, agent, HOST_SWITCH_REACTION_TIMEOUT_MS)
             : undefined
           try {
@@ -296,7 +283,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           }
           // switchAgent only publishes AgentSelected and leaves the session idle.
           // Continue under the new agent the same way OpenCode 1.x promptAsync does.
-          if (resumes) {
+          if (continueTurn) {
             if (reaction) {
               trace(
                 `host-agent-mode: ${await reaction.reacted ? "host enqueued its" : "no host"} switch note ` +
@@ -311,7 +298,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         },
         {
           ...(continueTurn ? { resumesTurn: true } : {}),
-          selects: true,
+          select: async ({ sessionID, agent }) => { await switchAgent({ sessionID, agent }) },
           accepts: ({ hostAgent, agent }) => hostAgent !== agent,
         },
       )
@@ -499,8 +486,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         if (!isShellTool(event.tool) || typeof event.input !== "object" || event.input === null) return
         const executionID = toolExecutionID(event)
         const input = event.input as Record<string, unknown>
-        forgetCursorShellOutcome(executionID)
-        if (typeof input.command === "string") noteAgentShellCommand(event.sessionID, executionID, input.command)
         prepareCursorShellArgs(executionID, input, {
           deferToShellHook: hasShellEnvHook,
           preferWrapperCommand: !hasShellEnvHook,
@@ -527,20 +512,20 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           // per-tool output (shell: `{ output: string, ... }`) and the
           // model-facing text lives on `content`. Sanitize every string
           // location; non-strings pass through via the guards in shell-timeout.
+          // Merge structured shell fields (shellID / pid / status) so a host
+          // background-at-timeout can be classified without relying on text alone.
+          const captureMeta = mergeShellCaptureMetadata(
+            result.metadata as Record<string, unknown> | undefined,
+            result.output && typeof result.output === "object"
+              ? result.output as Record<string, unknown>
+              : undefined,
+          )
           if (typeof result.output === "string") {
-            result.output = captureCursorShellResult(
-              executionID,
-              result.output,
-              result.metadata as Record<string, unknown> | undefined,
-            )
+            result.output = captureCursorShellResult(executionID, result.output, captureMeta)
           } else if (result.output && typeof result.output === "object") {
             const structured = result.output as Record<string, unknown>
             if (typeof structured.output === "string") {
-              structured.output = captureCursorShellResult(
-                executionID,
-                structured.output,
-                result.metadata as Record<string, unknown> | undefined,
-              )
+              structured.output = captureCursorShellResult(executionID, structured.output, captureMeta)
             }
           }
           if (typeof result.content === "string") {
@@ -564,9 +549,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
               metadata.output = sanitizeRegisteredCursorShellOutput(executionID, metadata.output)
             }
           }
-          if (shellNotifier) watchCursorBackgroundShell(executionID, event.sessionID, shellNotifier)
         } finally {
-          noteAgentShellCommandEnded(executionID, Date.now(), shellExitCode(executionID, event), event.status !== "completed")
           releaseCursorShellEnv(executionID)
         }
       }),
@@ -660,8 +643,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         }
         delete event.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
         delete event.options[CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION]
-        // Compaction cannot approve a plan; its session read stays best effort,
-        // like the classic plugin, which reads no rules for it.
+        // A compaction that delivers a plan approval applies the held turn's
+        // rules. Its own session read stays best effort and reads none, like
+        // the classic plugin.
         if (event.agent === "compaction") {
           await rememberSessionDirectory(event.sessionID)
           return
@@ -926,7 +910,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       disposed = true
       clearInterval(retry)
       unsubscribe?.()
-      disposeShellNotifier?.()
       releasePermissionCalls()
       await saveOpenTurnsForShutdown()
       disposeHostAgentModeSwitch?.()
@@ -1020,8 +1003,10 @@ function subscribeSessionActivity(
             trace(`host compaction: persistence failed: ${String(error)}`)
           })
         }
+        if (event.type === "shell.exited" && typeof payload?.id === "string") {
+          recordNativeShellExit(payload.id, payload.status, payload.exit)
+        }
         applySessionActivity(event, onCredentialSwitch)
-        applyBackgroundShellLifecycle(event)
         onToolEvent?.(event)
         onEvent?.()
       }
@@ -1033,32 +1018,6 @@ function subscribeSessionActivity(
   } catch {
     return undefined
   }
-}
-
-const EXECUTION_PHASES = ["started", "succeeded", "failed", "interrupted"] as const
-type ExecutionPhase = (typeof EXECUTION_PHASES)[number]
-
-function applyBackgroundShellLifecycle(event: any): void {
-  const type = typeof event?.type === "string" ? event.type : ""
-  const payload = eventPayload(event)
-  const sessionID = payload?.sessionID ?? payload?.info?.id
-  if (typeof sessionID !== "string" || !sessionID) return
-  if (type === "session.deleted") {
-    forgetBackgroundShells(sessionID)
-    return
-  }
-  const phase = type.slice("session.execution.".length) as ExecutionPhase
-  if (type.startsWith("session.execution.") && EXECUTION_PHASES.includes(phase)) noteSessionExecution(sessionID, phase)
-}
-
-function shellExitCode(executionID: string, event: { status: string; result?: any }): number | undefined {
-  return cursorShellExitCode(executionID, event.status === "completed" ? event.result?.metadata?.exit : undefined)
-}
-
-function watchCursorBackgroundShell(executionID: string, sessionID: string, notifier: BackgroundShellNotifier): void {
-  const outcome = capturedCursorShellOutcome(executionID)
-  if (outcome?.kind !== "backgrounded" || !outcome.outputFile) return
-  watchBackgroundShell({ sessionID, shellId: outcome.shellId, pid: outcome.pid, file: outcome.outputFile, command: outcome.command, notifier })
 }
 
 function applySessionActivity(event: any, onCredentialSwitch?: () => void): void {
@@ -1089,6 +1048,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
     case "session.deleted": {
       const id = payload?.sessionID ?? info?.id
       if (id) {
+        forgetShellCompletions(id)
         sessionActivity.removeSession(id)
         clearSessionTodos(id)
         forgetEarlySteers(id)

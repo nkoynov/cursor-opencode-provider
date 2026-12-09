@@ -126,8 +126,8 @@ See [conversation persistence](../README.md#known-limitations).
 OpenCode's compaction on a Cursor model is Cursor's own summary
 (`summarize_action`, as Cursor CLI's `/summarize`). The provider ignores the
 compaction prompt's template and streams Cursor's summary as the reply, so its
-sections follow Cursor's layout. The conversation id stays the same and the next
-turn continues on the summarized checkpoint. When the compaction comes while
+sections follow Cursor's layout. In-place compaction keeps the conversation id,
+and the next turn continues on the summarized checkpoint. When compaction comes while
 Cursor waits on tool results, the provider first ends that turn, as a new user
 turn would: the plugin reads the step's tool results from the session's
 messages, the provider delivers them, cancels any call without one (saying the
@@ -145,11 +145,23 @@ conversation the session agent's system rule once, instead of resending the
 agent's prompt as a context update. The plugin reads the session's
 messages to see whether another model gave the latest answer; if it cannot
 read them, the provider imports too. Only completed compaction summaries count.
-A failed history import leaves the prior checkpoint eligible for a retry.
-A Stop cancels a summary in progress and
-the conversation keeps its checkpoint. A summary Cursor reports as failed, or
+History-import setup, upload and stream failures share the provider's Run retry
+budget. A credential Cursor rejects is renewed once, as in an ordinary turn.
+A failed import keeps the prior checkpoint. If that checkpoint lacks tool results
+Cursor received in a turn that never ended, the next turn rebuilds from the host
+history, also after a Run error or a restart. Stop cancels the import, including
+any retry wait, or the summary in progress. A summary Cursor reports as failed, or
 that is empty, model marker tokens or under 100 visible characters, is asked
-for once more. A failed summary fails the compaction; nothing is reseeded.
+for once more. If the summary still fails, compaction ends and the last checkpoint stays
+available, including any successful history import. After an import whose latest
+answer is only tool calls, a failed summary still leaves that import in place for
+the next turn or compaction.
+
+Host notes the conversation's checkpoint holds, such as nested `AGENTS.md`
+instructions, stay with that checkpoint across turns. When a summary or a history
+import replaces it, the next turn sends those notes again (after a restart too),
+up to the newest 64K characters. A failed or stopped import does not resend notes
+the prior checkpoint already holds. A failed summary repeats nothing.
 
 ## Planning and session edit rules
 
@@ -176,7 +188,10 @@ classic plugin reads native `permission` rules, retries a failed session lookup
 once, and blocks CreatePlan and implementing mode switches if the rules remain
 unreadable. Ordinary requests and native tool permission checks still work;
 lookup failure is not treated as an empty ruleset. A saved plan held by an edit
-deny ends its turn before any queued tool can execute. Compaction reads no rules.
+deny ends its turn before any queued tool can execute. Compaction reads no
+rules; a plan approval it delivers for a waiting turn follows that turn's rules.
+OpenCode continues a compacted turn under its old agent, so the approved switch
+to build applies when that turn ends.
 Rule changes reach held tool continuations too; lifting a deny replaces its
 earlier reminder without bypassing the normal plan review, including when a
 deferred note restores an older deny. Ordinary tool steps without a deny to
@@ -227,6 +242,19 @@ Terminal-record headers and footers stay out of command stdout, including
 when completion races a timeout or background handoff. A handoff result holds
 only the foreground window's output; later output stays in the terminal file.
 
+OpenCode 1.x has no background jobs: soft-background and spawn stay on the
+classic supervisor / wrapper fallback. When a Cursor-managed background or
+soft-background shell finishes (or its supervisor dies), the provider posts one
+`<background-result kind="shell" …>` host note for that shell id: it continues a
+held Run, or starts a turn through `session.promptAsync` with a synthetic part
+when the session is idle. An AwaitShell that already returned the final state,
+or a read of the terminal record that includes its footer, suppresses the
+notice; Stop drops queued completions. The notice of a shell that a signal ended
+during, or within 10 seconds after, the session's own `kill`, `pkill`, `killall` or `fuser`
+command starts no turn and waits for your next message. Unmanaged wrappers (native Windows, or
+when runtime storage was never advertised) still have no completion notice.
+An idle session can also receive these completions after the server restarts.
+
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command
 output, and failed shell streams retain partial output alongside their error.
@@ -254,7 +282,8 @@ including while a turn is opening or recovering.
 OpenCode retries a transient failure after only text or reasoning when the
 turn has no new checkpoint. An unfinished tool display row also permits retry
 if no exec or started tool lifecycle arrived; it closes without execution.
-Stateful activity stays a replay barrier. Like Cursor CLI, an active Run with no
+Stateful activity stays a replay barrier; Cursor summarizing an oversized
+history inside the turn is not one. Like Cursor CLI, an active Run with no
 pending host work fails after 30 s without an inbound frame; heartbeats and
 partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop after completed tool
@@ -314,3 +343,4 @@ See [retry limits](../README.md#retry-limits) for classification and SDK options
 | Empty or stale model list | Delete `<host-cache>/cursor-models.json` (default `~/.cache/opencode/`) and restart. Existing Cursor auth is enough to refill the cache. |
 | Image save / web search missing | You loaded v2 without the classic `plugin` entry. Keep both. |
 | `401` / "sign in to Cursor again" | A browser login renews itself through Cursor's `/oauth/token` and is saved back to `auth.json`; an API-key login re-exchanges its stored key. Run `opencode auth login` → **cursor** again when the error says the session was ended, the key was rejected, or the login was saved without its key (API-key logins made before the key was kept in `metadata.apiKey`). |
+| Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request (final, no token renewal), not as a failed login. Do not re-authenticate for that message. |

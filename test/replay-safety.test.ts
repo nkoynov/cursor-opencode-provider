@@ -206,6 +206,14 @@ describe("Cursor-side waits", () => {
       .toMatchObject({ replaySafe: false, replayBarrier: "stateful" })
   })
 
+  it("only identifies an AwaitShell final result for the task it named", () => {
+    const final = bytes(4, bytes(1, [...task, ...number(7, 0)]))
+    const wrongTask = bytes(4, bytes(1, text(1, "17")))
+    expect(analyze(true, taskArgs, final)?.finalWaitArgs).toEqual(analyze(false, taskArgs)?.waitArgs)
+    expect(analyze(true, taskArgs, wrongTask)?.finalWaitArgs).toBeUndefined()
+    expect(analyze(true, taskArgs, bytes(3))?.finalWaitArgs).toBeUndefined()
+  })
+
   it.each([
     ["a finished task's exit code", taskArgs, bytes(4, bytes(1, [...task, ...number(7, 0)]))],
     ["a finished task without an exit code", taskArgs, bytes(4, bytes(1, task))],
@@ -213,6 +221,7 @@ describe("Cursor-side waits", () => {
     ["a wake reason", taskArgs, bytes(4, bytes(2, [...task, ...text(7, "user_message")]))],
     ["an error", taskArgs, bytes(3, text(1, "no such task"))],
     ["a result outside success", taskArgs, bytes(2, task)],
+    ["an unknown success variant", taskArgs, bytes(4, bytes(3, task))],
     ["an unknown result field", taskArgs, bytes(4, bytes(2, [...task, ...number(9, 1)]))],
     ["a repeated task id", taskArgs, bytes(4, bytes(2, [...task, ...text(1, "7")]))],
     ["no task id", taskArgs, bytes(4, bytes(2, number(2, 30_000)))],
@@ -327,6 +336,13 @@ describe("interaction update analysis", () => {
     const styled = updateFrame(4, [...text, ...varint(2 << 3), 1])
     expect(analyzeReplayFrame(styled, { interactionUpdate: { thinking_delta: { text: "hm" } } }))
       .toEqual({ barrier: undefined })
+  })
+
+  it("accepts Cursor's in-turn summary of an oversized input", () => {
+    // summary_started #10, summary{summary} #9, summary_completed #11.
+    expect(analyzeReplayFrame(updateFrame(10, []), { interactionUpdate: { summary_started: {} } }).barrier).toBeUndefined()
+    expect(analyzeReplayFrame(updateFrame(9, text), { interactionUpdate: { summary: { summary: "hm" } } }).barrier).toBeUndefined()
+    expect(analyzeReplayFrame(updateFrame(11, []), { interactionUpdate: { summary_completed: {} } }).barrier).toBeUndefined()
   })
 
   it("keeps the barrier for undeclared updates and unknown delta fields", () => {
@@ -915,15 +931,6 @@ describe("display tool lifecycle", () => {
     expect(resumed.sinceCheckpoint).toBeUndefined()
     expect(uncoveredExecs(resumed, new Set(["run-1:3"])).map(exec => exec.id)).toEqual([1, 5])
     expect(state.execs?.map(exec => exec.id)).toEqual([1, 2, 3, 4, 5, 6, 7])
-  })
-
-  it("marks only the attempt for provider state a rebuild cannot carry", () => {
-    const state: ReplaySafetyState = {}
-    new AttemptReplaySafety("run-1", state).recordUnrepresentable("background-shell-end-read")
-    expect(state.attempt?.unrepresentable).toBe(true)
-    expect(state.historyRebaseUnsafe).toBeUndefined()
-    new AttemptReplaySafety("run-1", state)
-    expect(state.attempt).toEqual({})
   })
 
   it("records the provider's own host calls under their exec ids", () => {

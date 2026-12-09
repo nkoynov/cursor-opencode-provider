@@ -18,7 +18,7 @@ import {
 } from "../src/transport/connect.js"
 import { createCursor } from "../src/index.js"
 import { resetClientVersionCache } from "../src/protocol/client-version.js"
-import { CursorProtocolError, CursorTransportError } from "../src/errors.js"
+import { CursorContentRefusalError, CursorProtocolError, CursorTransportError } from "../src/errors.js"
 import { useTempHostCache } from "./host-cache.js"
 
 useTempHostCache()
@@ -259,6 +259,17 @@ describe("Run transport lifecycle", () => {
     })
     expect(error.message).toContain("gRPC status 14")
     expect(error.message).toContain("upstream unavailable")
+  })
+
+  it("names Cursor's content refusal in trailers once", () => {
+    const refusal = "The provider refused to serve this request based on the content"
+    const error = cursorRunTerminationError({
+      responseStatus: 200,
+      responseHeaders: { "grpc-status": "0" },
+      responseTrailers: { "grpc-status": "16", "grpc-message": refusal },
+    })
+    expect(error).toBeInstanceOf(CursorContentRefusalError)
+    expect(error.message).toBe(`Cursor refused the request: ${refusal}`)
   })
 
   it("retains HTTP response diagnostics when a Run ends remotely", () => {

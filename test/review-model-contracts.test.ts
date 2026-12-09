@@ -108,19 +108,12 @@ test("the isolated contract uses the trusted harness file and the subject's impl
 // Stub process invocations, while keeping the real result reader and gate.
 const contractProcessAdapter = `
   check_run_isolated() {
-    local code=0 label status
+    local code=0 status
     fixture_run_isolated "$@" || code=$?
-    case "$*" in
-      *review-model-contracts.mjs*) label=MODEL_CONTRACTS ;;
-      *review-model-cache-contract.mjs*) label=MODEL_CACHE_CONTRACTS ;;
-      *review-retention-contracts.mjs*) label=RETENTION_CONTRACTS ;;
-      *review-supervisor-contracts.mjs*) label=SUPERVISOR_CONTRACTS ;;
-      *review-compaction-contracts.mjs*) label=COMPACTION_CONTRACTS ;;
-      *) return "$code" ;;
-    esac
-    if [[ "\${PROBE_INCOMPLETE:-}" != "$CHECK_TREE/$label" ]]; then
+    [[ -n "\${CHECK_CONTRACT_LABEL:-}" ]] || return "$code"
+    if [[ "\${PROBE_INCOMPLETE:-}" != "$CHECK_TREE/$CHECK_CONTRACT_LABEL" ]]; then
       case "$code" in 0) status=passed ;; 1) status=failed ;; *) return "$code" ;; esac
-      printf 'REVIEW_CONTRACT_COMPLETE=%s:%s\\n' "$label" "$status"
+      printf 'REVIEW_CONTRACT_COMPLETE=%s:%s\\n' "$CHECK_CONTRACT_LABEL" "$status"
     fi
     return "$code"
   }
@@ -195,7 +188,7 @@ test.each([
         *review-model-contracts.mjs*) return "$PROBE_MODEL" ;;
         *review-model-cache-contract.mjs*) return "$PROBE_CACHE" ;;
         *review-retention-contracts.mjs*) return "$PROBE_RETENTION" ;;
-        'bun test') return "$PROBE_UNITS" ;;
+        'bun test'*) return "$PROBE_UNITS" ;;
       esac
       return 0
     }
@@ -236,6 +229,7 @@ function gateScript(body: string) {
         *fetch*) return 0 ;;
         *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
         *archive*) return 0 ;;
+        *diff*src/shell-native.ts*) return 0 ;;
         *diff*) printf '%s' "\${PRICING_DIFF:-}" ;;
         *) return 1 ;;
       esac
@@ -313,7 +307,7 @@ test("a pricing diff checks the archived generator and a failed refresh blocks t
         echo "upstream pricing unavailable"
         return 1
       fi
-      if [[ "$*" == "bun test" ]]; then echo "unit tests ran"; fi
+      if [[ "$*" == "bun test"* ]]; then echo "unit tests ran"; fi
       return 0
     }
     check_run_live() { echo UNEXPECTED_LIVE; }
@@ -552,7 +546,7 @@ test.each(["bun run build", "bun run typecheck", "bun test"])("%s failure still 
     const result = spawnSync("bash", ["-c", gateScript(`
       check_prepare_base() { echo prepared > "$PROBE_PREPARED"; return 1; }
       fixture_run_isolated() {
-        if [[ "$*" == "$BLOCK_COMMAND" ]]; then return 1; fi
+        if [[ "$*" == "$BLOCK_COMMAND"* ]]; then return 1; fi
         return 0
       }
       check_run_live() { echo UNEXPECTED_LIVE; }
@@ -574,4 +568,46 @@ test.each(["bun run build", "bun run typecheck", "bun test"])("%s failure still 
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test("compaction retry failures compare by scenario and registered contracts need no adapter list", () => {
+  const result = spawnSync("bash", ["-c", gateScript(`
+    CHECK_CONTRACTS+=("CUSTOM_PROBE_CONTRACTS:node:review-custom-probe.mjs")
+    check_prepare_base() {
+      if [[ "\${base_ready:-0}" -eq 1 ]]; then return 0; fi
+      base_ready=1
+      base_tree="$(mktemp -d "\${TMPDIR:-/tmp}/cursor-pr-base.XXXXXX")"
+    }
+    fixture_run_isolated() {
+      if [[ "$*" == "bun test"* ]]; then
+        printf 'UNIT_LABEL=%s\\n' "\${CHECK_CONTRACT_LABEL:-none}"
+        return 0
+      fi
+      case "$*" in
+        *review-compaction-retry.mjs*)
+          echo 'COMPACTION_RETRY_CONTRACT=import-setup-retry:failed setup failed'
+          if [[ "$CHECK_TREE" == head ]]; then
+            echo 'COMPACTION_RETRY_CONTRACT=import-failed-refusal:failed refusal ignored'
+          fi
+          return 1
+          ;;
+      esac
+      return 0
+    }
+    check_run_live() { echo UNEXPECTED_LIVE; }
+  `)], { cwd: root, encoding: "utf8", env: {
+    ...process.env, CHECK_CONTRACT_LABEL: "LEAKED_FROM_CALLER",
+    CURSOR_REVIEW_TRUST: "1", CURSOR_REVIEW_TRUST_SHA: "a".repeat(40),
+    CURSOR_API_KEY: "test-only-no-credential",
+  } })
+  expect(result.status, result.stdout + result.stderr).toBe(1)
+  expect(result.stdout).toContain("CUSTOM_PROBE_CONTRACTS=passed")
+  expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACTS=failed exit=1")
+  expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACTS_NEW=COMPACTION_RETRY_CONTRACT=import-failed-refusal:failed refusal ignored")
+  expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACTS_PREEXISTING=COMPACTION_RETRY_CONTRACT=import-setup-retry:failed setup failed")
+  expect(result.stdout).toContain("UNIT_LABEL=none")
+  expect(result.stdout).toContain("UNIT_TESTS=passed")
+  expect(result.stdout).toContain("blocking=COMPACTION_RETRY_CONTRACTS")
+  expect(result.stdout).toContain("LIVE_TEST=skipped")
+  expect(result.stdout).not.toContain("UNEXPECTED_LIVE")
 })

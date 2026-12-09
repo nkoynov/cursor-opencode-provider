@@ -163,12 +163,15 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
   const status = auth
     ? (error.statusCode === 403 ? 403 : 401)
     : kind === undefined ? connectStatus : HOST_STATUS_BY_KIND[kind]
+  const refused = kind === "content-refusal"
   return new APICallError({
     message: sanitizeHostTerminalMessage(hostTerminalMessage(error, kind, context.modelId)),
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: status >= 500 ? NON_RETRYABLE_SERVER_STATUS : status,
     responseHeaders: { "x-should-retry": "false" },
+    // OpenCode 2 reports this code as `provider.content-filter`; 1.x shows the message.
+    ...(refused ? { data: { error: { code: "content_filter" } } } : {}),
     isRetryable: false,
     cause: error,
   })
@@ -198,20 +201,10 @@ const HOST_STATUS_BY_KIND: Readonly<Record<CursorFailureKind, number>> = {
   "content-refusal": 400,
 }
 
-// Cursor sends this refusal as `unauthenticated` + ERROR_UNAUTHORIZED (title "Unauthorized request."), with a working key.
-const CONTENT_REFUSAL_TEXT = /\brefused to serve this request based on (?:the|its) content\b/i
-
-/** Cursor's text says it refused the request for its content, whatever code and `ErrorDetails` enum carry it. */
-export function isContentRefusalText(...texts: ReadonlyArray<string | undefined>): boolean {
-  return texts.some((text) => text !== undefined && CONTENT_REFUSAL_TEXT.test(text))
-}
-
-/** The content refusal's own text along a wrapped failure's causes. */
-function contentRefusalText(error: CursorProviderError): string | undefined {
+/** The content refusal along a wrapped failure's causes. */
+function contentRefusalOf(error: CursorProviderError): CursorContentRefusalError | undefined {
   for (let current: unknown = error, depth = 0; current instanceof CursorProviderError && depth < 8; depth++) {
-    const texts = [current.cursorDetails?.detail, current.cursorDetails?.title, current.serverMessage]
-    const text = texts.find((candidate) => isContentRefusalText(candidate))
-    if (text) return text
+    if (current instanceof CursorContentRefusalError) return current
     current = current.cause
   }
   return undefined
@@ -233,7 +226,7 @@ function cursorDetailsOf(error: CursorProviderError): CursorErrorDetails | undef
  */
 export function cursorFailureKind(error: CursorProviderError): CursorFailureKind | undefined {
   if (error instanceof CursorAuthError) return "auth"
-  if (contentRefusalText(error)) return "content-refusal"
+  if (contentRefusalOf(error)) return "content-refusal"
   const details = cursorDetailsOf(error)
   if (details && (details.error !== 0 || details.title || details.detail)) {
     if (CURSOR_AUTH_ERRORS.has(details.error)) return "auth"
@@ -273,12 +266,7 @@ function hostTerminalMessage(error: CursorProviderError, kind: CursorFailureKind
       `(Cursor ERROR_PROVIDER_ERROR${status}). This is not your key or your usage; ` +
       "send the message again in a moment or switch to another model."
   }
-  if (kind === "content-refusal") {
-    const text = contentRefusalText(error)!.trim().replace(/\.$/, "")
-    return `Cursor refused this request on content grounds (Cursor: ${text}). This is a content refusal, ` +
-      "not your key or your usage, and the same request would be refused again: " +
-      "rephrase it, leave out the refused content, or switch to another model."
-  }
+  if (kind === "content-refusal") return contentRefusalOf(error)!.message
   if (kind === "auth" && !(error instanceof CursorAuthError)) {
     return `Cursor authentication failed; check the Cursor API key or sign in again. ${error.message}`
   }
@@ -317,6 +305,24 @@ export class CursorServerError extends CursorProviderError {
   constructor(message: string, options: Omit<CursorProviderErrorOptions, "origin">) {
     super(message, { ...options, origin: "server" })
     this.name = "CursorServerError"
+  }
+}
+
+// No error code or detail tells this refusal from a rejected login: Cursor sends
+// `unauthenticated`, ERROR_UNAUTHORIZED and a login action for both.
+const CONTENT_REFUSAL_TEXT = /\brefused to serve this request based on (?:the|its) content\b/i
+
+/** The model's provider refused the request for what it says. The credential works, and the same request is refused again. */
+export class CursorContentRefusalError extends CursorServerError {
+  constructor(explanation: string, code: string) {
+    super(`Cursor refused the request: ${explanation}`, { transient: false, retryable: false, replaySafe: true, code })
+    this.name = "CursorContentRefusalError"
+  }
+
+  /** The refusal among Cursor's texts for a failure, most specific first. */
+  static from(code: string, texts: readonly unknown[]): CursorContentRefusalError | undefined {
+    const explanation = texts.find((text): text is string => typeof text === "string" && CONTENT_REFUSAL_TEXT.test(text))
+    return explanation === undefined ? undefined : new CursorContentRefusalError(explanation, code)
   }
 }
 
@@ -561,15 +567,8 @@ export function cursorGrpcError(
   grpcStatus: number | string,
   diagnostics: Omit<CursorErrorDiagnostics, "grpcStatus"> = {},
 ): CursorProviderError {
-  if (isContentRefusalText(diagnostics.serverMessage)) {
-    return new CursorServerError(`${operation} gRPC status ${grpcStatus}`, {
-      ...diagnostics,
-      grpcStatus,
-      transient: false,
-      retryable: false,
-      replaySafe: true,
-    })
-  }
+  const refusal = CursorContentRefusalError.from(String(grpcStatus), [diagnostics.serverMessage])
+  if (refusal) return refusal
   if (isAuthGrpcStatus(grpcStatus)) {
     return new CursorAuthError(
       `Cursor authentication failed (gRPC ${grpcStatus}); reauthenticate with Cursor`,

@@ -211,7 +211,7 @@ fi
 source "$env_opencode2"
 # The native runtime also extracts libraries and creates scratch directories.
 # Own their whole directory, without deleting anything from another run.
-owned_tmp="$(mktemp -d "$TMPDIR/cursor-live.XXXXXX")"
+owned_tmp="$(mktemp -d "${TMPDIR:-/tmp}/cursor-live.XXXXXX")"
 export TMPDIR="$owned_tmp"
 
 if ! DEADLINE_BIN="$(live_deadline_bin)"; then
@@ -227,7 +227,7 @@ run_major() {
   local version version_out marker init_line marker_count init_count init_any proof
   local model prompt stdout_file stderr_file code status
   unset OPENCODE_CONFIG_DIR CURSOR_OPENCODE2_DEV_ENTRY OPENCODE_AUTH_CONTENT
-  unset OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_DISABLE_LSP_DOWNLOAD
+  unset OPENCODE_DISABLE_PROJECT_CONFIG OPENCODE_DISABLE_LSP_DOWNLOAD OPENCODE_TEST_HOME
   unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME
   unset CURSOR_REVIEW_PLUGIN_PATH CURSOR_REVIEW_PLUGIN_VERSION
   # shellcheck disable=SC1090
@@ -247,7 +247,7 @@ run_major() {
 
   # Own the version process. A fake that ignores the signal is still in this
   # deadline's session, so cancellation can reap it with the other children.
-  version_out="$(mktemp)"
+  version_out="$(mktemp "${TMPDIR:-/tmp}/cursor-live-version.XXXXXX")"
   owned_files+=("$version_out")
   set +e
   run_deadline 30 "$bin" --version >"$version_out" 2>/dev/null
@@ -271,8 +271,8 @@ run_major() {
   cd "$TREE"
   model="${OPENCODE_LIVE_MODEL:-cursor/default}"
   prompt='Reply with exactly the word pong and nothing else.'
-  stdout_file="$(mktemp)"
-  stderr_file="$(mktemp)"
+  stdout_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stdout.XXXXXX")"
+  stderr_file="$(mktemp "${TMPDIR:-/tmp}/cursor-live-stderr.XXXXXX")"
   owned_files+=("$stdout_file" "$stderr_file")
 
   set +e

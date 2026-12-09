@@ -122,6 +122,9 @@ These are failure lessons shared by both hosts, not a replacement for
   injection changes conversation state and must retain its replay barrier, even
   where history can represent it (#159)
   (`test/replay-safety.test.ts`, `test/run-interruption.test.ts`).
+  The reverse also holds: Cursor's in-turn summary frames (#9-#11) were unknown
+  members, so every drop while Cursor condensed an oversized seed was final. They
+  reach the conversation only through a later checkpoint (#226).
 - **Apply protobuf defaults deliberately.** Omitted scalars may mean zero, while
   protobufjs encodes explicitly owned zero values; omission assertions need raw
   field inspection or sparse decoding. Fragmented varints also need a streaming
@@ -403,15 +406,47 @@ These are failure lessons shared by both hosts, not a replacement for
   previous attempt's own text is a retry (`carryLostRequest`,
   `test/lost-request-run.test.ts`). A compaction that sees that same record
   imports the host transcript, and appends the text when the transcript omitted
-  it at the end of the user history. An older quote cannot stand in for the
-  latest request. A Run can reach `turn_ended` on its starting checkpoint,
+  it. An older quote cannot stand in for the latest request where 1.x omits it;
+  the 2.x hook passes every message, so look for the request anywhere among the
+  user's messages: requiring it last sent it twice once its turn had gone on
+  with a media caption, a host note or a steer (#230). Check the
+  trimmed import for those same messages, not for their text: tool results are
+  user text there, so they split a carried request and can quote a dropped one. A Run can reach `turn_ended` on its starting checkpoint,
   which still lacks the request. Adopt the imported conversation only when
   its turn produces a checkpoint, so a failed import keeps the prior
-  checkpoint and recovery record. A pending, restored, or explicitly marked
+  checkpoint and recovery record. Record the imported answer with its tool
+  calls: knowing only its text, the next turn took a step of tool calls for
+  another model's and discarded the conversation it had just imported (#229).
+  A pending, restored, or explicitly marked
   history rewrite closes a Run still waiting on tools, then imports the
   rewritten history. OpenCode 1.x counts completed summaries and skips earlier
   tool results after a Cursor failure without tools (`summarizeForHostCompaction`,
   `compactionFacts`, `test/native-compaction.test.ts`, `test/plugin.test.ts`).
+  A dropped import's fresh retry must seed the same transcript and send the
+  import acknowledgment as its action (#223). Its discarded reply does not
+  block replay, and its discarded finish cannot settle usage. The hook cannot
+  retry a failed setup itself, so setup and streamed failures share one import
+  retry budget. Native Stop cancels the backoff between Runs. A failed reply
+  must reject the import even without a host stream, so a partial checkpoint
+  cannot replace the prior conversation. Keep the checkpoint progress cutoff
+  and stateful replay barriers (`test/native-compaction.test.ts`).
+- **A compaction opens Runs of its own; give them what an ordinary turn has.**
+  It resolved one token up front, so a summary after a long import used an
+  expired one and a rejected one was never renewed (#237): each Run asks the
+  host call's credential, which renews once (`callCredential`). It named no
+  session agent, so the imported conversation forgot plan mode (#240). Ending
+  the held turn queued the approved agent switch behind a Run that never
+  finished (#241): 2.x can select the agent at once, 1.x only after the turn it
+  continues (`handOverHostAgentModeSwitch`). A cut import upload was final like
+  a turn's, though each attempt seeds a conversation of its own and can be sent
+  again (#239). When Cursor answers before reading the whole request, its answer
+  is the failure, not the write (`uploadFailure`, `test/native-compaction.test.ts`,
+  `test/run-interruption.test.ts`).
+- **Bind a "Cursor already has this" record to the checkpoint that has it.** The
+  returned summary was keyed by conversation and consumed on first use, so a
+  turn that failed before a newer checkpoint made the next one resend the host's
+  copy. The provider's "continue" text was then carried over as a user request
+  (#236): substitute it after lost-request tracking (`checkpointedSummary`).
 - **A held Run is not proof the compaction ended its turn.** Compaction skipped
   the import whenever a held Run existed when it started. A 2.x Stop still
   cancelling that Run ended it without the host's results, so the summary came
@@ -424,6 +459,11 @@ These are failure lessons shared by both hosts, not a replacement for
   replace the tool-call step before Stop, and a later compaction or restart
   still needs to import the tool result
   (`summarizeForHostCompaction`, `test/native-compaction.test.ts`).
+  Recording it per exit path missed the others: a final error, a shutdown and a
+  failed import each lost the result (#227). Record it when the result is
+  delivered and clear it when a checkpoint holds it (`unsavedResults`). Keep a
+  turn that ended apart: it resumes warm, and only a compaction imports. Do not
+  stand in the host-rewrite mark for it; that drops the lost request and steers.
 - **Predict the tool the remap will produce.** An announced edit on a new file
   becomes `write`; predicting `edit` showed a failed row beside every created
   file. An empty file has no text to replace, so it stays `write` too. A
@@ -583,9 +623,10 @@ These are failure lessons shared by both hosts, not a replacement for
   a deny Cursor may hold: stating it on every request injected it after each
   tool step of a session that never had a deny (`sessionEditsGuidance`).
   Persist whether a deny was ever sent: treating every restart as unknown
-  history repeated the no-deny note on each conversation. Compaction cannot
-  approve a plan, so its 2.x session read stays best effort and must not abort
-  the compaction (`test/plugin-opencode2.test.ts`). Place current permission guidance after all
+  history repeated the no-deny note on each conversation. A compaction's 2.x session
+  read stays best effort and must not abort it (`test/plugin-opencode2.test.ts`),
+  but ending a held turn can deliver a plan approval: apply the rules that turn
+  already had, not the compaction call's missing ones (#241). Place current permission guidance after all
   carried notes too, even when this process already recorded no deny: queued
   or unacknowledged injections can restore an older deny. Record suppression
   state only after writing a real delivery, never on a skipped duplicate or
@@ -636,6 +677,13 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Context, caching and accounting
 
+- **Keep the restart recovery reminder.** A/B on `composer-2.5` (2026-12-07):
+  after a restart, a live system-instruction change that was not already in the
+  checkpoint is recalled only when `admitContextEpoch` reasserts it; omitting
+  the reminder saved ~2k uncached tokens and failed the vault-PIN check. A
+  change already checkpointed before restart was recalled on both arms. Do not
+  drop the reminder for cache alone; a “send only what changed vs checkpoint”
+  path would need a persisted source snapshot first.
 - **Freeze bytes, not just a map entry.** Concurrent builds mutated the prefix;
   recursively freeze, deduplicate first builds and compare encoded bytes
   (`test/frozen-request-context.test.ts`).
@@ -823,7 +871,7 @@ These are failure lessons shared by both hosts, not a replacement for
   (`test/terminal-runner.test.ts`, finalized record footer; soft handoff).
 - **Read native execution before emulating it.** Both hosts own shell choice,
   permission and process-group cancellation. Preserve native background support;
-  the remaining redesign is tracked in [todo](../todo.md).
+  the remaining 2.x timeout wrapper is tracked in [todo](../todo.md).
 - **Use clocks and retain real outcomes.** Poll counts exceeded promised
   deadlines; stdout markers impersonated timeout/exit records. Pick the owning
   outcome across marker types (`test/shell-timeout.test.ts`).
@@ -852,7 +900,9 @@ These are failure lessons shared by both hosts, not a replacement for
   (`releaseUnstartedTerminal`).
 - **Detached helpers need bounded owner-death cleanup.** A FIFO detects even
   SIGKILL; descendants can hold output open forever. Make long idle waits exit
-  on EOF. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
+  on EOF, but never rely on one wake-up: macOS sometimes missed it, and a 30 s
+  timed read outlived its supervisor. Repeat one-second reads and check the
+  supervisor after each. Give Bash's timed reads their own FIFO. Sharing the lifeline left the
   group's blocking reader waiting on macOS after the supervisor died.
   Open the group's lifeline and the collector's input in launch redirections
   before closing the inherited bootstrap ends. A peer that dies before it
@@ -896,6 +946,9 @@ These are failure lessons shared by both hosts, not a replacement for
   Cursor's final error details precede the Connect login code; reading
   `unauthenticated` first reopened final usage refusals with a renewed token
   (`test/run-interruption.test.ts`).
+  A model provider's content refusal has the same code, detail enum and login
+  action as a rejected login; only its text differs. Treated as auth, it told
+  the user to sign in again (#231, `CursorContentRefusalError`).
   A new `grok_` key format was silently passed through as a Bearer token and
   left model discovery empty; keep every raw-key path on `isExchangeableApiKey`
   and cover both prefixes through each host's credential flow. Cover the
@@ -970,7 +1023,8 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Publication checks must stop publication.** A failed history scan did not
   stop later pushes in the same shell sequence. Require successful exit before
   publishing, and scan commit bodies and coauthor trailers as well as author /
-  committer identities. A clean file diff alone does not establish privacy.
+  committer identities. Also check Markdown links and source comments for
+  references to private plans or reports, including repository-relative paths.
 - **Keep task lists actionable.** Completed fix checklists and review summaries
   accumulated in `tasks/todo.md`, obscuring future work. The storage rule belongs
   in [working conventions](../../AGENTS.md#working-conventions).
@@ -988,7 +1042,7 @@ These are failure lessons shared by both hosts, not a replacement for
 - **Isolate fixture state.** Capture teardown paths before awaiting; restore
   host-agent callbacks and cache overrides. One leaked cache root broke later
   plugin tests (`test/host-interrupt.test.ts`).
-- **A private home is not a credential boundary.** `env -i` and a private `HOME` clear variables and leave the reviewer's files, agent sockets, and the parent git directory readable. Untrusted install and test commands run through `scripts/isolate-run.sh`, which fails closed unless Linux user, mount, and pid namespaces or macOS `sandbox-exec` are usable. Namespace setup capabilities can remount a read-only bind of a user-owned file until they are dropped in the process that execs the command. The macOS profile allows the dynamic linker, a read of the root directory inode (`literal "/"`), and the selected tool file plus libraries that binary names. The Linux boundary PATH is `/opt/tools:/usr/bin:/bin:/usr/sbin`, so a tool linked from `/usr/local` is not already visible. Mount that tool's real file at `/opt/tools/<name>` and leave its directory, including a home install beside the file, unmounted (`test/review-scripts.test.ts`). A parent directory of a tool is not safe to allow: it includes sibling credentials. The profile translates `/src`, `/tmp`, `/home/reviewer`, and `--ro-bind` destinations; a blanket `file-read*` is not a profile. Seatbelt matches resolved paths: with macOS's default `TMPDIR` (`/var/folders`, a link into `/private`), a profile naming logical paths denied every write to the source, home and temp directory, and the working directory, while the run still exited 0. Tests that resolved `os.tmpdir()` first went green and hid it; feed the symlinked path and expect the resolved one (`lets the command write its source, home, temp directory and /dev/null`). `/dev/null` needs its own write rule. Empty `"${array[@]}"` under `set -u` aborts bash 3.2 before that probe, so the scripts iterate by length. The sentinel coverage is `test/review-scripts.test.ts`. Passing those checks is not a decision to pass `CURSOR_API_KEY`. Trust is `CURSOR_REVIEW_TRUST_SHA` for one fetched commit. The archive uses that commit id, not the moving `FETCH_HEAD` name, and the script checks the commit again before the key is forwarded.
+- **A private home is not a credential boundary.** `env -i` and a private `HOME` clear variables and leave the reviewer's files, agent sockets, and the parent git directory readable. Untrusted install and test commands run through `scripts/isolate-run.sh`, which fails closed unless Linux user, mount, and pid namespaces or macOS `sandbox-exec` are usable. Namespace setup capabilities can remount a read-only bind of a user-owned file until they are dropped in the process that execs the command. The macOS profile allows the dynamic linker, a read of the root directory inode (`literal "/"`), the timezone data (without it `bun test` traps), and the selected tool file plus the resolved libraries it links; a rule for a symlink does not cover its target. Call tools by name: the tools directory is first on `PATH`, and macOS's own `python3` only launches another interpreter, so link that one. The Linux sandbox has no `/dev/fd`: use no process substitution. A test that replaces `PATH` must keep `python3`. macOS `mktemp` ignores `TMPDIR` without a template. The Linux boundary PATH is `/opt/tools:/usr/bin:/bin:/usr/sbin`, so a tool linked from `/usr/local` is not already visible. Mount that tool's real file at `/opt/tools/<name>` and leave its directory, including a home install beside the file, unmounted (`test/review-scripts.test.ts`). A parent directory of a tool is not safe to allow: it includes sibling credentials. The profile translates `/src`, `/tmp`, `/home/reviewer`, and `--ro-bind` destinations; a blanket `file-read*` is not a profile. Seatbelt matches resolved paths: with macOS's default `TMPDIR` (`/var/folders`, a link into `/private`), a profile naming logical paths denied every write to the source, home and temp directory, and the working directory, while the run still exited 0. Tests that resolved `os.tmpdir()` first went green and hid it; feed the symlinked path and expect the resolved one (`lets the command write its source, home, temp directory and /dev/null`). `/dev/null` needs its own write rule. Empty `"${array[@]}"` under `set -u` aborts bash 3.2 before that probe, so the scripts iterate by length. The sentinel coverage is `test/review-scripts.test.ts`. Passing those checks is not a decision to pass `CURSOR_API_KEY`. Trust is `CURSOR_REVIEW_TRUST_SHA` for one fetched commit. The archive uses that commit id, not the moving `FETCH_HEAD` name, and the script checks the commit again before the key is forwarded.
   Mapping the sandbox command to root and then dropping every capability
   stopped a same-head archive suite at its nested `uid_map` writes: Linux
   requires `CAP_SETFCAP` when a child maps parent UID 0. Map the caller
@@ -998,9 +1052,27 @@ These are failure lessons shared by both hosts, not a replacement for
   `pivot_root`. The nested-entry regression also creates a raw child
   namespace to prove it cannot remount or modify an ancestor read-only
   bind (`runs nested isolation with no capabilities and keeps ancestor binds read-only`).
+- **`/usr/bin` is not where every Linux keeps its tools.** NixOS has only `env`
+  there and `sh` in `/bin`, so the boundary and every test with a fixed
+  `/usr/bin:/bin` failed. Detect it by the missing tools, not by `/nix/store`,
+  which other systems can have too, and recognize a nested boundary by its links
+  into the store (`isolate_nix_layout`). Tests take the PATH from `systemPath`
+  (`test/system-path.ts`). There `python3` is often only in a user profile, so
+  where the PATH reaches it varies: `isolate-run.sh` stopped at its first
+  staging step with `python3: command not found` when its shell missed it,
+  because the required-tool check came later. Find it once, before any use, as
+  bash does (a leading `~` in an entry included), and run that absolute path
+  (`isolate_find_python`).
 - **OpenCode keeps the last matching permission rule.** A generated `*` allow after the env denies lets `.env` through, and `/tmp/*` allows every other temp directory. `scripts/configure-opencode.sh` puts the broad allow first and the `.env.example` exception last, and allows only the owned canonical roots. `scripts/opencode-permission.mjs` runs the upstream matcher from commit `958f965`.
 - **A deadline helper and its temp files need one owner.** `scripts/live-test.sh` resolves GNU `timeout` or `gtimeout`, or `LIVE_TEST_TIMEOUT`, and the same EXIT trap that owns the transcript files also owns the plugin-list files. Native Bun also extracts libraries and creates scratch directories; place the whole invocation in an owned TMPDIR subdirectory so cleanup removes runtime-created entries without touching an older run. The deadline command is a session leader. Cancellation signals that group and walks `ps -ax -o pid=,ppid=`, then `KILL`s what ignored `TERM`. A failed listing is a cleanup failure. A helper that turns `errexit` back on before returning skips the caller's diagnostics. Ordinary cancellation is covered by `test/review-scripts.test.ts`. SIGKILL of the script itself is not.
 - **A group signal does not test pid-targeted cancellation.** TERM sent only to the pid of `scripts/isolated-check.sh` or `scripts/isolate-run.sh`, as a tool runner's kill does, ran the EXIT trap and removed the archive or stage while the sandboxed command kept running, on `--live` with the key. Neither script signalled its child, and `forwards termination to the command session` signals the whole process group, which reaches the boundary directly. Run the boundary as a background session, forward TERM, INT, HUP and QUIT, kill it after `ISOLATE_TERM_GRACE`, and clean up only after it has stopped (`isolate_supervise`, `check_supervise`). A background job of a non-interactive bash starts with INT and QUIT ignored and cannot trap them, so the outer script forwards TERM and the helper restores both for the command. `SECONDS` has whole-second resolution; count 0.1 s sleeps. Bash runs the EXIT trap for HUP but not for QUIT, which left `scripts/live-test.sh`'s OpenCode running. macOS has no pid namespace, so a process that starts its own session is outside the kill. Signal only the script's pid in the test (`pid-targeted cancellation` in `test/review-scripts.test.ts`). A trap bash takes between two commands does not end the `wait` that follows: TERM trapped before `$!` was stored, or just before `wait` started, left `isolate-run.sh` waiting forever on a command that ignores TERM. The trap now runs the whole stop sequence (`isolate_sup_stop`). Force such a boundary in a test with a `BASH_ENV` hook whose DEBUG trap signals `$$` before the named command.
+- **A stubbed `git` answers from any directory.** `check_main` enters the
+  extracted archive, which has no `.git`, so its bare `git fetch` before each
+  live run exited 128 while every trust-gate test, with `git` stubbed, passed
+  ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
+  Name the repository in every call (`git -C "$ROOT"`), and test steps that
+  depend on the directory against real repositories
+  (`live re-fetch from the extracted archive` in `test/review-scripts.test.ts`).
 - **A removed temp dir can come back.** Tests left about 200 TMPDIR entries per
   run ([#102](https://github.com/oakimov/cursor-opencode-provider/issues/102)):
   cutting the whole project-folder path put it outside a long cache root;

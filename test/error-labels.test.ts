@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test"
 import { APICallError } from "@ai-sdk/provider"
 import {
   CursorAuthError,
+  CursorContentRefusalError,
   CursorRetryExhaustedError,
   cursorFailureKind,
   cursorGrpcError,
@@ -77,10 +78,7 @@ const CONTENT_REFUSAL_FRAME = JSON.stringify({
     }],
   },
 })
-const CONTENT_REFUSAL_HOST_MESSAGE =
-  "Cursor refused this request on content grounds (Cursor: The provider refused to serve this request based on the content). " +
-  "This is a content refusal, not your key or your usage, and the same request would be refused again: " +
-  "rephrase it, leave out the refused content, or switch to another model."
+const CONTENT_REFUSAL_HOST_MESSAGE = "Cursor refused the request: The provider refused to serve this request based on the content"
 
 /** ErrorDetails{error, details{title, detail, is_retryable}} as Cursor encodes it. */
 function detailsFrame(code: string, error: number, options: { title?: string; detail?: string; retryable?: boolean } = {}): string {
@@ -101,6 +99,7 @@ const RATE_LIMIT_TEXT = /rate increased too quickly|rate[-_\s]?limit|too[_\s]?ma
 const QUOTA_TEXT =
   /insufficient[-_\s]?(?:quota|balance)|quota[-_\s]?exceeded|budget exceeded|usage limit|limit exhausted|package has expired|plan does not yet include/i
 function openCodeErrorType(error: APICallError): string {
+  if ((error.data as { error?: { code?: unknown } } | undefined)?.error?.code === "content_filter") return "provider.content-filter"
   const status = error.statusCode
   if (status === 402 || (status === 429 && QUOTA_TEXT.test(error.message))) return "provider.quota"
   if (status === 401 || status === 403) return "provider.auth"
@@ -172,7 +171,7 @@ async function pumpRefusedWithRenewal(body: string): Promise<{ failure: CursorPr
     controller: { enqueue() {}, close() {}, error() {} } as unknown as ReadableStreamDefaultController<any>,
     retryPolicy: { baseDelayMs: 0, maxDelayMs: 0, capacityMaxAttempts: 6 },
     recover: async () => refusing(`refused-${runs++}`, body),
-    renewRejectedCredential: () => { renewals++ },
+    renewRejectedCredential: () => { renewals++; return true },
   }).then(() => undefined, (error: unknown) => error as CursorProviderError)
   expect(failure).toBeDefined()
   return { failure: failure!, runs, renewals }
@@ -291,7 +290,7 @@ describe("host labels for Cursor's ErrorDetails", () => {
 
   it("reports Cursor's content refusal as a content refusal, not a bad key", async () => {
     const failure = connectFrameError(CONTENT_REFUSAL_FRAME)
-    expect(failure.cursorDetails).toMatchObject({ error: 38, isRetryable: false, actionRequired: "login" })
+    expect(failure).toBeInstanceOf(CursorContentRefusalError)
     expect(failure).not.toBeInstanceOf(CursorAuthError)
     expect(failure).toMatchObject({ code: "unauthenticated", retryable: false, transient: false })
     expect(cursorFailureKind(failure)).toBe("content-refusal")
@@ -302,7 +301,7 @@ describe("host labels for Cursor's ErrorDetails", () => {
     const host = forHost(final)
     expect(host.statusCode).toBe(400)
     expect(host.message).toBe(CONTENT_REFUSAL_HOST_MESSAGE)
-    expect(openCodeErrorType(host)).toBe("provider.invalid-request")
+    expect(openCodeErrorType(host)).toBe("provider.content-filter")
     expect(t3Title(openCodeErrorType(host))).toBe("Provider error")
 
     const suppressed = forHost(retrySuppressedError(failure, "after visible output", 1, 4))

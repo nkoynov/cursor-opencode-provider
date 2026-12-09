@@ -34,6 +34,9 @@ const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 // ErrorDetails{error:13, details{title, detail, is_retryable:false, analytics}, is_expected:true}, as Cursor sent it.
 const POLICY_BLOCK = "CA0SlgEKHFJlcXVlc3QgYmxvY2tlZCBieSBBbnRocm9waWMSXVdlIGFyZSB1bmFibGUgdG8gY29tcGxldGUgdGhpcyByZXF1ZXN0IGJlY2F1c2UgaXQgd2FzIGJsb2NrZWQgdW5kZXIgQW50aHJvcGljJ3MgVXNhZ2UgUG9saWN5LiAAUhUKE2N5YmVyX3BvbGljeV9yZXZpZXcYAQ"
+// ErrorDetails{error:ERROR_UNAUTHORIZED, details{title:"Unauthorized request.", detail:"The provider refused to serve
+// this request based on the content", is_retryable:false, analytics{action_required:"login"}}, is_expected:true}, as Cursor sent it.
+const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXIgcmVmdXNlZCB0byBzZXJ2ZSB0aGlzIHJlcXVlc3QgYmFzZWQgb24gdGhlIGNvbnRlbnQgAFIHCgVsb2dpbhgB"
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -494,7 +497,7 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
-    "web-fetch",
+    "web-fetch", "summarized",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -741,6 +744,12 @@ describe("checkpoint eligibility across host results", () => {
               stream.write(frame(Uint8Array.from([0x0a, body.length + 2, 0x1a, body.length, ...body])))
             }
             if (scenario === "unannounced-completion") send({ interaction_update: { tool_call_completed: { call_id: "never-started" } } })
+            // Cursor's in-turn summary: InteractionUpdate summary_started #10, summary #9 {summary #1}, summary_completed #11.
+            if (scenario === "summarized") {
+              for (const update of [bytes(10, []), bytes(9, text(1, "Condensed history")), bytes(11, [])]) {
+                stream.write(frame(Uint8Array.from(bytes(1, update))))
+              }
+            }
             if (scenario === "new-output") send({ interaction_update: { text_delta: { text: "new output" } } })
             // The next step had begun when the Run dropped; nothing of it ran on the host.
             if (scenario === "edit-in-progress") send({ interaction_update: { text_delta: { text: "Fixing the test next." } } })
@@ -818,7 +827,8 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "missing-read" || scenario === "refused-read" || scenario === "new-file-edit" || scenario === "task-attachment"
           || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
-          || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll") {
+          || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
+          || scenario === "summarized") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)
@@ -1095,7 +1105,7 @@ describe("checkpoint eligibility across host results", () => {
           return parts
         }
         // OpenCode 2.x's notice that a background shell finished, after the first result.
-        const notice = `<shell id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</shell>`
+        const notice = `<background-result kind="shell" id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</background-result>`
         for (const output of ["first completed", "second completed"]) {
           const parts = await read()
           const call = parts.find(part => part.type === "tool-call")
@@ -1282,6 +1292,44 @@ describe("checkpoint eligibility across host results", () => {
       expect(requests).toBe(3)
     } finally {
       resetActiveCursorModesForTests()
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      setHostCacheDirOverride(undefined)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it("counts the system prompt once when it checks a rebase against a measured route's context", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-rebase-system-"))
+    let requests = 0
+    scripted = (stream, message) => {
+      if (!message.run_request) return
+      requests++
+      const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+      send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+      send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+      send({ interaction_update: { turn_ended: {} } })
+      stream.end()
+    }
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
+        workspaceRoot: root, cacheDir: root }).languageModel("gpt-5.4-mini")
+      const headers = { "x-opencode-session-id": "ses_rebase_system_once" }
+      const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+      const system = { role: "system" as const, content: `Host system prompt ${"s".repeat(60_000)}` }
+      const first = await model.doStream({ headers, tools, prompt: [system, { role: "user", content: [{ type: "text", text: "Hello" }] }] })
+      for (const reader = first.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      // ~36k tokens with the system prompt once, ~51k counted twice; the route keeps 44,800.
+      const rebased = await model.doStream({ headers, tools, prompt: [
+        system,
+        { role: "user", content: [{ type: "text", text: "Hello" }] },
+        { role: "assistant", content: [{ type: "text", text: `Other model ${"x".repeat(80_000)}` }] },
+        { role: "user", content: [{ type: "text", text: "Continue" }] },
+      ] })
+      for (const reader = rebased.stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      expect(requests).toBe(2)
+    } finally {
       sessionManager.dispose()
       await settleRunSavesForTests()
       setHostCacheDirOverride(undefined)
@@ -2140,7 +2188,8 @@ describe("host calls still running when the Run dies", () => {
           const parts = result as LanguageModelV3StreamPart[]
           expect(parts.flatMap(part => part.type === "text-delta" ? [part.delta] : []).join(""))
             .toContain("Plan saving or review was interrupted")
-          expect(releaseHostNoteInjectionsForTests(key).undelivered).toEqual([note])
+          // The lost Run's checkpoint after the request holds the note, and the next turn continues on it.
+          expect(releaseHostNoteInjectionsForTests(key).undelivered).toEqual([])
         }
         expect(requests).toHaveLength(1)
       } finally {
@@ -2299,6 +2348,42 @@ describe("Run errors as the host sees them", () => {
     expect((error as Error).message).toBe("Cursor API error (code=invalid_argument): Request blocked by Anthropic " +
       "We are unable to complete this request because it was blocked under Anthropic's Usage Policy.")
     expect(runs).toBe(1)
+  }, 30_000)
+
+  it.each([
+    ["with", [{ type: "aiserver.v1.ErrorDetails", value: CONTENT_REFUSAL }]],
+    ["without", undefined],
+  ])("reports a content refusal %s ErrorDetails as a refused request, not a login failure", async (_, details) => {
+    trailer = { error: { code: "unauthenticated", message: "The provider refused to serve this request based on the content", details } }
+    let renewals = 0
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-content-refusal-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({
+        name: "cursor", agentBaseURL: ORIGIN, cacheDir: root,
+        getAccessToken: async (request) => {
+          if (request?.forceRefresh) renewals++
+          return "example-token"
+        },
+        retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+      }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        headers: { "x-opencode-session-id": "ses_content_refusal" },
+      } as LanguageModelV3CallOptions)
+      const error = await (async () => {
+        for (const reader = stream.getReader(); !(await reader.read()).done;) { /* drain */ }
+      })().then(() => undefined, (caught: unknown) => caught)
+
+      expect(APICallError.isInstance(error)).toBe(true)
+      expect({ status: (error as APICallError).statusCode, runs, renewals }).toEqual({ status: 400, runs: 1, renewals: 0 })
+      expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      // OpenCode 2 classifies this provider code as `provider.content-filter`.
+      expect((error as APICallError).data).toEqual({ error: { code: "content_filter" } })
+      expect((error as Error).message).toBe("Cursor refused the request: The provider refused to serve this request based on the content")
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
   }, 30_000)
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {

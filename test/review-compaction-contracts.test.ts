@@ -8,7 +8,10 @@ const root = path.resolve(import.meta.dir, "..")
 const script = path.join(root, "scripts/review-compaction-contracts.mjs")
 
 function run(subject: string) {
-  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000 })
+  const env = { ...process.env }
+  delete env.CURSOR_API_KEY
+  delete env.OPENCODE_AUTH_CONTENT
+  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000, env })
 }
 
 function copySubject(): string {
@@ -33,15 +36,29 @@ test("compaction contracts accept this tree", () => {
 test("live compaction follows the live trust rule and a compaction diff", () => {
   const base = "b".repeat(40)
   const head = "a".repeat(40)
-  const invoke = (diff: string | null, trust: boolean) => spawnSync("bash", ["-c", `
+  const invoke = (diff: string | null, trust: boolean, extra: Record<string, string> = {}) => spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
     git() {
       case "$*" in
         *fetch*|*archive*) return 0 ;;
-        *rev-parse*) printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA" ;;
+        *rev-parse*)
+          count=0
+          if [[ -n "\${REVPARSE_COUNT_FILE:-}" ]]; then
+            if [[ -f "$REVPARSE_COUNT_FILE" ]]; then
+              count="$(cat "$REVPARSE_COUNT_FILE")"
+            fi
+            count=$((count + 1))
+            printf '%s\\n' "$count" > "$REVPARSE_COUNT_FILE"
+          fi
+          if [[ -n "\${MISMATCH_AFTER:-}" && "$count" -gt "$MISMATCH_AFTER" ]]; then
+            printf '%s\\n' "$OTHER_SHA"
+          else
+            printf '%s\\n' "$CURSOR_REVIEW_TRUST_SHA"
+          fi
+          ;;
         *merge-base*) printf '%s\\n' "$BASE_SHA" ;;
-        *diff*scripts/generate-cursor-pricing.ts*) return 0 ;;
+        *diff*scripts/generate-cursor-pricing.ts*|*diff*src/shell-native.ts*) return 0 ;;
         *diff*) [[ "$DIFF_NAMES" != unavailable ]] && printf '%s\\n' "$DIFF_NAMES" ;;
         *) return 1 ;;
       esac
@@ -68,6 +85,9 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
       CURSOR_REVIEW_TRUST: trust ? "1" : "",
       CURSOR_REVIEW_TRUST_SHA: head,
       CURSOR_API_KEY: "test-only-no-credential",
+      MISMATCH_AFTER: "",
+      OTHER_SHA: "",
+      ...extra,
     },
   })
 
@@ -86,8 +106,43 @@ test("live compaction follows the live trust rule and a compaction diff", () => 
 
   const touched = invoke("src/language-model.ts", true)
   expect(touched.status, `${touched.stdout}\n${touched.stderr}`).toBe(0)
+  expect(touched.stdout).toContain("COMPACTION_RETRY_CONTRACTS=passed")
   expect(touched.stdout, `${touched.stdout}\n${touched.stderr}`).toContain("LIVE_COMPACTION_DIFF=src/language-model.ts")
   expect(touched.stdout).toContain("COMPACTION_INVOKED")
+
+  const mismatchSha = "c".repeat(40)
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-trust-"))
+  try {
+    for (const changed of ["src/host-steer.ts", "src/host-history-rewrite.ts", "src/lost-request.ts", "src/protocol/turn-provenance.ts"]) {
+      const history = invoke(changed, true)
+      expect(history.status, `${changed}\n${history.stdout}\n${history.stderr}`).toBe(0)
+      expect(history.stdout, changed).toContain(`LIVE_COMPACTION_DIFF=${changed}`)
+      expect(history.stdout, changed).toContain("COMPACTION_INVOKED")
+      expect(history.stdout, changed).toContain("KEY_PRESENT=1")
+      expect(history.stdout + history.stderr, changed).not.toContain("test-only-no-credential")
+
+      const withheld = invoke(changed, false)
+      expect(withheld.status, `${changed}\n${withheld.stdout}\n${withheld.stderr}`).toBe(0)
+      expect(withheld.stdout, changed).toContain("LIVE_COMPACTION=skipped")
+      expect(withheld.stdout, changed).toContain("CURSOR_API_KEY was not passed")
+      expect(withheld.stdout, changed).not.toContain("COMPACTION_INVOKED")
+      expect(withheld.stdout, changed).not.toContain("KEY_PRESENT=1")
+      expect(withheld.stdout + withheld.stderr, changed).not.toContain("test-only-no-credential")
+
+      const mismatch = invoke(changed, true, {
+        MISMATCH_AFTER: "1",
+        OTHER_SHA: mismatchSha,
+        REVPARSE_COUNT_FILE: path.join(scratch, changed.replaceAll("/", "-")),
+      })
+      expect(mismatch.status, `${changed}\n${mismatch.stdout}\n${mismatch.stderr}`).toBe(2)
+      expect(mismatch.stderr, changed).toContain("Refusing to forward the key")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("COMPACTION_INVOKED")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("KEY_PRESENT=1")
+      expect(mismatch.stdout + mismatch.stderr, changed).not.toContain("test-only-no-credential")
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
   expect(touched.stdout).toContain("KEY_PRESENT=1")
   expect(touched.stdout).not.toContain("test-only-no-credential")
 
@@ -128,4 +183,99 @@ test("compaction contracts fail when the prepend cap or the summarize action cha
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test("compaction contracts flag independent import failures even when ordinary replies work", () => {
+  const directory = copySubject()
+  try {
+    const scratch = path.join(directory, "tmp")
+    fs.mkdirSync(scratch)
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_COMPILE_CACHE: path.join(directory, "node-cache"),
+      TMPDIR: scratch,
+      TMP: scratch,
+      TEMP: scratch,
+    }
+    delete env.CURSOR_API_KEY
+    delete env.OPENCODE_AUTH_CONTENT
+    for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
+    const build = spawnSync(process.execPath, ["run", "build"], { cwd: directory, encoding: "utf8", timeout: 45_000, env })
+    expect(build.status, build.stdout + build.stderr).toBe(0)
+    const runRetryContract = () => spawnSync("node", [path.join(root, "scripts/review-compaction-retry.mjs"), directory], {
+      cwd: root, encoding: "utf8", timeout: 20_000, env,
+    })
+    const baseline = runRetryContract()
+    expect(baseline.status, baseline.stderr).toBe(0)
+    for (const scenario of [
+      "import-replay-classic", "import-replay-hook", "import-setup-retry", "import-setup-shared-budget",
+      "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
+    ]) {
+      expect(baseline.stdout).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:passed`)
+    }
+    expect(baseline.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:passed")
+
+    const file = path.join(directory, "dist/language-model.js")
+    const source = fs.readFileSync(file, "utf8")
+    const regressions = [
+      ["initialSession: await openInitialImport()", "initialSession: await openImport()"],
+      ["await sleepForRetry(delayMs, retryOwner)", "await new Promise((resolve) => setTimeout(resolve, delayMs))"],
+      ["if (streamClosed || !controller)", "if (!controller) return true;\n        if (streamClosed)"],
+      ["throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err });", "return;"],
+    ] as const
+    let subject = source
+    for (const [before, after] of regressions) {
+      expect(subject.split(before)).toHaveLength(2)
+      subject = subject.replace(before, after)
+    }
+    fs.writeFileSync(file, subject)
+
+    const result = runRetryContract()
+    expect(result.status, result.stderr).toBe(1)
+    expect(result.stdout).toContain("COMPACTION_RETRY_CONTRACT=import-replay-hook:passed")
+    for (const scenario of [
+      "import-setup-retry", "import-setup-shared-budget", "import-stop-during-backoff", "import-discarded-finish", "import-failed-refusal",
+    ]) {
+      expect(result.stderr).toContain(`COMPACTION_RETRY_CONTRACT=${scenario}:failed`)
+    }
+    expect(result.stdout.trimEnd()).toEndWith("REVIEW_CONTRACT_COMPLETE=COMPACTION_RETRY_CONTRACTS:failed")
+
+    // Files written elsewhere under TMPDIR fail the Node TMPDIR guard and are removed.
+    const leaky = source.replace(
+      "export async function settleRunSavesForTests() {",
+      'export async function settleRunSavesForTests() {\n  fs.writeFileSync(path.join(process.env.TMPDIR, "compaction-retry-stray"), "x");',
+    )
+    expect(leaky).not.toBe(source)
+    fs.writeFileSync(file, leaky)
+    const leaked = runRetryContract()
+    expect(leaked.status, leaked.stdout + leaked.stderr).toBe(1)
+    expect(leaked.stderr).toContain("left 1 entries in TMPDIR: compaction-retry-stray")
+    expect(fs.readdirSync(scratch)).toEqual([])
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}, 60_000)
+
+test("isolated review boundary stages node-tmpdir.mjs alongside contract probes", () => {
+  const result = spawnSync("bash", ["-c", `
+    set -euo pipefail
+    source scripts/isolated-check.sh
+    trap check_cleanup EXIT
+    check_supervise() {
+      local bind=""
+      while [[ "$#" -gt 0 ]]; do
+        if [[ "$1" == "--ro-bind" ]]; then bind="$2"; shift 2; continue; fi
+        shift
+      done
+      local host="\${bind%%:*}" dest="\${bind#*:}"
+      printf 'DEST=%s\\n' "$dest"
+      test -f "$host/scripts/review-compaction-retry.mjs"
+      test -f "$host/test/node-tmpdir.mjs"
+      echo STAGED_OK
+    }
+    check_run_isolated true
+  `], { cwd: root, encoding: "utf8" })
+  expect(result.status, result.stdout + result.stderr).toBe(0)
+  expect(result.stdout).toContain("DEST=/opt/harness")
+  expect(result.stdout).toContain("STAGED_OK")
 })

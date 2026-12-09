@@ -67,6 +67,7 @@ import {
   persistConversation,
   type PersistedConversationLoad,
 } from "./conversation-persistence.js"
+import { encodeShellCompletions, restoreShellCompletions } from "../shell-completion.js"
 
 // Every snapshot write or delete that lands gets a process-wide generation, and writes still queued are counted per
 // module copy; each copy's entry in `held` is the generation it last wrote (landed or failed), restored or adopted.
@@ -335,6 +336,7 @@ export async function hydrateConversationState(
     checkpoint: persisted.sentImagesCheckpoint,
     hashes: persisted.sentImageHashes,
   })
+  restoreShellCompletions(sessionKey, persisted.shellCompletions)
   trace(
     `conversation persistence: restored sessionKey=${sessionKey} ` +
       `conversationId=${persisted.conversationId} checkpoint=${persisted.checkpoint?.length ?? 0}B ` +
@@ -399,7 +401,7 @@ type ConversationStateInput = {
   hostAgent?: string
   systemPromptHash?: string
   hostNote?: string
-  /** Only with `runInProgress`: notes that Run's own request delivered. */
+  /** Notes the saved checkpoint holds and a next Run without it must send again. */
   runHostNote?: string
   runInProgress?: boolean
   modelFallbackStop?: string
@@ -426,6 +428,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
   const requestContext = getFrozenRequestContext(input.conversationId) ?? input.requestContext
   const provenance = getTurnProvenance(input.sessionKey)
   const heldImages = heldHistoryImagesSnapshot(input.sessionKey, input.conversationId, checkpoint)
+  const shellCompletions = encodeShellCompletions(input.sessionKey)
   const snapshot = {
     sessionKey: input.sessionKey,
     conversationId: input.conversationId,
@@ -438,7 +441,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
     hostAgent: input.hostAgent,
     systemPromptHash: input.systemPromptHash,
     hostNote: input.hostNote,
-    ...(input.runInProgress && input.runHostNote ? { runHostNote: input.runHostNote } : {}),
+    runHostNote: input.runHostNote,
     earlySteers: serializeEarlySteers(input.sessionKey),
     lostRequest: serializeLostRequest(input.sessionKey),
     ...(input.modelFallbackStop ? { modelFallbackStop: input.modelFallbackStop } : {}),
@@ -449,6 +452,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
     ...(provenance?.conversationId === input.conversationId
       ? { turnProvenance: serializeTurnProvenance(provenance) }
       : {}),
+    ...(shellCompletions ? { shellCompletions } : {}),
   }
   snapshotCaptureHook?.(blobCompaction.blobs)
   return async (): Promise<boolean> => {

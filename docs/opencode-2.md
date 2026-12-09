@@ -59,21 +59,39 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   conversation in place once. OpenCode does not resume the
   waiting Run after a compaction: its next request opens with the summary as a
   `<conversation-checkpoint>` user message. If Cursor updated its checkpoint
-  for the summary, the first Run leaves that message out and continues the task.
+  for the summary, every turn that starts on that checkpoint leaves the message
+  out and continues the task.
   Otherwise it sends the host's summary. If the drain ends without a checkpoint
   covering the delivered replies, the provider imports the hook's messages.
-  It remembers a stopped turn's incomplete checkpoint across restarts,
-  including when the assistant had started replying after the tool result.
+  It remembers an incomplete checkpoint across restarts, including when the
+  assistant had started replying after the tool result. If that turn never
+  ended (a Run error, a shutdown, a failed or stopped import), the next turn
+  rebuilds from the host history.
 - The summary runs with the session's model variant: the plugin adds the
   model's and the variant's settings, as OpenCode's own model call would.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh
   conversation as earlier turns, then summarized.
+  An uncheckpointed request is imported once among the user's messages; it is
+  not appended again as the latest request when tool media, a host note or
+  another message followed it. If trimming older history to fit the model would
+  drop that request, the import fails even when a tool result quotes it.
   The import carries the compaction agent's system prompt, so the next turn
   replaces that conversation's system rule with the session agent's once,
   instead of resending the agent's prompt as a context update.
-  A failed history import leaves the prior checkpoint eligible for a retry.
+  History-import setup, upload and stream failures share the provider's Run
+  retry budget. A credential Cursor rejects is renewed once, as in an ordinary
+  turn.
+  Stop cancels any retry wait. A failed import keeps the prior checkpoint.
+  After an import whose latest answer is only tool calls, a failed summary still
+  leaves that import in place for the next turn or compaction.
+- **Host notes** the conversation's checkpoint holds, such as nested
+  `AGENTS.md` instructions, stay with that checkpoint across turns. When a
+  summary or a history import replaces it, the next turn sends those notes
+  again (after a restart too), up to the newest 64K characters. A failed or
+  stopped import does not resend notes the prior checkpoint already holds. A
+  failed summary repeats nothing.
 - **Background summaries** (`compaction.background`, on by default) are
   declined without a Run: Cursor summarizes in the background itself. OpenCode
   stops asking after two declines until the next compaction; set
@@ -93,11 +111,11 @@ OpenCode commits that summary, the next normal Cursor request starts from the
 compacted host history, keeping the recent messages and completed tool results.
 The conversation group stays stable; subsequent turns reuse the new checkpoint.
 Preparing a background summary or failing a summary does not reset Cursor.
-Host notes the interrupted Run carried, such as system reminders or
-background-job notices, are sent again with that request unless the compacted
-history still holds them. A helper call on the same session, such as a memory
-or task child with a smaller tool list, stays isolated and leaves the rebase to
-the next normal request.
+Host notes the interrupted Run carried, such as system reminders, are sent
+again with that request unless the compacted history still holds them.
+Completion notices a checkpoint already held are not sent again. A helper call
+on the same session, such as a memory or task child with a smaller tool list,
+stays isolated and leaves the rebase to the next normal request.
 
 The rebase requirement is saved with the conversation snapshot and survives a
 server restart, including a shutdown save from a held tool Run, which also
@@ -311,7 +329,7 @@ A prompt sent before those servers finish connecting will not see their tools. O
 | `tool` hook (`custom_websearch`, `cursor_image_save`) | `ctx.tool.transform` registers handle-only `cursor_image_save` (`codemode: false`, `permission: "edit"`, output schema) so generated images can be committed. `todowrite`/`todoread` only when `CURSOR_OPENCODE2_TODOS=1` (or `true`) and the host catalog omits them. Off by default. OpenCode 2.x's native `websearch` tool owns permission checks and uses the provider registered through `ctx.websearch.transform`. Plugin tools call the public `ctx.permission.assert` with the executing session, agent, tool source and actual resource before accessing data or saving an image. Image saves assert `external_directory` and `edit`; optional todos assert their own actions. Missing permission APIs fail closed. Web search keeps its native executor. |
 | `event` hook (session activity) | `ctx.event.subscribe` |
 | `tool.execute.before` / `.after` | `ctx.tool.hook(...)` |
-| Post-approval `shell.env` injects the timeout wrapper for bash/zsh | `ctx.shell.hook("create.before")` installs a same-basename executable adapter. The command stays unchanged for the host's later permission scan; the payload uses the actual selected shell and the `-o`/`+o` options OpenCode puts before `-c` (`+o nomatch` for zsh since 2.2.7). The supervisor runs outside the launcher's process group, which OpenCode 2.3.0 kills 25 commands after the launcher exits; Stop and the tool timeout reach it through a pipe the launcher holds. |
+| Post-approval `shell.env` injects soft-bg / spawn wrappers (1.x has no background jobs) | Soft-background and background-spawn use the host `shell` tool (`timeout` without `background`, or `background: true`). `ctx.shell.hook("create.before")` installs a same-basename adapter for Cursor deadlines the host would otherwise clear. The command stays unchanged for the host's permission scan; the payload uses the selected shell and `-o`/`+o` options before `-c`. A soft-background call with a hard deadline keeps that deadline inside the host-owned process group. Never open shells through HTTP `ShellApi` from the plugin. |
 | `chat.params` flags compaction turns and names the current agent | `session.hook("context")` / `"compaction"` sets `options.opencodeCompaction`, `options.opencodeHostAgent`, and the session marker |
 | `plan_enter` / `plan_exit` | OpenCode 2.x's primary `plan` / `build` agents are selected through `session.switchAgent`. Cursor mode entry is applied after its Run reaches a safe terminal boundary. CreatePlan persists the plan through an advertised host `write` or `patch` into the Plan directory, shows it, and asks through `question` whether to switch to `build` and start implementing; Yes ends the plan Run before selecting `build` and continuing. No or dismissal ends the current turn, keeps `plan`, and requires a new user message before further work. Typed freeform feedback continues the same turn in plan mode with that text as the CreatePlan reply. |
 | Host `todowrite` builtin | OpenCode 2.x dropped host todo tools. Plugin-owned `todowrite`/`todoread` stay **off** unless `CURSOR_OPENCODE2_TODOS=1` (or `true`). When enabled they register as **direct** catalog tools (`codemode: false` + `output` schema, in-memory per session) unless `editor.get`/`list` already owns those names. With the flag unset, no provider todo tools are registered. Cursor TodoWrite/TodoRead mirror into them only when they are advertised. OpenCode 1.x still uses the host builtin and is not gated. |
@@ -319,7 +337,6 @@ A prompt sent before those servers finish connecting will not see their tools. O
 | — | `credential.switched` clears the token cache and reloads models |
 | — | `editor.add({ sourceConnection })` binds inventory to the active Cursor connection |
 | — | `ctx.websearch.transform` publishes Exa results as `{url,title,content,time}` for OpenCode 2.x's native permission-gated `websearch` tool |
-| — | A Cursor background shell that ends posts OpenCode's `<shell>` completion note (as a `<system-update>`) through `session.synthetic`: the model gets it at the next step, or it starts a turn in an idle session. It is dropped when the model already read the finished terminal record. On Linux, a shell the model stopped itself (a `kill`, `pkill` or `killall` that names one of its processes and either is known to have run or ran first and sent the signal the shell died of, or a death by the signal of a single leading `fuser -k`, `xargs kill` or other kill whose target can't be resolved, or an end without an exit code after a KILL, TERM or INT kill that named the supervisor's own pid and either ran first or is known to have run) starts no turn; crashes always do: its note waits out the turn and is posted with `resume: false`, for the next message |
 | Package root / `plugin` | OpenCode 2.x `Host.resolve` loads `exports["./server"]` → this entry (`{ id, setup }`). The same module dual-exports `server: CursorPlugin` so OpenCode 1.18 still gets the classic plugin. |
 
 Edit rows use Cursor's own result when an edit finishes without a host write,
@@ -331,16 +348,44 @@ A binary write staged for the image save tool hands its row to that tool.
 Failure labels use the permitted catalog without reading target files.
 See [shared early-row behavior](../README.md#known-limitations).
 
-Wrapped commands expose their real exit status to the host. A hard timeout
-exits 124; a background handoff exits 0. The native final `Exited with code N`
-block remains in history on its own line and is removed from live stdout when
-it matches the captured outcome, including when a command printed nothing and
-the notice is the whole result. Native signal and timeout notices also start on
-their own line. Other text blocks retain their exact bytes.
+Native soft-background and spawn results come from the host shell tool. Cursor
+cancel-on-timeout still wraps the command so the process is killed at Cursor's
+deadline (the host otherwise moves a foreground timeout to the background and
+would report exit 0). A host notice that the user moved a command to the
+background is reported as backgrounded, not as success. The native final
+`Exit code: N` block remains in history on its own line and is removed
+from live stdout when it matches the captured outcome, including when a
+command printed nothing and the notice is the whole result. Native signal and
+timeout notices also start on their own line. Other text blocks retain their
+exact bytes.
 
-Terminal-record headers and footers stay out of command stdout, including
-when completion races a timeout or background handoff. A handoff result holds
-only the foreground window's output; later output stays in the terminal file.
+AwaitShell polls a session-owned `terminals/<id>.txt` backed by the host's shell
+handle and output file. Its footer uses the host's exit status. Past 8 MiB the
+record keeps the newest output; it and every read of it say so, and the record
+names the host's file with the full log. The native job
+appears in OpenCode's job inventory and its Stop action belongs to OpenCode.
+A managed server restart with a daemon handoff can recover the same job. A
+positive soft window with a hard deadline keeps the deadline inside the native
+shell process group, so restarting the server does not restart the deadline. At
+the deadline the command's output ends with `Timed out after <N>ms.`
+
+If the OpenCode server stops and takes the job with it, the host never reports
+the job's end. After a restart the provider checks whether the recorded process
+still runs on this machine. If it does not, the record ends as `aborted` with
+`exit_code: unknown`. Its end time is the job's last sign of life: its newest
+output, or a read of the record that found its process running. The notice
+also says when the provider found the job gone.
+
+OpenCode posts
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+for native background jobs; the provider treats final-state wrappers (all kinds)
+as host notes and filters them for #150 (one report; suppress after AwaitShell
+final or Stop). OpenCode starts a turn for each notice. When every notice of that
+turn was already reported, the provider ends the turn without a request to Cursor.
+A shell that a signal ended during, or within 10 seconds after, the session's own
+`kill`, `pkill`, `killall` or `fuser` command gets no reply either; its notice goes to Cursor
+with your next message. Classic 1.x still uses the supervisor watcher for managed
+records because it has no background jobs.
 
 Shell output keeps path-like text, whitespace and successful timeout-shaped
 text unchanged. Internal wrapper markers are removed without trimming command
@@ -395,7 +440,8 @@ and Cursor is told they did not run. See [tool call order](../README.md#tool-cal
 OpenCode retries a transient failure after only text or reasoning when the
 turn has no new checkpoint. An unfinished tool display row also permits retry
 if no exec or started tool lifecycle arrived; it closes without execution.
-Stateful activity stays a replay barrier. Like Cursor CLI, an active Run with no
+Stateful activity stays a replay barrier; Cursor summarizing an oversized
+history inside the turn is not one. Like Cursor CLI, an active Run with no
 pending host work fails after 30 s without an inbound frame; heartbeats and
 partial inputs renew that deadline, while client heartbeats do not. The 120 s
 transport read-idle watchdog remains a backstop. A drop after completed tool
@@ -461,7 +507,8 @@ Answered copies are deduplicated across restart/retry, while later identical
 requests, unmatched messages and attachments remain intact. If a Run fails after
 an unanswered steer was promoted or checkpointed and recovery cannot preserve
 it, the provider saves the receipt with the checkpoint. The next attempt or
-compaction rebuilds from host history, including after a restart. Compaction fails
+compaction rebuilds from host history, including after a restart and when that
+rebuilt turn itself failed before its Run opened. Compaction fails
 if the import would lose a promoted steer. The next turn sends any answered
 steer's host copy that arrives after the import. Stop
 notifies the Cursor Run and saves recoverable state; the next turn preserves the checkpoint
@@ -497,7 +544,9 @@ each context request and retries a failed lookup once. If the rules remain
 unreadable, CreatePlan and implementing mode switches are blocked; ordinary
 requests and native tool permission checks remain usable. Unknown rules are
 never treated as an empty ruleset. Saving a plan under an edit deny ends that
-turn before queued tools can run. Compaction reads no rules.
+turn before queued tools can run. Compaction reads no rules; a plan approval it
+delivers for a waiting turn follows that turn's rules, and the session continues
+under the build agent.
 Current rule reminders also reach held tool continuations. Lifting a deny
 supersedes its earlier reminder while preserving normal plan approval, including
 when a deferred note restores an older deny. Ordinary tool steps without a deny
@@ -602,3 +651,4 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |
 | `opencode.json` ballooned to thousands of lines | That was the dump-era `providers.cursor.models` map. Remove `providers.cursor` as above. The current plugin will not recreate it. |
 | `401` / "sign in to Cursor again" | A browser login is renewed through Cursor's `/oauth/token` when a request needs a token and less than 1272 h of the 60-day session remain. The credential stores the JWT expiry as `expires`; the 2.x host refreshes it within five minutes of that and persists the renewal the plugin already holds in memory. A daemon that serves no request for the whole 60 days lets the session expire; reconnect (`/connect` → **Cursor**) then. API keys (`/connect` key or `CURSOR_API_KEY`) are re-exchanged within five minutes of the exchanged JWT's expiry. |
+| Content refusal that looks like auth | When the model's provider refuses the request for its content, Cursor can return the same Connect code and login action as a rejected session. The provider reports that as a refused request and records it as a content-filter failure (final, no token renewal), not as a failed login. Do not reconnect for that message. |

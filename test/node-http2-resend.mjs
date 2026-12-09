@@ -1,3 +1,4 @@
+import "./node-tmpdir.mjs"
 import assert from "node:assert/strict"
 import http2 from "node:http2"
 import net from "node:net"
@@ -10,14 +11,13 @@ import {
   routeHttp2ConnectionsForTests,
   setHttp2KeepaliveForTests,
 } from "../dist/transport/connect.js"
-import { encodeFrame } from "../dist/protocol/framing.js"
+import { decodeFramePayload, encodeFrame, streamFrames } from "../dist/protocol/framing.js"
 
 // Node destroys a closed session as soon as its last stream ends, and its stream backpressure lasts
 // until the socket takes the data, so the resend of a Run reused without a ping is checked here too.
 process.env.CURSOR_CLIENT_VERSION = "cli-node-resend-test-1"
+for (const key of ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]) delete process.env[key]
 const ORIGIN = "https://agentn.node-resend-test.cursor.sh"
-// Uncompressed, so a large request stays larger than the socket buffers on the wire.
-resetRunCompressionForTests(ORIGIN)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function startFakeCursor() {
@@ -35,9 +35,12 @@ async function startFakeCursor() {
   server.on("session", (session) => sessions.set(session, sessions.size))
   server.on("stream", (stream) => {
     const answer = answers.shift() ?? "answer"
-    const record = { answer, connection: sessions.get(stream.session), bytes: 0 }
+    const record = { answer, connection: sessions.get(stream.session), bytes: 0, chunks: [] }
     streams.push(record)
-    stream.on("data", (chunk) => { record.bytes += chunk.length })
+    stream.on("data", (chunk) => {
+      record.bytes += chunk.length
+      record.chunks.push(chunk)
+    })
     stream.on("end", () => { try { stream.end() } catch { /* already closed */ } })
     stream.on("error", () => {})
     const respond = () => {
@@ -110,7 +113,13 @@ async function startFakeCursor() {
 const nextFrame = (run) => run.frames()[Symbol.asyncIterator]().next()
 const failureOf = (promise) => promise.then(() => undefined, (error) => error)
 
-async function scenario(name, run, keepalive) {
+const messagesOf = (stream) => Array.from(streamFrames(new Uint8Array(Buffer.concat(stream.chunks))))
+  .map((frame) => ({ flags: frame.flags, message: new Uint8Array(decodeFramePayload(frame)) }))
+
+async function scenario(name, run, keepalive, { compress = false } = {}) {
+  // Byte counts are of uncompressed frames unless a scenario sends compressed ones.
+  if (compress) resetRunCompressionForTests()
+  else resetRunCompressionForTests(ORIGIN)
   const fake = await startFakeCursor()
   setHttp2KeepaliveForTests(keepalive)
   try {
@@ -125,6 +134,7 @@ async function scenario(name, run, keepalive) {
     setHttp2KeepaliveForTests()
     closeCachedHttp2SessionsForTests()
     routeHttp2ConnectionsForTests()
+    resetRunCompressionForTests()
     await fake.close()
   }
   console.log(`node-http2-resend ${name}=ok`)
@@ -154,6 +164,43 @@ async function runThenFailedPing(fake, answer) {
 }
 
 const streamsOf = (fake) => fake.streams.map((stream) => [stream.answer, stream.connection])
+
+await scenario("recent-connection-not-pinged", async (fake) => {
+  const session = await getSession(ORIGIN)
+  let pings = 0
+  const ping = session.ping.bind(session)
+  session.ping = (...args) => { pings++; return ping(...args) }
+  const run = await bidiRunStream("token", { baseURL: ORIGIN })
+  run.write(new Uint8Array([8]))
+  assert.equal((await nextFrame(run)).done, false)
+  assert.equal(pings, 0)
+  assert.equal(fake.connections, 1)
+  run.end()
+})
+
+await scenario("refused-compressed-resent-in-order", async (fake) => {
+  fake.answers.push("refuse")
+  const run = await bidiRunStream("token", { baseURL: ORIGIN })
+  const messages = [new Uint8Array(4_096).fill(6), new Uint8Array([9]), new Uint8Array(2_048).fill(4)]
+  await Promise.all(messages.map((message) => run.write(message)))
+  assert.equal((await nextFrame(run)).done, false)
+  for (let i = 0; i < 400 && (fake.streams.length < 3 || messagesOf(fake.streams[2]).length < 3); i++) await sleep(5)
+  assert.deepEqual(fake.streams.map((stream) => [stream.answer, stream.connection]), [["answer", 0], ["refuse", 0], ["answer", 1]])
+  const resent = messagesOf(fake.streams[2])
+  assert.deepEqual(resent.map((frame) => frame.flags & 0x01), [1, 0, 1])
+  assert.deepEqual(resent.map((frame) => frame.message), messages)
+  run.end()
+}, undefined, { compress: true })
+
+await scenario("compaction-run-not-resent", async (fake) => {
+  fake.answers.push("refuse")
+  const run = await bidiRunStream("token", { baseURL: ORIGIN, verifiedConnection: true })
+  run.write(new Uint8Array([8]))
+  assert.ok(await failureOf(nextFrame(run)))
+  await sleep(50)
+  assert.equal(fake.connections, 1)
+  assert.deepEqual(fake.streams.map((stream) => stream.answer), ["answer", "refuse"])
+})
 
 await scenario("cancel-not-resent", async (fake) => {
   fake.answers.push("cancel")
@@ -185,7 +232,8 @@ await scenario("dead-connection-resent-after-slow-reconnect", async (fake) => {
   assert.equal((await nextFrame(run)).done, false)
   for (let i = 0; i < 400 && fake.streams.at(-1)?.bytes !== 5 + request.length; i++) await sleep(5)
   assert.equal(fake.connections, 2)
-  assert.deepEqual(fake.streams.at(-1), { answer: "answer", connection: 1, bytes: 5 + request.length })
+  assert.deepEqual(streamsOf(fake).at(-1), ["answer", 1])
+  assert.equal(fake.streams.at(-1).bytes, 5 + request.length)
   run.end()
 })
 

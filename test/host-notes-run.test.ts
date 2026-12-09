@@ -12,6 +12,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
+import { CursorPlugin } from "../src/plugin.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_HOST_AGENT_OPTION, CURSOR_SESSION_EDITS_DENIED_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { CURSOR_VARIANT_PARAMETERS_KEY, CURSOR_WIRE_MODEL_ID_KEY, writeCache } from "../src/models.js"
@@ -23,6 +24,7 @@ import { sessionManager } from "../src/session.js"
 import { takeAppendedInjection } from "../src/replay-safety.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import {
+  cancelRunForHostInterrupt,
   HELD_RUN_SAVE_DELAY_MS,
   resetTurnStateForTests,
   restorePersistedHostNotes,
@@ -42,6 +44,12 @@ import {
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
+import {
+  beginShellKillCall, encodeShellCompletions, endShellKillCall, markShellCompletionSeen, restoreShellCompletions,
+  setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
+} from "../src/shell-completion.js"
+import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
+import { withTempHostCache } from "./host-cache.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -191,6 +199,18 @@ function endTurn(run: FakeRun, text: string): void {
   run.send({ interaction_update: { text_delta: { text } } })
   run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
   run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
+}
+
+function finishClassicShell(root: string, sessionKey: string, shellId: number, output: string, exit = 0): void {
+  const recordPath = path.join(root, `${shellId}.txt`)
+  const timestamp = new Date().toISOString()
+  fs.writeFileSync(recordPath, [
+    "---", "pid: 1", `cwd: ${root}`, "command: true", `status: ${exit === 0 ? "succeeded" : "failed"}`, `started_at: ${timestamp}`,
+    "running_for_ms: 10", "---", output, "---", `exit_code: ${exit}`, "elapsed_ms: 10",
+    `ended_at: ${timestamp}`, "---", "",
+  ].join("\n"))
+  watchManagedShell({ sessionKey, shellId, recordPath, command: "true" })
+  restoreShellCompletions(sessionKey, encodeShellCompletions(sessionKey))
 }
 
 function restartProcess(): void {
@@ -1051,6 +1071,120 @@ describe("host notes through a full provider Run", () => {
     }, 30_000)
   }
 
+  it("delivers an idle completion through the classic SDK and forgets the watch on session deletion", () => withTempHostCache(async root => {
+    const sessionKey = "ses_classic_idle"
+    const posted: unknown[] = []
+    const hooks = await CursorPlugin({
+      client: { session: { promptAsync: async (args: unknown) => { posted.push(args) } } },
+    } as never)
+    try {
+      finishClassicShell(root, sessionKey, 7, "finished offline")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(posted).toEqual([{
+        path: { id: sessionKey },
+        body: { parts: [{ type: "text", synthetic: true, text: expect.stringContaining("finished offline") }] },
+        throwOnError: true,
+      }])
+      await hooks.event?.({ event: { type: "session.deleted", properties: { info: { id: sessionKey } } } } as never)
+      expect(encodeShellCompletions(sessionKey)).toBeUndefined()
+    } finally {
+      await hooks.dispose?.()
+    }
+  }))
+
+  it("holds the notice of a shell the session killed for the next message", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-killed-"))
+    const sessionKey = "ses_classic_killed"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const posted: string[] = []
+    const dispose = setShellCompletionIdleDeliver(async (_key, notes) => { posted.push(...notes) })
+    try {
+      beginShellKillCall("cursor_kill_classic", sessionKey, "kill 4242")
+      finishClassicShell(root, sessionKey, 10, "server stopped", 143)
+      endShellKillCall("cursor_kill_classic")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(posted).toEqual([])
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      onRun = (run, message) => { if (message.run_request) endTurn(run, "Done.") }
+      await collect(model, [{ role: "user", content: [{ type: "text", text: "Next." }] }], sessionKey)
+      expect(runs[0]!.received[0]!.run_request.action.user_message_action.user_message.text).toContain("server stopped")
+    } finally {
+      dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([false, true])("carries an idle notice into the next Run if host delivery is unavailable (host rejected=%s)", async rejects => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-idle-fallback-"))
+    const sessionKey = "ses_classic_idle_fallback"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const dispose = rejects ? setShellCompletionIdleDeliver(async () => { throw new Error("Host is unavailable") }) : undefined
+    try {
+      finishClassicShell(root, sessionKey, 8, "one completion marker")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      onRun = (run, message) => { if (message.run_request) endTurn(run, "Done.") }
+      const ask: Prompt = [{ role: "user", content: [{ type: "text", text: "What finished?" }] }]
+      await collect(model, ask, sessionKey)
+      const text = runs[0]!.received.find(message => message.run_request)!.run_request.action.user_message_action.user_message.text
+      expect(text).toContain('id="8" state="completed"')
+      expect(text).toContain("one completion marker")
+    } finally {
+      dispose?.()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([true, false])("drops queued and unacknowledged shell notices on Stop and keeps unrelated host instructions (any waiting=%s)", async otherNotes => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-shell-stop-"))
+    const sessionKey = "ses_classic_stop"
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const injected = Promise.withResolvers<string>()
+      const file = path.join(root, "probe.txt")
+      fs.writeFileSync(file, "probe")
+      onRun = (run, message) => {
+        if (message.run_request && runs.indexOf(run) === 0) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
+          run.send({ exec_server_message: { id: 1, read_args: { path: file } } })
+        } else if (message.conversation_action?.inject_context_action) {
+          injected.resolve(message.conversation_action.inject_context_action.user_context.user_message.text)
+        } else if (message.conversation_action?.cancel_action) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x00]) })
+          run.end("canceled")
+        } else if (message.run_request) endTurn(run, "Done.")
+      }
+      const first: Prompt = [{ role: "user", content: [{ type: "text", text: "Read a file." }] }]
+      expect((await collect(model, first, sessionKey)).some(part => part.type === "tool-call")).toBe(true)
+      const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+      if (!held) throw new Error("Missing held Run")
+      const deadline = setTimeout(() => injected.reject(new Error("No shell notice reached the held Run")), 2_000)
+      try {
+        finishClassicShell(root, sessionKey, 9, "unacknowledged notice")
+        expect(await injected.promise).toContain("unacknowledged notice")
+      } finally { clearTimeout(deadline) }
+      restorePersistedHostNotes(sessionKey, encodePersistedHostNotes([
+        '<background-result kind="shell" id="10" state="completed" command="true">\nqueued notice\n</background-result>',
+        ...(otherNotes ? ["Keep the build instructions."] : []),
+      ]))
+      await cancelRunForHostInterrupt(held, "user")
+      await collect(model, [...first, { role: "user", content: [{ type: "text", text: "New request." }] }], sessionKey)
+      expect(runs).toHaveLength(2)
+      const next = runs.at(-1)!.received.find(message => message.run_request)!.run_request.action.user_message_action.user_message.text
+      expect(next).toContain("New request.")
+      expect(next.includes("Keep the build instructions.")).toBe(otherNotes)
+      expect(next).not.toContain("queued notice")
+      expect(next).not.toContain("unacknowledged notice")
+    } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("continues four pending background launches with completion notices without launching them again", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-background-notes-"))
     cacheHttp2SessionForTests(ORIGIN, client)
@@ -1101,7 +1235,7 @@ describe("host notes through a full provider Run", () => {
         ] as Prompt
         if (index < 4) step = await collect(model, prompt, sessionKey, tools)
       }
-      const notices = [1, 2, 3].map((id) => `<shell id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExited with code ${id}\n</shell>`)
+      const notices = [1, 2, 3].map((id) => `<background-result kind="shell" id="sh_test_${id}" state="completed" command="echo MARKER-P${id}; exit ${id}">\nMARKER-P${id}\n\nExit code: ${id}\n</background-result>`)
       const second = await collect(model, [
         ...prompt,
         ...notices.map((text) => ({ role: "user", content: [{ type: "text", text }] })),
@@ -1117,11 +1251,99 @@ describe("host notes through a full provider Run", () => {
   }, 30_000)
 
   it.each([
+    { scenario: "AwaitShell or a record read already showed", settle: "seen", opensRun: false, carried: 0 },
+    { scenario: "the session's own kill ended", settle: "killed", opensRun: false, carried: 1 },
+    { scenario: "the model has not seen end", settle: "none", opensRun: true, carried: 0 },
+  ] as const)("a wake for a background shell $scenario opens a Run: $opensRun", async ({ settle, opensRun, carried }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-quiet-wake-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = `ses_quiet_wake_${settle}`
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const initial = [user("Start the server.")]
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
+      const hostShellId = "sh_wake"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      if (settle === "killed") beginShellKillCall("cursor_kill_1", sessionKey, "kill 4242")
+      recordNativeShellExit(hostShellId, "exited", settle === "killed" ? undefined : 0)
+      endShellKillCall("cursor_kill_1")
+      if (settle === "seen") markShellCompletionSeen(sessionKey, view.shellId)
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nbye\n\nExit code: 143 (SIGTERM)\n</background-result>`
+      const wake = [...initial, assistant("Ready."), user(notice)]
+      // The host may repeat the step; it must settle the same way.
+      for (let attempt = 0; attempt < (opensRun ? 1 : 2); attempt++) {
+        const parts = await collect(model, wake, sessionKey)
+        expect(textOf(parts)).toBe(opensRun ? "Ready." : "")
+        expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      }
+      expect(runs).toHaveLength(opensRun ? 2 : 1)
+      await settleRunSavesForTests()
+      // Holding a notice back has to survive a restart without another turn.
+      if (settle === "killed") restartProcess()
+
+      // OpenCode 2 leaves an empty assistant message out of the next request.
+      await collect(model, [...wake, ...(opensRun ? [assistant("Ready.")] : []), user("Thanks.")], sessionKey)
+      const request = runs.at(-1)!.received[0]!.run_request
+      const text = request.action.user_message_action.user_message.text as string
+      // Fork: a notice the turn carries keeps its place before the request.
+      expect(text.replace(`${notice}\n\n`, "")).toStartWith("Thanks.")
+      expect(text.split(notice)).toHaveLength(carried + 1)
+      expect(request.conversation_id).toBe(runs[0]!.received[0]!.run_request.conversation_id)
+    } finally {
+      resetNativeShellViews()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it("opens a Run again when the host retries a wake whose Run failed", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_wake_retry"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      let fail = false
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        if (fail) { run.end("permission_denied"); return }
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const initial: Prompt = [{ role: "user", content: [{ type: "text", text: "Start the build." }] }]
+      await collect(model, initial, sessionKey)
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_retry" })
+      const notice = '<background-result kind="shell" id="sh_retry" state="completed" command="make">\nbuilt\n</background-result>'
+      const wake: Prompt = [...initial, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, { role: "user", content: [{ type: "text", text: notice }] }]
+      fail = true
+      await collect(model, wake, sessionKey).catch(() => undefined)
+      const failed = runs.length
+      fail = false
+      expect(textOf(await collect(model, wake, sessionKey))).toBe("Ready.")
+      expect(runs).toHaveLength(failed + 1)
+      expect(runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text).toContain("built")
+    } finally {
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each([
     { scenario: "the host keeps the notice", keepsNotice: true, failsSave: false, anotherCopy: false },
     { scenario: "the host drops the notice", keepsNotice: false, failsSave: false, anotherCopy: false },
     { scenario: "the snapshot write fails", keepsNotice: true, failsSave: true, anotherCopy: false },
     { scenario: "another copy saves first", keepsNotice: true, failsSave: false, anotherCopy: true },
-  ])("preserves the checkpoint and late notes on settled tool replay when $scenario", async ({ keepsNotice, failsSave, anotherCopy }) => {
+    { scenario: "an earlier replay was stopped", keepsNotice: true, failsSave: false, anotherCopy: false, stopsFirst: true },
+  ])("preserves the checkpoint and late notes on settled tool replay when $scenario", async ({ keepsNotice, failsSave, anotherCopy, stopsFirst }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-settled-tool-replay-"))
     let otherPersistence: typeof import("../src/protocol/conversation-persistence.js") | undefined
     let competingWrite: Promise<void> | undefined
@@ -1134,7 +1356,7 @@ describe("host notes through a full provider Run", () => {
       const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
       const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
       const instructions = `Instructions from: ${path.join(root, "AGENTS.md")}\nUse bazel.`
-      const delayed = '<shell id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExited with code 0\n</shell>'
+      const delayed = '<background-result kind="shell" id="sh_settled" state="completed" command="echo READY">\nREADY\n\nExit code: 0\n</background-result>'
       onRun = (run, message) => {
         if (message.run_request && runs.length === 1) {
           run.send({ exec_server_message: { id: 1, read_args: { path: file, tool_call_id: "read-probe" } } })
@@ -1147,6 +1369,7 @@ describe("host notes through a full provider Run", () => {
           } } })
           endTurn(run, "Read complete.")
         } else if (message.run_request) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
           endTurn(run, "Ready.")
         }
       }
@@ -1192,6 +1415,14 @@ describe("host notes through a full provider Run", () => {
             return {}
           },
         }
+      }
+      if (stopsFirst) {
+        trackNativeShellNotice({ sessionKey, shellId: 7, command: "echo READY", hostShellId: "sh_settled" })
+        const stop = new AbortController()
+        const stopped = openStream(model, replay, sessionKey, stop.signal, undefined, {
+          get cursor() { stop.abort(); return {} },
+        })
+        await expect(stopped).rejects.toThrow()
       }
       if (failsSave) {
         expect(await getPersistedConversation(root, sessionKey)).toBeDefined()
@@ -1441,7 +1672,7 @@ describe("host notes through a full provider Run", () => {
     } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
   }, 30_000)
 
-  it.each(["its own message", "a part of the user's message"])("saves a note that rode in the user turn (%s) as the held Run's own", async (shape) => {
+  it.each(["its own message", "a part of the user's message"])("saves a note that rode in the user turn (%s) with the deferred ones until a checkpoint holds it", async (shape) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-run-"))
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
@@ -1469,8 +1700,9 @@ describe("host notes through a full provider Run", () => {
       await notifyHostInterrupt(sessionKey, "shutdown")
       await settleRunSavesForTests()
       const saved = await getPersistedConversation(root, sessionKey)
-      expect(decodePersistedHostNotes(saved?.runHostNote)).toEqual([note])
-      expect(decodePersistedHostNotes(saved?.hostNote)).toEqual([])
+      // No checkpoint followed the request, so the Run still owns the note: it waits with the deferred ones.
+      expect(decodePersistedHostNotes(saved?.runHostNote)).toEqual([])
+      expect(decodePersistedHostNotes(saved?.hostNote)).toEqual([note])
     } finally {
       sessionManager.dispose()
       await settleRunSavesForTests()
@@ -1501,7 +1733,8 @@ describe("host notes through a full provider Run", () => {
       await notifyHostInterrupt(sessionKey, "shutdown")
       await settleRunSavesForTests()
       const saved = await getPersistedConversation(root, sessionKey)
-      expect(decodePersistedHostNotes(saved?.runHostNote)).toEqual([note])
+      expect(decodePersistedHostNotes(saved?.hostNote)).toEqual([note])
+      expect(decodePersistedHostNotes(saved?.runHostNote)).toEqual([])
     } finally {
       sessionManager.dispose()
       await settleRunSavesForTests()
@@ -1521,6 +1754,7 @@ describe("host notes through a full provider Run", () => {
       const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
       onRun = (run, message) => {
         if (message.run_request) {
+          run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 1]) })
           run.send({ exec_server_message: { id: 0, exec_id: "exec-0", read_args: { path: file, tool_call_id: "tc-0" } } })
         } else if (message.conversation_action?.inject_context_action) {
           // No acknowledgement: the injection may never reach the checkpoint.
@@ -1552,7 +1786,7 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
-  it("keeps a delivered note across a restart while its Run waits on a host tool", async () => {
+  it.each([true, false])("keeps a delivered note across a restart while its Run waits on a host tool (checkpoint holds the read: %p)", async (completes) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-restart-"))
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
@@ -1569,8 +1803,9 @@ describe("host notes through a full provider Run", () => {
           run.send({ exec_server_message: { id: 0, exec_id: "exec-0", read_args: { path: file, tool_call_id: "tc-0" } } })
         } else if (message.conversation_action?.inject_context_action) {
           const injectionId = message.conversation_action.inject_context_action.injection_id
-          // Live order: the result step's checkpoint, then the delivery ack, then the next host call.
+          // Live order: the read's completion and the result step's checkpoint, then the delivery ack, then the next host call.
           run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { queued: {} } } } })
+          if (completes) run.send({ interaction_update: { tool_call_completed: { call_id: "tc-0" } } })
           run.send({ conversation_checkpoint_update: resultCheckpoint })
           run.send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { delivered: { step: 1 } } } } })
           run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-1" } } })
@@ -1611,7 +1846,8 @@ describe("host notes through a full provider Run", () => {
       ] as Prompt, sessionKey)
       expect(runs).toHaveLength(2)
       const request = runs[1]!.received[0]!.run_request
-      const notes = (request.action.user_message_action.user_message.text as string).split("BAZEL-77").length - 1
+      const notes = seedText(request.action.user_message_action).split("BAZEL-77").length - 1
+      expect(request.conversation_state?.length ? "resumed" : "rebuilt").toBe(completes ? "resumed" : "rebuilt")
       // The checkpoint from before the delivery ack lacks the note: start after the note, or carry it once.
       const afterNote = Buffer.from(request.conversation_state ?? []).equals(noteCheckpoint)
       expect({ afterNote, notes }).toEqual(afterNote ? { afterNote, notes: 0 } : { afterNote, notes: 1 })

@@ -44,9 +44,9 @@ export type PersistedConversation = {
   /** JSON-encoded ModelFallbackStop (field 101): the last turn stopped on a model switch and awaits the user's reply. */
   modelFallbackStop?: string
   /**
-   * Host notes the in-progress Run delivered with its own request (encoded like
-   * `hostNote`). Its checkpoint holds them; a rebase after a host history
-   * rewrite does not, so only that rebase delivers them again.
+   * Host notes the saved checkpoint holds (encoded like `hostNote`): those its
+   * turns delivered, or a compaction's history import seeded. Only a Run
+   * without that checkpoint delivers them again.
    */
   runHostNote?: string
   /** Content hashes of the history images `sentImagesCheckpoint` holds. */
@@ -63,6 +63,8 @@ export type PersistedConversation = {
   planOperations?: string
   /** The RequestContext's rule came from a history import; the next ordinary Run replaces it. */
   provisionalBaseline?: boolean
+  /** JSON pending Cursor-managed background-shell completion watches (#150). */
+  shellCompletions?: string
 }
 
 /** Small per-session facts kept for the process; full snapshots stay on disk. */
@@ -226,9 +228,10 @@ function cloneConversation(value: PersistedConversation): PersistedConversation 
  * lost_request_json=15, sent_image_hashes=16 (repeated), sent_images_checkpoint_sha256=17,
  * occupancy_checkpoint=18 (token-details-only checkpoint, never Run state),
  * session_edits_deny_sent=19, plan_operations_json=20, occupancy_guard_json=21,
- * run_host_note=22, provisional_baseline=23 (bool), model_fallback_stop_json=101 (fork). The next
- * upstream field is 24. Older fork builds wrote field 14 as repeated answered-steer strings, ignored
- * on read, and the model-fallback stop as field 15, read as that stop when it is not a lost-request record.
+ * run_host_note=22, provisional_baseline=23 (bool), shell_completions_json=24,
+ * model_fallback_stop_json=101 (fork). The next upstream field is 25. Older fork builds wrote field 14
+ * as repeated answered-steer strings, ignored on read, and the model-fallback stop as field 15, read as
+ * that stop when it is not a lost-request record.
  * Blob: id=1, data=2. Tool: name=1, description=2,
  * input_schema_json=3, source_name=4.
  *
@@ -368,6 +371,7 @@ function encodeCacheFile(value: PersistedConversation): {
   if (value.occupancyGuard) writer.uint32(fieldTag(21, 2)).string(value.occupancyGuard)
   if (value.runHostNote) writer.uint32(fieldTag(22, 2)).string(value.runHostNote)
   if (value.provisionalBaseline) writer.uint32(fieldTag(23, 0)).bool(true)
+  if (value.shellCompletions) writer.uint32(fieldTag(24, 2)).string(value.shellCompletions)
   return { protobufBytes: writer.finish(), requestContextBytes: requestContext.length }
 }
 
@@ -397,6 +401,7 @@ function decodeProtobuf(data: Uint8Array): PersistedConversation {
   let occupancyGuard: string | undefined
   let runHostNote: string | undefined
   let provisionalBaseline = false
+  let shellCompletions: string | undefined
   while (reader.pos < reader.len) {
     const tag = reader.uint32()
     const wireType = tag & 7
@@ -497,6 +502,10 @@ function decodeProtobuf(data: Uint8Array): PersistedConversation {
         if (wireType !== 0) throw new Error("invalid provisional baseline marker")
         provisionalBaseline = reader.bool()
         break
+      case 24:
+        if (wireType !== 2) throw new Error("invalid shell completions")
+        shellCompletions = reader.string()
+        break
       default:
         reader.skipType(wireType)
     }
@@ -536,6 +545,7 @@ function decodeProtobuf(data: Uint8Array): PersistedConversation {
     ...(occupancyGuard ? { occupancyGuard } : {}),
     ...(runHostNote ? { runHostNote } : {}),
     ...(provisionalBaseline ? { provisionalBaseline: true } : {}),
+    ...(shellCompletions ? { shellCompletions } : {}),
   }
 }
 

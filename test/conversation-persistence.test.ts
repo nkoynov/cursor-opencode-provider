@@ -63,6 +63,7 @@ import { forgetEarlySteers, recordEarlySteer, serializeEarlySteers } from "../sr
 import { checkpointKey, resetLostRequestsForTests, serializeLostRequest } from "../src/lost-request.js"
 import { parseModelFallbackStop } from "../src/model-fallback.js"
 import { sessionFixture } from "./session-fixture.js"
+import { encodeShellCompletions, filterHostBackgroundResultNotes, trackNativeShellNotice } from "../src/shell-completion.js"
 
 const roots: string[] = []
 
@@ -216,6 +217,32 @@ describe("conversation restart persistence", () => {
     expect(checkpointTokenDetails(conversationId, high)?.usedTokens).toBe(100_000)
   })
 
+  it("restores a pending shell notice from snapshot field 24", async () => {
+    const root = await cacheRoot()
+    const sessionKey = "ses_shell_notice"
+    const conversationId = "conv-shell-notice"
+    const requestContext = { rules_info_complete: true }
+    trackNativeShellNotice({ sessionKey, shellId: 7, command: "true", hostShellId: "sh_7" })
+    const shellCompletions = encodeShellCompletions(sessionKey)!
+    restoreConversationBinding(sessionKey, conversationId)
+    setCheckpoint(conversationId, Uint8Array.of(0x0a, 0x00))
+    await persistConversationState(root, { sessionKey, conversationId, requestContext })
+    const file = conversationCacheFilePath(root, sessionKey)
+    const raw = gunzipSync(await readFile(file))
+    // Independent protobuf tag for field 24, length-delimited.
+    expect(raw.includes(Buffer.from([0xc2, 1]))).toBe(true)
+    expect(raw.includes(Buffer.from(shellCompletions))).toBe(true)
+    await clearMemory()
+    expect((await hydrateConversationState(root, sessionKey))?.conversationId).toBe(conversationId)
+    expect(JSON.parse(encodeShellCompletions(sessionKey)!)).toEqual(JSON.parse(shellCompletions))
+    const notice = '<background-result kind="shell" id="sh_7" state="completed" command="true">\ndone\n</background-result>'
+    expect(filterHostBackgroundResultNotes(sessionKey, [notice, notice])).toEqual([notice])
+
+    await writeFile(file, gzipSync(Buffer.concat([raw, Buffer.from([0xc0, 1, 1])])))
+    await clearMemory()
+    expect((await loadPersistedConversation(root, sessionKey)).status).toBe("invalid")
+  })
+
   it("persists whether a session edit deny was ever sent, so a restart adds no needless correction", async () => {
     const root = await cacheRoot()
     const requestContext = { rules_info_complete: true }
@@ -247,11 +274,11 @@ describe("conversation restart persistence", () => {
     expect((await loadPersistedConversation(root, "ses_was_denied")).status).toBe("invalid")
   })
 
-  it("saves an interrupted Run's own host notes on field 22, only with an in-progress save", async () => {
+  it("saves the host notes its checkpoint holds on field 22", async () => {
     const root = await cacheRoot()
     const requestContext = { rules_info_complete: true }
     const runHostNote = "Use bazel for builds."
-    const save = async (sessionKey: string, conversationId: string, runInProgress: boolean) => {
+    const save = async (sessionKey: string, conversationId: string, runHostNote: string | undefined, runInProgress: boolean) => {
       restoreConversationBinding(sessionKey, conversationId)
       setCheckpoint(conversationId, Uint8Array.of(0x2a, 5, 8, 42, 16, 0x80, 2))
       await persistConversationState(root, { sessionKey, conversationId, requestContext, runHostNote, runInProgress })
@@ -259,8 +286,9 @@ describe("conversation restart persistence", () => {
     }
     // Private cache field #22 (length-delimited): tag 0xb2 0x01.
     const field = Buffer.from([0xb2, 1, runHostNote.length, ...Buffer.from(runHostNote)])
-    expect((await save("ses_turn_ended", "conv-turn-ended", false)).includes(field)).toBe(false)
-    expect((await save("ses_in_progress", "conv-in-progress", true)).includes(field)).toBe(true)
+    expect((await save("ses_turn_ended", "conv-turn-ended", undefined, false)).includes(field)).toBe(false)
+    expect((await save("ses_imported", "conv-imported", runHostNote, false)).includes(field)).toBe(true)
+    expect((await save("ses_in_progress", "conv-in-progress", runHostNote, true)).includes(field)).toBe(true)
     await clearMemory()
     expect((await hydrateConversationState(root, "ses_in_progress"))?.runHostNote).toBe(runHostNote)
     expect((await hydrateConversationState(root, "ses_turn_ended"))?.runHostNote).toBeUndefined()
