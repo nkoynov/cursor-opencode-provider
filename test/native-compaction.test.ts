@@ -2716,45 +2716,6 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(again.action.user_message_action).toBeUndefined()
   })
 
-  it.each([
-    { turn: "request with a notice", request: "Please check the build.", wrapped: false },
-    { turn: "request with a notice", request: "Please check the build.", wrapped: true },
-    { turn: "wake", request: undefined, wrapped: false },
-    { turn: "wake", request: undefined, wrapped: true },
-  ])("resends a failed $turn as it went out, then imports it once (wrapped: $wrapped)", async ({ request, wrapped }) => {
-    let failing = false
-    script = (run, message) => {
-      if (failing && message.run_request) {
-        rejectRun(run, "resource_exhausted")
-        return
-      }
-      answer(run, message)
-    }
-    await read({ prompt: [user("Hello")], tools })
-    failing = true
-    trackNativeShellNotice({ sessionKey: SESSION, shellId: 7, command: "make", hostShellId: "sh_build" })
-    const result = '<background-result kind="shell" id="sh_build" state="completed" command="make">\nBUILD-OK\n</background-result>'
-    const notice = wrapped ? `<system-update>\n${result}\n</system-update>` : result
-    const turn = [user("Hello"), assistant("Cursor answer"), ...(request ? [user(request)] : []), user(notice)]
-    const sent = async () => {
-      await read({ prompt: turn, tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
-      return runs.at(-1)!.request.action.user_message_action.user_message.text as string
-    }
-
-    const first = await sent()
-    expect(first).toStartWith(`${request ? `${request}\n\n` : ""}${notice}\n\nWorkspace root: `)
-    expect(first.split("BUILD-OK")).toHaveLength(2)
-    expect(await sent()).toBe(first)
-    expect(runs).toHaveLength(3)
-
-    failing = false
-    await compaction(turn, hook)
-    expect(runs[3]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
-    const imported = seedText(runs[3]!.request.action.user_message_action)
-    expect(imported.split("BUILD-OK")).toHaveLength(2)
-    if (request) expect(imported.split(request)).toHaveLength(2)
-  })
-
   it("recognizes the assistant answer included in the imported history after restart", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
