@@ -584,6 +584,7 @@ export async function persistSettledToolReplay(
         ...snapshot,
         hostNote: update.hostNote,
         turnProvenance: serializeTurnProvenance(provenance),
+        shellCompletions: encodeShellCompletions(sessionKey),
       })
     } catch (error) {
       // As a failed turn save: the snapshot on disk lacks these notes, so nothing may resume it.
