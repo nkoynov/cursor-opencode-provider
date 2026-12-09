@@ -3973,6 +3973,7 @@ export async function preparePriorSessionForFreshTurn(
     return "none"
   }
 
+  const stepExecs = new Set(prior.pending.keys())
   const settledBridged = sessionManager.settleBridgedPending(prior)
   if (settledBridged > 0) {
     trace(
@@ -4001,6 +4002,13 @@ export async function preparePriorSessionForFreshTurn(
   const historicalPending = (opts?.toolResults ?? []).filter(
     (result) => result.sessionId === prior.sessionId && prior.pending.has(result.execId),
   )
+  // Only this step's own calls: results from earlier steps carry notes that were delivered long ago.
+  const strandedNotes = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId
+    && stepExecs.has(result.execId) && !historicalPending.includes(result)).flatMap((result) => result.notes ?? [])
+  const lastPending = historicalPending.at(-1)
+  if (lastPending && strandedNotes.length > 0) {
+    historicalPending[historicalPending.length - 1] = { ...lastPending, notes: [...(lastPending.notes ?? []), ...strandedNotes] }
+  }
   if (historicalPending.length > 0) {
     trace(
       `fresh turn: delivering ${historicalPending.length} historical tool result(s) ` +

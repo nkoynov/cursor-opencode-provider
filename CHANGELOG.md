@@ -15,7 +15,7 @@
 
 ### Fixed
 
-- OpenCode 2: a mid-turn compaction that ends a held Run sends the notes that trail the step's tool results with them, so a background shell notice that arrived during the step reaches Cursor after the summary instead of being lost.
+- OpenCode 2: a mid-turn compaction that ends a held Run sends the notes that trail the step's tool results with them, so a background shell notice that arrived during the step reaches Cursor after the summary instead of being lost. This also holds when the step's last call is one Cursor no longer waits for, such as a mirrored `todowrite` or an aborted shell.
 - Parse OpenCode 2.x background-shell and `<background-result>` notices in linear time so malformed shell output or message text cannot stall the provider ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 - After an in-place `summarize_action`, chronological host instruction and agent updates are sent again on the next turn when they still differ from the frozen baseline. The summary replaces the checkpoint that held those updates; the context epoch now reopens its admitted source snapshot the same way host notes are deferred.
 - OpenCode 2: Cursor cancel-on-timeout shells stop at Cursor's deadline and report `timeout` instead of keeping the process running after the host moves it to the background with exit 0. A user-moved background shell is reported as backgrounded, not as a successful exit. OpenCode 1.x still kills cancel-on-timeout natively.
