@@ -69,6 +69,8 @@ import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-f
 import { beginEmittedStep, finishEmittedStep, recordEmittedPart } from "../src/protocol/turn-provenance.js"
 import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
+import { trackNativeShellNotice } from "../src/shell-completion.js"
+import { registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -3351,6 +3353,30 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(next.conversation_state?.length ?? 0).toBe(0)
     expect(seedText(next.action.user_message_action)).toContain("Reply from another model")
     expect(JSON.stringify(next.action.user_message_action).split("BAZEL-77")).toHaveLength(2)
+  })
+
+  it("keeps a background shell's watch over a restart when the rebuilt turn failed before its Run", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    const hostShellId = "sh_reset"
+    const view = registerNativeBackgroundedShell({
+      sessionKey: SESSION, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+    })!
+    try {
+      trackNativeShellNotice({ sessionKey: SESSION, shellId: view.shellId, command: "serve", hostShellId, view })
+      const turn = await read({
+        prompt: [{ role: "system", content: "Additional context. ".repeat(12_000) }, user("Hello"), assistant("Reply from another model"), user("Next")], tools,
+        providerOptions: { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } },
+      }).then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(turn) && turn.statusCode).toBe(413)
+      expect(runs).toHaveLength(1)
+      await restart()
+
+      const saved = JSON.parse((await getPersistedConversation(root, SESSION))?.shellCompletions ?? "{}")
+      expect(saved.watches).toMatchObject([{ shellId: view.shellId, hostShellId, phase: "watching" }])
+    } finally {
+      resetNativeShellViews()
+    }
   })
 
   it("still rebuilds the turn, with its waiting note, when saving the reset conversation fails", async () => {

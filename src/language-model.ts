@@ -425,6 +425,7 @@ import {
   deferShellNotice,
   deliverIdleShellCompletions,
   dropQueuedShellCompletions,
+  encodeShellCompletions,
   endShellCompletionCompaction,
   filterHostBackgroundResultNotes,
   isQuietClassicNote,
@@ -3776,8 +3777,8 @@ async function openRunWithRequest(
 type UnsentRunUndo = { restoreContextEpoch?: () => void }
 
 /**
- * A reset replaces the saved conversation too. Steer receipts and waiting host
- * notes belong to the session, not to the replaced checkpoint, and this turn can
+ * A reset replaces the saved conversation too. Steer receipts, waiting host
+ * notes and background shell watches belong to the session, not to the replaced checkpoint, and this turn can
  * still fail before its Run opens: save them with the new conversation, which a
  * restart then seeds from host history. With none of them, nothing is kept.
  */
@@ -3788,6 +3789,7 @@ async function replaceSavedConversation(
   deferCheckpointHostNotes(sessionKey)
   const requestContext = getFrozenRequestContext(bound.conversationId)
   const keeps = serializeEarlySteers(sessionKey) || undeliveredHostNotes(sessionKey).length > 0
+    || encodeShellCompletions(sessionKey)
   await (requestContext && keeps
     ? persistConversationState(cacheDir, {
         sessionKey,
