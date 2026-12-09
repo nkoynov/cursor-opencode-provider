@@ -803,6 +803,45 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     for (const run of [...lane0.slice(1), moved]) run.end()
   }, SLOW_TEST_MS)
 
+  it("pings a lane reused for a GOAWAY resend of a Run already sent again after a loss", async () => {
+    const lanes: BidiStream[][] = [[], []]
+    const laneSessions: http2.ClientHttp2Session[] = []
+    for (const lane of lanes) {
+      for (let i = 0; i < RUNS_PER_HTTP2_SESSION; i++) {
+        fake.answers.push("answer-then-hold")
+        const run = await bidiRunStream("token", { baseURL: ORIGIN })
+        run.write(new Uint8Array([8]))
+        expect((await nextFrame(run)).done).toBe(false)
+        lane.push(run)
+        if (i === 0) laneSessions.push(await getSession(ORIGIN))
+      }
+    }
+    await completedRun()
+    fake.answers.push("hold", "hold")
+    const victim = await bidiRunStream("token", { baseURL: ORIGIN })
+    victim.write(new Uint8Array([9]))
+    await until(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
+    expect(fake.streams.at(-1)!.connection).toBe(2)
+    const freeSlot = async (index: number) => {
+      lanes[index]![0]!.end()
+      await until(() => openRunStreamsForTests(laneSessions[index]!) === RUNS_PER_HTTP2_SESSION - 1)
+      await sleep(20)
+    }
+    await freeSlot(1)
+
+    fake.dropConnection(2)
+    await until(() => fake.streams.at(-1)?.connection === 1 && fake.streams.at(-1)!.bytes === 6)
+    expect(fake.streams.at(-1)!.answer).toBe("hold")
+    await freeSlot(0)
+    fake.dropNextRequest(0, 0)
+    fake.injectGoaway(1, 2 * RUNS_PER_HTTP2_SESSION - 1)
+    expect(await within(nextFrame(victim).then((frame) => frame.done), 3_000)).toBe(false)
+
+    expect(fake.connections).toBe(4)
+    expect(fake.streams.at(-1)).toMatchObject({ answer: "answer", connection: 3 })
+    for (const run of [...lanes[0]!.slice(1), ...lanes[1]!.slice(1), victim]) run.end()
+  }, SLOW_TEST_MS)
+
   it("does not send a Run again when the GOAWAY says Cursor may have processed it", async () => {
     fake.answers.push("goaway-processed")
 

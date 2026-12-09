@@ -1541,8 +1541,8 @@ export async function bidiRunStream(
     streamCloseSeen = false
     let next: http2.ClientHttp2Stream | undefined
     try {
-      // After a loss the Run cannot go out again, so a reused replacement is pinged first.
-      const replacement = await acquireSession(options.baseURL, { ...sessionOptions, verify: sessionOptions.verify || !refusal.goaway })
+      // Once a loss has sent the Run again it cannot go out after another, so a reused replacement is pinged first.
+      const replacement = await acquireSession(options.baseURL, { ...sessionOptions, verify: sessionOptions.verify || resentAfterLoss })
       try {
         session = replacement.session
         // A GOAWAY resend onto another lane reused without its ping keeps the one resend after a loss.
