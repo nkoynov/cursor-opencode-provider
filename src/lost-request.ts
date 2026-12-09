@@ -46,7 +46,8 @@ export function carryLostRequest(input: {
     map.delete(input.sessionKey)
     return input.text
   }
-  if (input.text === record.latest) return record.text
+  // "." is a turn with no text of its own (only notices already reported): the same attempt again.
+  if (input.text === record.latest || input.text === ".") return record.text
   // The host already resends the lost text ahead of this one (OpenCode 1.x
   // merges user messages left without a reply into one live turn).
   if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)) return input.text

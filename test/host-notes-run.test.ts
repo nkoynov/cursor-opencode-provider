@@ -1417,11 +1417,68 @@ describe("host notes through a full provider Run", () => {
       const follow = next === "a user message" ? [...base, ...kept, newest("Continue.")]
         : next === "a second notice" ? [...base, ...kept, newest(second)]
         : [...base, ...failed]
-      await collect(model, follow, sessionKey)
+      expect(textOf(await collect(model, follow, sessionKey))).toBe("Ready.")
+      expect(runs).toHaveLength(3)
       const sent = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
       for (const text of [withNotice && notice, request, next === "a user message" && "Continue.", next === "a second notice" && second]) {
         if (text) expect(sent).toContain(text)
       }
+    } finally {
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each([
+    { order: "a request, then a wake retried" },
+    { order: "a wake retried, then a request" },
+  ])("keeps a lost request through a failed wake retry: $order", async ({ order }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-lost-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = `ses_wake_retry_lost_${order.startsWith("a request") ? "request" : "wake"}`
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      let fail: "silently" | "after output" | undefined
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        if (fail) {
+          if (fail === "after output") run.send({ interaction_update: { text_delta: { text: "Working" } } })
+          run.end("permission_denied")
+          return
+        }
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      const request = "Deploy the database migration to staging now."
+      const notice = '<background-result kind="shell" id="sh_lost" state="completed" command="make">\nBUILT-ONE\n</background-result>'
+      const initial: Prompt = [user("Start the build.")]
+      await collect(model, initial, sessionKey)
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_lost" })
+      let prompt: Prompt = [...initial, assistant("Ready.")]
+      const failTurn = async (how: typeof fail, ...messages: Prompt) => {
+        prompt = [...prompt, ...messages]
+        fail = how
+        await collect(model, prompt, sessionKey).catch(() => undefined)
+        fail = undefined
+      }
+      if (order.startsWith("a request")) {
+        await failTurn("after output", user(request))
+        await failTurn("silently", assistant("Working"), user(notice))
+        await failTurn("silently")
+        prompt = [...prompt, user("Any update?")]
+      } else {
+        await failTurn("silently", user(notice))
+        await failTurn("silently")
+        await failTurn("after output", user(request))
+        prompt = [...prompt, assistant("Working"), user("Go on.")]
+      }
+      expect(textOf(await collect(model, prompt, sessionKey))).toBe("Ready.")
+      const sent = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
+      expect(sent).toContain(request)
+      expect(sent).toContain(notice)
+      expect(sent).toContain(order.startsWith("a request") ? "Any update?" : "Go on.")
     } finally {
       await settleRunSavesForTests()
       fs.rmSync(root, { recursive: true, force: true })

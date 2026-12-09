@@ -2721,7 +2721,9 @@ describe("compaction when the checkpoint is missing host history", () => {
     { turn: "request with a notice", request: "Please check the build.", wrapped: true },
     { turn: "wake", request: undefined, wrapped: false },
     { turn: "wake", request: undefined, wrapped: true },
-  ])("loses nothing of a failed $turn through its retry and a compaction (wrapped: $wrapped)", async ({ request, wrapped }) => {
+    { turn: "request with a notice", request: "Please check the build.", wrapped: false, followUp: "Any update?" },
+    { turn: "wake", request: undefined, wrapped: true, followUp: "Any update?" },
+  ])("loses nothing of a failed $turn through its retry, a failed follow-up ($followUp) and a compaction (wrapped: $wrapped)", async ({ request, wrapped, followUp }) => {
     let failing = false
     script = (run, message) => {
       if (failing && message.run_request) {
@@ -2747,13 +2749,18 @@ describe("compaction when the checkpoint is missing host history", () => {
       if (request) expect(text).toContain(request)
     }
     expect(runs).toHaveLength(3)
+    if (followUp) {
+      turn.push(user(followUp))
+      const text = await sent()
+      for (const kept of [notice, request, followUp]) if (kept) expect(text).toContain(kept)
+    }
 
     failing = false
+    const importRun = runs.length
     await compaction(turn, hook)
-    expect(runs[3]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
-    const imported = seedText(runs[3]!.request.action.user_message_action)
-    expect(imported).toContain("BUILD-OK")
-    if (request) expect(imported).toContain(request)
+    expect(runs[importRun]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    const imported = seedText(runs[importRun]!.request.action.user_message_action)
+    for (const kept of ["BUILD-OK", request, followUp]) if (kept) expect(imported).toContain(kept)
   })
 
   it("recognizes the assistant answer included in the imported history after restart", async () => {

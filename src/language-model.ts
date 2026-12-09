@@ -4081,7 +4081,8 @@ async function startSession(
         carriedRequest = userText
         trace(`lost request: carried into this Run sessionKey=${sessionKey} conversationId=${conversationId}`)
       }
-      if (!rebuildFromHistory) {
+      // A turn with no text of its own leaves the record as it was, so later prompts still find its request.
+      if (!rebuildFromHistory && liveText !== ".") {
         rememberLostRequest({
           sessionKey,
           conversationId,
