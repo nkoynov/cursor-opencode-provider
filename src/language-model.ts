@@ -1958,7 +1958,10 @@ function compactionToolResults(
   callOptions: LanguageModelV3CallOptions,
   history: LanguageModelV3CallOptions["prompt"],
 ): ExtractedToolResult[] {
-  const fromPrompt = extractToolResults(history)
+  // Notes OpenCode put after the latest step's results go with them, as on a continuation.
+  const trailing = extractTrailingToolResults(history).at(-1)
+  const fromPrompt = extractToolResults(history).map((result) =>
+    trailing?.notes?.length && result.toolCallId === trailing.toolCallId ? { ...result, notes: trailing.notes } : result)
   const supplied = (callOptions.providerOptions?.cursor as Record<string, unknown> | undefined)
     ?.[CURSOR_COMPACTION_TOOL_RESULTS_OPTION]
   if (!Array.isArray(supplied) || supplied.length === 0) return fromPrompt
