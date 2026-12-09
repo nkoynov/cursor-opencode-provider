@@ -425,7 +425,7 @@ describe("A compaction's Run (verifiedConnection)", () => {
     run.end()
   })
 
-  it("is never sent again below its caller, even when Cursor refused it", async () => {
+  it("is not sent again below its caller when Cursor refused its stream", async () => {
     await completedRun()
     fake.answers.push("refuse")
 

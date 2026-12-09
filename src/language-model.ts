@@ -7378,13 +7378,6 @@ async function nextFrameWithSemanticDeadline(
   }
 }
 
-/**
- * Classic OpenCode 1.x fallback: hand a background or soft-background shell to
- * a supervised terminal record. OpenCode 2.x uses native tool args instead
- * (`nativeOpenCode2`); callers must skip this when that flag is set.
- * Where supervised storage is unavailable (native Windows, missing
- * terminals_folder), the request keeps the unmanaged background wrappers.
- */
 /** A canonical MCP `read` of a runtime metadata file, answered as its `mcp_result`; undefined for any other path. */
 async function runtimeMcpReadMessages(
   parsed: ParsedExecRequest,
@@ -7407,6 +7400,13 @@ async function runtimeMcpReadMessages(
   })
 }
 
+/**
+ * Classic OpenCode 1.x fallback: hand a background or soft-background shell to
+ * a supervised terminal record. OpenCode 2.x uses native tool args instead
+ * (`nativeOpenCode2`); callers must skip this when that flag is set.
+ * Where supervised storage is unavailable (native Windows, missing
+ * terminals_folder), the request keeps the unmanaged background wrappers.
+ */
 function manageBackgroundShell(
   parsed: ParsedExecRequest,
   policy: CursorShellPolicy,
@@ -10823,7 +10823,7 @@ export function groundCheckpointTurnText(
 }
 
 const BACKGROUND_SHELL_GUIDANCE =
-  "- Background shells report back: when a command started with `block_until_ms: 0`, or moved to the background after its `block_until_ms`, finishes, a `<background-result …>` notice gives its exit code and output, and starts a new turn if yours has ended; one you stopped yourself (kill, pkill, fuser -k) starts none, and its update comes with the next message. Unless you need the result to continue, do not wait for it with AwaitShell, sleep, or repeated reads; keep working, or end your response and you will be resumed when it finishes."
+  "- Background shells report back: when a command started with `block_until_ms: 0`, or moved to the background after its `block_until_ms`, finishes, a `<background-result …>` notice gives its exit code and output, and starts a new turn if yours has ended; one you stopped yourself (kill, pkill, killall, fuser -k) starts none, and its update comes with the next message. Unless you need the result to continue, do not wait for it with AwaitShell, sleep, or repeated reads; keep working, or end your response and you will be resumed when it finishes."
 
 /**
  * An epoch-advertised tool the host left out of this step. OpenCode 2 moves
