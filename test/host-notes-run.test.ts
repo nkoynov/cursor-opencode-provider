@@ -45,7 +45,7 @@ import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
-  beginShellKillCall, encodeShellCompletions, endShellKillCall, markShellCompletionSeen, restoreShellCompletions,
+  beginShellKillCall, encodeShellCompletions, endShellKillCall, listShellCompletionsForTests, markShellCompletionSeen, restoreShellCompletions,
   setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
 } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
@@ -1304,6 +1304,42 @@ describe("host notes through a full provider Run", () => {
       expect(text.replace(`${notice}\n\n`, "")).toStartWith("Thanks.")
       expect(text.split(notice)).toHaveLength(carried + 1)
       expect(request.conversation_id).toBe(runs[0]!.received[0]!.run_request.conversation_id)
+    } finally {
+      resetNativeShellViews()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each(["seen", "new"] as const)("settles a background result OpenCode wraps in a system update as a bare one (%s)", async (state) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wrapped-notice-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = `ses_wrapped_notice_${state}`
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const initial = [user("Start the server.")]
+      await collect(model, initial, sessionKey)
+      const hostShellId = "sh_wrapped"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      recordNativeShellExit(hostShellId, "exited", 0)
+      if (state === "seen") markShellCompletionSeen(sessionKey, view.shellId)
+      const notice = `<system-update>\n<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nWRAPPED-OUTPUT\n\nExit code: 0\n</background-result>\n</system-update>`
+
+      await collect(model, [...initial, assistant("Ready."), user("Thanks."), user(notice)], sessionKey)
+      const text = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
+      expect(text).toStartWith("Thanks.")
+      expect(text.split("WRAPPED-OUTPUT")).toHaveLength(state === "seen" ? 1 : 2)
+      expect(listShellCompletionsForTests(sessionKey)).toMatchObject([{ shellId: view.shellId, phase: "reported" }])
     } finally {
       resetNativeShellViews()
       await settleRunSavesForTests()

@@ -446,6 +446,7 @@ import {
   hostNoteHookContexts,
   hostNoteText,
   isBackgroundCompletionNote,
+  hostNoteBody,
   isBackgroundResultHostNote,
   isShellCompletionNote,
   wrapHostNotesForCursor,
@@ -6640,7 +6641,7 @@ function filterLiveTurnBackgroundNotes(sessionKey: string, prompt: LanguageModel
   settled: Set<string>
 } {
   if (prompt.at(-1)?.role !== "user") return { reported: [], settled: new Set() }
-  const notices = liveTurnHostNotes(prompt.slice(userTurnStart(prompt))).filter((note) => isBackgroundResultHostNote(note))
+  const notices = liveTurnHostNotes(prompt.slice(userTurnStart(prompt))).filter((note) => isBackgroundResultHostNote(hostNoteBody(note)))
   const kept = filterHostBackgroundResultNotes(sessionKey, notices)
   return {
     reported: kept.filter((note) => isShellCompletionNote(note)),

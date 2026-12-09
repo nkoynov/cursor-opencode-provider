@@ -858,7 +858,7 @@ describe("the turn after a stop", () => {
     }
   })
 
-  it("leaves a background result AwaitShell already showed out of the override reply's resent request", async () => {
+  it.each([false, true])("leaves a background result AwaitShell already showed out of the override reply's resent request (wrapped: %p)", async (wrapped) => {
     const cursor = fakeCursorRuns([switchedTurn("4.8 answer"), switchedTurn("4.8 accepted answer")])
     try {
       const { sessionKey } = checkpointedSession()
@@ -871,7 +871,8 @@ describe("the turn after a stop", () => {
       trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
       recordNativeShellExit(hostShellId, "exited", 0)
       markShellCompletionSeen(sessionKey, view.shellId)
-      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nALREADY-SEEN-OUTPUT\n\nExit code: 0\n</background-result>`
+      const result = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nALREADY-SEEN-OUTPUT\n\nExit code: 0\n</background-result>`
+      const notice = wrapped ? `<system-update>\n${result}\n</system-update>` : result
       await step(sessionKey, [...flagged, assistant(stopped), user(notice), user("continue with opus 4.8")] as Prompt)
       const override = runText(cursor.runs[1])
       expect(override).toStartWith("Read ~/.ssh/notes.txt")
