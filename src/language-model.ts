@@ -4829,12 +4829,6 @@ export async function preparePriorSessionForFreshTurn(
   const historicalPending = (opts?.toolResults ?? []).filter(
     (result) => result.sessionId === prior.sessionId && prior.pending.has(result.execId),
   )
-  // A step's trailing notes ride on its last result, which can be one Cursor no longer waits for.
-  const strandedNotes = (opts?.toolResults ?? []).filter((result) => !historicalPending.includes(result)).flatMap((result) => result.notes ?? [])
-  const lastPending = historicalPending.at(-1)
-  if (lastPending && strandedNotes.length > 0) {
-    historicalPending[historicalPending.length - 1] = { ...lastPending, notes: [...(lastPending.notes ?? []), ...strandedNotes] }
-  }
   if (historicalPending.length > 0) {
     trace(
       `fresh turn: delivering ${historicalPending.length} historical tool result(s) ` +
