@@ -173,7 +173,7 @@
 ### Known limitations
 
 - After a Run that fails before Cursor checkpoints it, the retry or the next message can repeat the failed request or a background-result notice it carried. The model sees it twice; nothing is lost.
-- A compaction after such a failure can import the lost request twice, because its text holds claude-compat's `<system-reminder>` and the compaction history does not (also on upstream 0466890).
+- A compaction after such a failure can import the lost request twice, when a host plugin adds a `<system-reminder>` to the newest message: the lost request's text holds it and the compaction history does not (also on upstream 0466890).
 
 ## [0.9.1] - 2026-12-05
 
