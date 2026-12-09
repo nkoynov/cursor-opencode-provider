@@ -1378,6 +1378,56 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
+  const MENTIONS_REMINDER = "Why does claude-compat add a <system-reminder> part?"
+  it.each([
+    { turn: "wake", next: "a user message", request: undefined, notice: true },
+    { turn: "wake", next: "a second notice", request: undefined, notice: true },
+    { turn: "request with a notice", next: "a user message", request: "Please check the build.", notice: true },
+    { turn: "wake", next: "the same prompt", request: undefined, notice: true },
+    { turn: "request quoting a reminder tag", next: "a user message", request: MENTIONS_REMINDER, notice: false },
+  ])("loses nothing of a failed $turn when $next follows and the host moves its reminder", async ({ next, request, notice: withNotice }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-moved-reminder-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = `ses_moved_reminder_${next.replaceAll(" ", "_")}_${request ? request.length : "wake"}`
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      let fail = false
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        if (fail) { run.end("permission_denied"); return }
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        endTurn(run, "Ready.")
+      }
+      const reminder = { type: "text" as const, text: "<system-reminder>\nConcise output style is active.\n</system-reminder>" }
+      const plain = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const newest = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }, reminder] })
+      const initial: Prompt = [plain("Start the build.")]
+      await collect(model, initial, sessionKey)
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_make" })
+      trackNativeShellNotice({ sessionKey, shellId: 8, command: "test", hostShellId: "sh_test" })
+      const notice = '<background-result kind="shell" id="sh_make" state="completed" command="make">\nBUILT-ONE\n</background-result>'
+      const second = '<background-result kind="shell" id="sh_test" state="completed" command="test">\nTESTED-TWO\n</background-result>'
+      const base: Prompt = [...initial, { role: "assistant", content: [{ type: "text", text: "Ready." }] }]
+      const texts = withNotice ? [...(request ? [request] : []), notice] : [request!]
+      const failed = texts.map((text, index) => index === texts.length - 1 ? newest(text) : plain(text))
+      fail = true
+      await collect(model, [...base, ...failed], sessionKey).catch(() => undefined)
+      fail = false
+      const kept = texts.map(plain)
+      const follow = next === "a user message" ? [...base, ...kept, newest("Continue.")]
+        : next === "a second notice" ? [...base, ...kept, newest(second)]
+        : [...base, ...failed]
+      await collect(model, follow, sessionKey)
+      const sent = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
+      for (const text of [withNotice && notice, request, next === "a user message" && "Continue.", next === "a second notice" && second]) {
+        if (text) expect(sent).toContain(text)
+      }
+    } finally {
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   it.each([
     { scenario: "the host keeps the notice", keepsNotice: true, failsSave: false, anotherCopy: false },
     { scenario: "the host drops the notice", keepsNotice: false, failsSave: false, anotherCopy: false },
