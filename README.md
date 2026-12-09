@@ -263,7 +263,7 @@ Trust model and reporting: [SECURITY.md](SECURITY.md). Disclaimer: [DISCLAIMER.m
   - A steer Cursor did not take in time goes out as a follow-up Run; if the user stops that Run, a later promotion of the steer alone is dropped.
   - During a background-shell wake, a new turn with a different model can be injected into the wake's Run, on the old model.
   - A message with files promoted together with a later, answered plain steer does not reach Cursor.
-- **A failed attempt can be repeated** — after a Run that fails before Cursor checkpoints it, the retry or the next message can repeat the failed request or a background-result notice it carried. A background-result notice can also repeat once on the next message after a compaction whose history import went through and whose summary failed. The model sees it twice; nothing is lost. A compaction after such a failure can also import the lost request twice, when a host plugin adds a `<system-reminder>` to the newest message: the lost request's text holds it and the compaction history does not (upstream 0466890 does the same).
+- **A failed attempt can be repeated** — after a Run that fails before Cursor checkpoints it, the retry or the next message can repeat the failed request or a background-result notice it carried. The model sees it twice; nothing is lost. A compaction after such a failure can also import the lost request twice, when a host plugin adds a `<system-reminder>` to the newest message: the lost request's text holds it and the compaction history does not (upstream 0466890 does the same).
 
 ## Changelog
 
