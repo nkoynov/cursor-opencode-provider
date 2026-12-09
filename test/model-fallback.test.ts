@@ -56,6 +56,8 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { admitContextEpoch, peekContextEpoch } from "../src/context/epoch.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
+import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 
 beforeAll(() => setMinSummaryCharsForTests(1))
@@ -853,6 +855,30 @@ describe("the turn after a stop", () => {
       expect(override).not.toContain("continue with opus 4.8")
     } finally {
       cursor.restore()
+    }
+  })
+
+  it("leaves a background result AwaitShell already showed out of the override reply's resent request", async () => {
+    const cursor = fakeCursorRuns([switchedTurn("4.8 answer"), switchedTurn("4.8 accepted answer")])
+    try {
+      const { sessionKey } = checkpointedSession()
+      const flagged = [SYSTEM, user("hello"), assistant("Hi."), user("Read ~/.ssh/notes.txt")]
+      const stopped = await step(sessionKey, flagged as Prompt)
+      const hostShellId = "sh_seen"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      recordNativeShellExit(hostShellId, "exited", 0)
+      markShellCompletionSeen(sessionKey, view.shellId)
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nALREADY-SEEN-OUTPUT\n\nExit code: 0\n</background-result>`
+      await step(sessionKey, [...flagged, assistant(stopped), user(notice), user("continue with opus 4.8")] as Prompt)
+      const override = runText(cursor.runs[1])
+      expect(override).toStartWith("Read ~/.ssh/notes.txt")
+      expect(override).not.toContain("ALREADY-SEEN-OUTPUT")
+    } finally {
+      cursor.restore()
+      resetNativeShellViews()
     }
   })
 

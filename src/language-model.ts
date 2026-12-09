@@ -4037,7 +4037,7 @@ async function startSession(
         ? "Continue the request above from where it stopped. Do not repeat completed work."
         : stop.userText || "."
       // The reply's own text is dropped; host notes that arrived with it still go out with the resent request.
-      const notes = liveTurnHostNotes(prompt.slice(liveTurn!.start))
+      const notes = liveTurnHostNotes(prompt.slice(liveTurn!.start)).filter((note) => !backgroundNotes?.settled.has(note))
       if (notes.length > 0) userText = `${userText}\n\n${notes.join("\n\n")}`
     }
     const note = unrecordedToolsNote(stop.unrecordedTools)
