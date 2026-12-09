@@ -459,6 +459,29 @@ describe("Runs spread over connections", () => {
     for (const run of [...first.slice(1), spilled, next]) run.end()
   })
 
+  it("pings a connection reused for a Run sent again after its own connection died", async () => {
+    const lane0 = []
+    for (let i = 0; i < RUNS_PER_HTTP2_SESSION; i++) lane0.push(await streamingRun())
+    const lane0Session = await getSession(ORIGIN)
+    await completedRun()
+    fake.answers.push("hold")
+    const lost = await bidiRunStream("token", { baseURL: ORIGIN })
+    lost.write(new Uint8Array([9]))
+    await until(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
+    expect(fake.streams.at(-1)!.connection).toBe(1)
+    lane0[0]!.end()
+    await until(() => openRunStreamsForTests(lane0Session) === RUNS_PER_HTTP2_SESSION - 1)
+    await sleep(20)
+    fake.dropNextRequest(0, 0)
+
+    fake.dropConnection(1)
+    expect(await within(nextFrame(lost).then((frame) => frame.done), 3_000)).toBe(false)
+
+    expect(fake.connections).toBe(3)
+    expect(fake.streams.at(-1)).toMatchObject({ answer: "answer", connection: 2 })
+    for (const run of [...lane0.slice(1), lost]) run.end()
+  }, SLOW_TEST_MS)
+
   it("keeps the connection count bounded and shares the least loaded once all are full", async () => {
     const runs = []
     const total = RUNS_PER_HTTP2_SESSION * MAX_HTTP2_SESSIONS_PER_ORIGIN + 1
