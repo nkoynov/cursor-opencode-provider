@@ -3730,7 +3730,7 @@ async function openRunWithRequest(
     requestedAt: number
     readIdleMs?: number
     preserveLostRequest?: boolean
-    /** A compaction's Run: its connection is pinged and it is never sent again below its caller. */
+    /** A compaction's Run: its connection is pinged, and below its caller it is sent again only for an excluding GOAWAY. */
     verifiedConnection?: boolean
   },
 ): Promise<BidiStream> {

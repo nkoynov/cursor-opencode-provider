@@ -1262,8 +1262,8 @@ export async function bidiRunStream(
     readIdleMs?: number
     pingTimeoutMs?: number
     /**
-     * Ping a reused connection first and never send the Run again on another one: a compaction's
-     * caller owns every attempt of its Runs, with no retry below it.
+     * Ping a reused connection first and send the Run again on another one only when a GOAWAY shows
+     * Cursor never processed it: a compaction's caller owns every other attempt of its Runs.
      */
     verifiedConnection?: boolean
   },
@@ -1335,8 +1335,8 @@ export async function bidiRunStream(
     return opened
   }
   // A Run keeps its frames until Cursor answers, so it can be sent again on a new connection when a
-  // GOAWAY shows Cursor never processed its stream. A verified-connection Run is never sent again.
-  let unanswered: Uint8Array[] | undefined = options.verifiedConnection ? undefined : []
+  // GOAWAY shows Cursor never processed its stream, also a verified-connection Run.
+  let unanswered: Uint8Array[] | undefined = []
   // A Run on a session reused without its ping is also sent once more if that session turns out dead.
   let resendOnLoss = !lease.verified
   let resentAfterLoss = false

@@ -685,6 +685,24 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     run.end()
   }, SLOW_TEST_MS)
 
+  it("sends a compaction's Run again at once when the GOAWAY excludes it", async () => {
+    fake.answers.push("hold")
+    const run = await bidiRunStream("token", { baseURL: ORIGIN, verifiedConnection: true })
+    run.write(new Uint8Array([8]))
+    await until(() => fake.streams[0]?.bytes === 6)
+    await sleep(20)
+
+    fake.injectGoaway(0, 0)
+    expect((await within(nextFrame(run).then((frame) => frame.done), 3_000))).toBe(false)
+
+    expect(fake.connections).toBe(2)
+    expect(fake.streams.map((stream) => [stream.answer, stream.connection, stream.bytes])).toEqual([
+      ["hold", 0, 6],
+      ["answer", 1, 6],
+    ])
+    run.end()
+  }, SLOW_TEST_MS)
+
   it("sends every Run opened with the connection again when the GOAWAY excludes them all", async () => {
     fake.answers.push("hold", "hold", "hold")
     const runs = await Promise.all([1, 2, 3].map(() => bidiRunStream("token", { baseURL: ORIGIN })))

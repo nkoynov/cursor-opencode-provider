@@ -189,7 +189,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   proxy connection, is reused without its ping, as Cursor CLI does; if it dies
   before Cursor answers, the Run goes once more on a new connection and a
   pending drain follows it there. Compaction Runs (`verifiedConnection`) always
-  ping a reused connection first, through a proxy too, and are never sent again.
+  ping a reused connection first, through a proxy too, and are sent again only
+  for a GOAWAY that excludes their stream.
   Each stream holds its own session until it closes, a resent one too.
 - Fork: like Cursor CLI's agent transport, every open connection, idle or busy,
   is pinged 10 s after its last PING answer (unref'd timers, no hold). One that
