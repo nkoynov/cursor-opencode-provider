@@ -5009,11 +5009,8 @@ async function deliverContinuationResultsNow(
       `pending={${[...session.pending.keys()].join(",")}}`,
   )
   // Host notes that trailed this step: injected once, after its results.
-  // Native 2.x background-result notices are filtered for #150 one-report rules.
   const rawStepNotes = collectHostNoteBodies(trailingToolResults.flatMap((r) => r.notes ?? []))
-  const stepNotes = session.openCodeSessionId
-    ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
-    : rawStepNotes
+  const stepNotes: string[] = []
   const approvedModeUpdates: Array<{ target: string; emulated?: boolean }> = []
   let deliveredResults = 0
   for (const original of pendingResults) {
@@ -5438,6 +5435,13 @@ async function deliverContinuationResultsNow(
       `continuation: wrote ${resultKind} execId=${r.execId} field=${pending.resultField} ` +
         `frames=${outcome.framesWritten} outLen=${r.output.length}`,
     )
+  }
+  // Native 2.x background-result notices are filtered for #150 one-report rules only once this step's results
+  // reached the Run: a delivery that stopped early leaves them unreported for the retry.
+  if (deliveredResults > 0) {
+    stepNotes.unshift(...(session.openCodeSessionId
+      ? filterHostBackgroundResultNotes(session.openCodeSessionId, rawStepNotes)
+      : rawStepNotes))
   }
   if (deliveredResults > 0 && stepNotes.length > 0) {
     const noteHashes = session.continuationNoteHashes ??= new Set()
