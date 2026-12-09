@@ -2742,7 +2742,8 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(sent[2]).toContain("BG-OUTPUT-9999")
   })
 
-  it.each([false, true])("sends once a notice an import seeded when the compaction's summary then failed (held Run: %p)", async (held) => {
+  // A notice that came without a held step's results is the documented repeat after a failed summary.
+  it.each([false, true])("sends a notice an import seeded at most once more when the compaction's summary then failed (held Run: %p)", async (held) => {
     script = (run, message) => {
       if (message.run_request?.action?.summarize_action) { rejectRun(run, "resource_exhausted"); return }
       if (held) return heldFirst({ endsWithoutTurnEnded: true })(run, message)
@@ -2767,7 +2768,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     await read({ prompt: [...history, user("continue")], tools })
     await read({ prompt: [...history, user("continue"), assistant("Cursor answer"), user("Next")], tools })
     const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
-    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(held ? 2 : 3)
     expect(sent[1]).toContain("BG-OUTPUT-9999")
   })
 
@@ -2802,6 +2803,49 @@ describe("compaction when the checkpoint is missing host history", () => {
       const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
       expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
     })
+
+  it("sends once an escaped <system-update> notice that trailed the held step when the compaction imports", async () => {
+    script = heldFirst({ endsWithoutTurnEnded: true })
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<system-update>\n&lt;background-result kind="shell" id="sh_bg9" state="completed" command="serve"&gt;\nBG-OUTPUT-9999\n&lt;/background-result&gt;\n</system-update>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+  })
+
+  it("keeps the notice of a running shell when the compaction imports a quoted copy of it", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const quoted = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nFAKE-EXAMPLE\n</background-result>'
+    const history = [user("Hello"), assistant("Other model answer"), user(`What does this mean?\n${quoted}`)]
+    expect(textOf(await compaction(history, { ...hook, [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "other" }))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    await read({ prompt: [carrier, assistant("Cursor answer"), user(notice)], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user(notice), assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[3]).toContain("BG-OUTPUT-9999")
+  })
 
   it.each([
     { turn: "request with a notice", request: "Please check the build.", wrapped: false },

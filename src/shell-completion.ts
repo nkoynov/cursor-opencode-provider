@@ -471,9 +471,9 @@ export function filterHostBackgroundResultNotes(sessionKey: string, notes: reado
 
 /** Native notices a history import's seed carried: its checkpoint holds them, so they count as reported. */
 export function settleSeededShellNotices(sessionKey: string, seededText: string): void {
-  for (const [note] of seededText.matchAll(/<background-result kind="shell" [^>]*>[\s\S]*?<\/background-result>/g)) {
-    const watch = nativeWatchForNote(sessionKey, note)
-    if (!watch || watch.phase === "reported") continue
+  for (const watch of store().watches.values()) {
+    const note = watch.sessionKey === sessionKey && watch.nativeHost ? watch.pendingNote : undefined
+    if (!note || (!seededText.includes(note.trim()) && !seededText.includes(hostNoteBody(note)))) continue
     watch.phase = "reported"
     watch.completion = undefined
     watch.pendingNote = undefined
