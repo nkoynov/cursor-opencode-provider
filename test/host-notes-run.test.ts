@@ -1429,14 +1429,16 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
-  it.each([
-    { order: "a request, then a wake retried" },
-    { order: "a wake retried, then a request" },
-  ])("keeps a lost request through a failed wake retry: $order", async ({ order }) => {
+  it.each(["a request, then a wake retried", "a request, then a wake retried until it goes through", "a wake retried, then a request"]
+    .flatMap((order) => [
+      { order, reminder: false, wrapped: false },
+      { order, reminder: true, wrapped: false },
+      { order, reminder: true, wrapped: true },
+    ]))("keeps a lost request through a failed wake retry: $order (reminder: $reminder, wrapped: $wrapped)", async ({ order, reminder, wrapped }) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wake-retry-lost-"))
     cacheHttp2SessionForTests(ORIGIN, client)
     try {
-      const sessionKey = `ses_wake_retry_lost_${order.startsWith("a request") ? "request" : "wake"}`
+      const sessionKey = `ses_wake_retry_lost_${order.length}_${reminder}_${wrapped}`
       const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
       let fail: "silently" | "after output" | undefined
       onRun = (run, message) => {
@@ -1452,33 +1454,39 @@ describe("host notes through a full provider Run", () => {
       const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
       const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
       const request = "Deploy the database migration to staging now."
-      const notice = '<background-result kind="shell" id="sh_lost" state="completed" command="make">\nBUILT-ONE\n</background-result>'
+      const result = '<background-result kind="shell" id="sh_lost" state="completed" command="make">\nBUILT-ONE\n</background-result>'
+      const notice = wrapped ? `<system-update>\n${result}\n</system-update>` : result
       const initial: Prompt = [user("Start the build.")]
       await collect(model, initial, sessionKey)
       trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_lost" })
       let prompt: Prompt = [...initial, assistant("Ready.")]
+      // A host plugin adds its reminder to the newest user message only.
+      const sentPrompt = (): Prompt => !reminder ? prompt : prompt.map((message, index) => index === prompt.length - 1 && message.role === "user"
+        ? { ...message, content: [...message.content, { type: "text" as const, text: "<system-reminder>\nConcise output style is active.\n</system-reminder>" }] }
+        : message)
       const failTurn = async (how: typeof fail, ...messages: Prompt) => {
         prompt = [...prompt, ...messages]
         fail = how
-        await collect(model, prompt, sessionKey).catch(() => undefined)
+        await collect(model, sentPrompt(), sessionKey).catch(() => undefined)
         fail = undefined
       }
+      const followUp = order.endsWith("until it goes through") ? undefined : order.startsWith("a request") ? "Any update?" : "Go on."
       if (order.startsWith("a request")) {
         await failTurn("after output", user(request))
         await failTurn("silently", assistant("Working"), user(notice))
         await failTurn("silently")
-        prompt = [...prompt, user("Any update?")]
+        if (followUp) prompt = [...prompt, user(followUp)]
       } else {
         await failTurn("silently", user(notice))
         await failTurn("silently")
         await failTurn("after output", user(request))
-        prompt = [...prompt, assistant("Working"), user("Go on.")]
+        prompt = [...prompt, assistant("Working"), user(followUp!)]
       }
-      expect(textOf(await collect(model, prompt, sessionKey))).toBe("Ready.")
+      expect(textOf(await collect(model, sentPrompt(), sessionKey))).toBe("Ready.")
       const sent = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
       expect(sent).toContain(request)
       expect(sent).toContain(notice)
-      expect(sent).toContain(order.startsWith("a request") ? "Any update?" : "Go on.")
+      if (followUp) expect(sent).toContain(followUp)
     } finally {
       await settleRunSavesForTests()
       fs.rmSync(root, { recursive: true, force: true })

@@ -11308,9 +11308,15 @@ export function liveUserTurn(
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
     const note = hostTailNote(message)
     if (note && note.notes === undefined) return []
-    const kept = opts?.omit && Array.isArray(message.content)
-      ? { ...message, content: message.content.filter((part) => part.type !== "text" || !opts.omit!(part.text)) }
-      : message
+    const parts = opts?.omit && message.role === "user" && Array.isArray(message.content)
+      ? message.content.filter((part) => part.type !== "text" || !opts.omit!(part.text))
+      : undefined
+    // A message left with only the reminder a host plugin adds to the newest message has no text of its own.
+    if (parts && parts.length < message.content.length) {
+      const rest = hostTailNote({ role: "user", content: parts })
+      if (rest && !rest.notes && !rest.media) return []
+    }
+    const kept = parts ? { ...message, content: parts } : message
     const text = extractUserText(kept as unknown as Record<string, unknown>)
     return text && text !== "." && !opts?.omit?.(text) ? [text] : []
   })
