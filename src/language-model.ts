@@ -3994,8 +3994,12 @@ async function startSession(
   const answeredSummary = computesLiveTurn && sessionKey && !recovery && conversationState?.length
     ? checkpointedSummary(sessionKey, conversationState) : undefined
   let summaryCopy: string | undefined
-  // A background completion already reported, seen or held back for the next message (#150) stays out of the text.
-  const backgroundNotes = computesLiveTurn && sessionKey ? filterLiveTurnBackgroundNotes(sessionKey, prompt) : undefined
+  // A background completion already reported, seen or held back for the next message (#150) stays out of the text,
+  // unless a failed attempt on this checkpoint carried it: the retry sends what that attempt sent.
+  const lostOnCheckpoint = sessionKey && !recovery && conversationState?.length ? peekLostRequest(sessionKey) : undefined
+  const backgroundNotes = computesLiveTurn && sessionKey ? filterLiveTurnBackgroundNotes(sessionKey, prompt,
+    lostOnCheckpoint?.conversationId === conversationId && lostOnCheckpoint.checkpointKey === checkpointKey(conversationState)
+      ? lostOnCheckpoint.latest : undefined) : undefined
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, {
       omit: (text) => {
@@ -6636,12 +6640,13 @@ function seededUserText(history: readonly SeedHistoryMessage[]): string {
  * Apply the one-report rules (#150) to the background notices in a turn's live user messages, once per turn: the
  * completions reported now, and the notices the text leaves out.
  */
-function filterLiveTurnBackgroundNotes(sessionKey: string, prompt: LanguageModelV3CallOptions["prompt"]): {
+function filterLiveTurnBackgroundNotes(sessionKey: string, prompt: LanguageModelV3CallOptions["prompt"], resentText?: string): {
   reported: string[]
   settled: Set<string>
 } {
   if (prompt.at(-1)?.role !== "user") return { reported: [], settled: new Set() }
-  const notices = liveTurnHostNotes(prompt.slice(userTurnStart(prompt))).filter((note) => isBackgroundResultHostNote(hostNoteBody(note)))
+  const notices = liveTurnHostNotes(prompt.slice(userTurnStart(prompt)))
+    .filter((note) => isBackgroundResultHostNote(hostNoteBody(note)) && !resentText?.includes(note.trim()))
   const kept = filterHostBackgroundResultNotes(sessionKey, notices)
   return {
     reported: kept.filter((note) => isShellCompletionNote(note)),
