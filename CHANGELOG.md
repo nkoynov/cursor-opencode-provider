@@ -170,6 +170,11 @@
 - `scripts/isolated-check.sh` reaches its trusted live runs again. `--live`, `--live-compaction` and `--live-shell` stopped with "not a git repository" when they fetched the pull request head a second time ([#249](https://github.com/oakimov/cursor-opencode-provider/issues/249)).
 - `scripts/configure-opencode.sh` writes an OpenCode 1.x profile that loads the plugin without an npm install. A slow or unreachable npm registry made `bun run live-test` time out on 1.x before the plugin loaded ([#248](https://github.com/oakimov/cursor-opencode-provider/pull/248)).
 
+### Known limitations
+
+- After a Run that fails before Cursor checkpoints it, the retry or the next message can repeat the failed request or a background-result notice it carried. The model sees it twice; nothing is lost.
+- A compaction after such a failure can import the lost request twice, because its text holds claude-compat's `<system-reminder>` and the compaction history does not (also on upstream 0466890).
+
 ## [0.9.1] - 2026-12-05
 
 ### Added
