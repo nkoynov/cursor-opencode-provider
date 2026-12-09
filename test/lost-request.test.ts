@@ -130,6 +130,18 @@ describe("lost requests", () => {
     expect(carry("next message")).toBe(`the request\n\n${note}\n\nnext message`)
   })
 
+  it("recognizes the lost request the host resends after moving its reminder to the newest message", () => {
+    const reminder = "<system-reminder>\nBe concise.\n</system-reminder>"
+    const carry = attempts(Uint8Array.from([6]))
+    expect(carry(`A\n${reminder}`)).toBe(`A\n${reminder}`)
+    expect(carry(`A\n\nB\n${reminder}`)).toBe(`A\n\nB\n${reminder}`)
+    expect(carry(`A\n\nB\n\nC\n${reminder}`)).toBe(`A\n\nB\n\nC\n${reminder}`)
+    expect(carry(`A\n\nB\n\nC\n${reminder}`)).toBe(`A\n\nB\n\nC\n${reminder}`)
+    // A reminder is not a request: one that differs only by its reminder is a retry.
+    expect(carry("A\n\nB\n\nC")).toBe(`A\n\nB\n\nC\n${reminder}`)
+    expect(carry(`D\n${reminder}`)).toBe(`A\n\nB\n\nC\n${reminder}\n\nD\n${reminder}`)
+  })
+
   it("keeps a repeated request that follows a different one", () => {
     const carry = attempts(Uint8Array.from([8]))
     expect(carry("Use red")).toBe("Use red")
