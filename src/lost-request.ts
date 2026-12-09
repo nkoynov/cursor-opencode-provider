@@ -46,21 +46,12 @@ export function carryLostRequest(input: {
     map.delete(input.sessionKey)
     return input.text
   }
-  const text = withoutReminders(input.text)
-  const lost = withoutReminders(record.text)
-  if (text === withoutReminders(record.latest)) return record.text
+  if (input.text === record.latest) return record.text
   // The host already resends the lost text ahead of this one (OpenCode 1.x
   // merges user messages left without a reply into one live turn).
-  if (text === lost || text.startsWith(`${lost}\n\n`)) return input.text
+  if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)) return input.text
   map.delete(input.sessionKey)
   return `${record.text}\n\n${input.text}`
-}
-
-const SYSTEM_REMINDER = /\n*<system-reminder>[\s\S]*?<\/system-reminder>/g
-
-/** Hosts (claude-compat) add a `<system-reminder>` part to the newest user message only, so it moves between attempts. */
-function withoutReminders(text: string): string {
-  return text.replace(SYSTEM_REMINDER, "").trim()
 }
 
 /** `text` is what this turn sends; `latest` is its own live text (defaults to `text`). */
