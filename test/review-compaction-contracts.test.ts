@@ -222,6 +222,8 @@ test("compaction contracts flag independent import failures even when ordinary r
       ["await sleepForRetry(delayMs, retryOwner)", "await new Promise((resolve) => setTimeout(resolve, delayMs))"],
       ["if (streamClosed || !controller)", "if (!controller) return true;\n        if (streamClosed)"],
       ["throw new CursorProtocolError(err.message, { code: RUN_REPLY_FAILED, cause: err });", "return;"],
+      // Fork: an import's turn bills nothing, which alone keeps a discarded finish's usage out.
+      ["delivered && shaped && occupancyDetails && !session.historyImport", "delivered && shaped && occupancyDetails"],
     ] as const
     let subject = source
     for (const [before, after] of regressions) {
