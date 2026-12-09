@@ -435,6 +435,7 @@ import {
   releaseAwaitShellCall,
   resetShellCompletionsForTests,
   setShellCompletionReadyHandler,
+  settleSeededShellNotices,
   shellIdFromTerminalPath,
   shellIdFromWaitArgs,
   takeReadyShellCompletionNotes,
@@ -2230,6 +2231,7 @@ async function compactHostHistory(
       restoreConversationBinding(sessionKey, conversationId)
       const imported = imports.get(conversationId)
       moveHostNotesToImport(sessionKey, imported?.seededText ?? "")
+      settleSeededShellNotices(sessionKey, imported?.seededText ?? "")
       imports.delete(conversationId)
       clearCompactionConversation(previous.conversationId)
       acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
