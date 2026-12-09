@@ -2716,6 +2716,32 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(again.action.user_message_action).toBeUndefined()
   })
 
+  it.each([false, true])("delivers once after the compaction a notice that trailed the held step it ended (restart: %p)", async (restarted) => {
+    script = heldFirst()
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    if (restarted) await restart()
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[2]).toContain("BG-OUTPUT-9999")
+  })
+
   it.each([
     { turn: "request with a notice", request: "Please check the build.", wrapped: false },
     { turn: "request with a notice", request: "Please check the build.", wrapped: true },
