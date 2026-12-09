@@ -1300,9 +1300,9 @@ describe("host notes through a full provider Run", () => {
       await collect(model, [...wake, ...(opensRun ? [assistant("Ready.")] : []), user("Thanks.")], sessionKey)
       const request = runs.at(-1)!.received[0]!.run_request
       const text = request.action.user_message_action.user_message.text as string
-      // Fork: a notice the turn carries keeps its place before the request.
-      expect(text.replace(`${notice}\n\n`, "")).toStartWith("Thanks.")
+      expect(text).toStartWith("Thanks.")
       expect(text.split(notice)).toHaveLength(carried + 1)
+      if (carried) expect(text).toEndWith(`\n\n<system_reminder>\n${notice}\n</system_reminder>`)
       expect(request.conversation_id).toBe(runs[0]!.received[0]!.run_request.conversation_id)
     } finally {
       resetNativeShellViews()
