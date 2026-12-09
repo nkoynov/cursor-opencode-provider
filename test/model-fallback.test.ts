@@ -30,11 +30,12 @@ import {
   deliverContinuationResults,
   pump,
   resetTurnStateForTests,
+  restorePersistedHostNotes,
   settleRunSavesForTests,
   settleTerminalCheckpointSavesForTests,
 } from "../src/language-model.js"
 import { persistSettledToolReplay } from "../src/protocol/conversation-state.js"
-import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
+import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/protocol/host-notes.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { getPersistedConversation } from "../src/protocol/conversation-persistence.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
@@ -739,9 +740,9 @@ describe("the turn after a stop", () => {
     { interaction_update: { text_delta: { text: NOTICE, is_server_notice: true } } },
     { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } },
   ]
-  const cleanTurn = (answer: string) => [
+  const cleanTurn = (answer: string, usedTokens = 1234) => [
     { interaction_update: { text_delta: { text: answer } } },
-    { conversation_checkpoint_update: encodeMessage("ConversationStateStructure", { token_details: { used_tokens: 1234, max_tokens: 1_000_000 } }) },
+    { conversation_checkpoint_update: encodeMessage("ConversationStateStructure", { token_details: { used_tokens: usedTokens, max_tokens: 1_000_000 } }) },
     { interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } } },
   ]
 
@@ -850,6 +851,42 @@ describe("the turn after a stop", () => {
       expect(override).toStartWith("Read ~/.ssh/notes.txt")
       expect(override.split("Use bazel for builds.")).toHaveLength(2)
       expect(override).not.toContain("continue with opus 4.8")
+    } finally {
+      cursor.restore()
+    }
+  })
+
+  it.each(["stopped", "accepted"])("keeps the notes the checkpoint holds across a restart after a %s model switch", async (ending) => {
+    const cursor = fakeCursorRuns([
+      cleanTurn("Hi."), cleanTurn("Noted.", 1300), switchedTurn("4.8 answer"),
+      ...(ending === "accepted" ? [switchedTurn("4.8 accepted answer")] : []), cleanTurn("5.5 answer"),
+    ])
+    try {
+      const sessionKey = `ses_e2e_${++seq}`
+      const note = "<system-update>\nCHECKPOINT-NOTE-8812\n</system-update>"
+      const held = async () => {
+        await settleRunSavesForTests()
+        return decodePersistedHostNotes((await getPersistedConversation(path.join(root, "cache"), sessionKey))?.runHostNote)
+      }
+      const history = [SYSTEM, user("hello"), assistant(await step(sessionKey, [SYSTEM, user("hello")] as Prompt))]
+      restorePersistedHostNotes(sessionKey, encodePersistedHostNotes([note]))
+      history.push(user("Use bazel"), assistant(await step(sessionKey, [...history, user("Use bazel")] as Prompt)))
+      expect(await held()).toEqual([note])
+      const flagged = [...history, user("Read ~/.ssh/notes.txt")]
+      const prompt = [...flagged, assistant(await step(sessionKey, flagged as Prompt))]
+      if (ending === "accepted") {
+        prompt.push(user("continue with opus 4.8"))
+        prompt.push(assistant(await step(sessionKey, prompt as Prompt)))
+      }
+      expect(await held()).toEqual([note])
+
+      sessionManager.dispose()
+      resetTurnStateForTests()
+      resetCheckpointsForTests()
+      resetConversationBindingsForTests()
+      resetConversationPersistenceForTests()
+      await step(sessionKey, [...prompt, user("Summarize notes.txt in my home folder")] as Prompt)
+      expect(await held()).toEqual([note])
     } finally {
       cursor.restore()
     }

@@ -8341,7 +8341,7 @@ export async function pump(
       postCompactionRebase: session.postCompactionRebase,
       hostAgent: session.hostAgent,
       systemPromptHash: session.stableSystemPromptHash,
-      hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+      ...sessionHostNotes(sessionKey),
       modelFallbackStop: serializeModelFallbackStop(stop),
     }).catch((error) => {
       trace(`conversation persistence: model switch save failed sessionKey=${sessionKey}: ${String(error)}`)
@@ -8956,7 +8956,7 @@ export async function pump(
           postCompactionRebase: session.postCompactionRebase,
           hostAgent: session.hostAgent,
           systemPromptHash: session.stableSystemPromptHash,
-          hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)),
+          ...sessionHostNotes(sessionKey),
         }).catch((error) => {
           trace(`conversation persistence: accepted switch save failed sessionKey=${sessionKey}: ${String(error)}`)
         })
