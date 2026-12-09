@@ -1209,7 +1209,7 @@ describe("checkpoint eligibility across host results", () => {
           }
           return parts
         }
-        const notice = `<shell id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</shell>`
+        const notice = `<background-result kind="shell" id="job-1" state="completed" command="sleep 1">\nbackground job finished\n</background-result>`
         for (const output of ["first completed", "second completed"]) {
           const parts = await read()
           const call = parts.find(part => part.type === "tool-call")
@@ -1986,7 +1986,7 @@ describe("host calls still running when the Run dies", () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-held-tool-await-"))
       const reviewers = ["opus", "gpt", "grok"]
       const shell = "make assets > build.log 2>&1"
-      const notice = `<shell id="545432" state="completed" command="${shell}">\nbuild finished\n</shell>`
+      const notice = `<background-result kind="shell" id="545432" state="completed" command="${shell}">\nbuild finished\n</background-result>`
       const requests: RunRequest[] = []
       const injections: string[] = []
       let cutSent!: () => void
