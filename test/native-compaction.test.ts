@@ -2193,7 +2193,7 @@ describe("compaction when the checkpoint is missing host history", () => {
   it.each([
     { cut: "reset" as const, hostRetry: true, reason: "the turn can be sent again" },
     { cut: { code: "permission_denied" }, hostRetry: false, reason: "permission_denied" },
-  ])("never replays an ordinary turn whose upload was cut (%p)", async ({ cut, hostRetry, reason }) => {
+  ])("sends a cut ordinary upload once and leaves any retry to the host (%p)", async ({ cut, hostRetry, reason }) => {
     script = (run, message) => answer(run, message)
     cutUploads = [cut]
 

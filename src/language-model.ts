@@ -5295,7 +5295,7 @@ const HOST_INTERRUPT_MEMORY_MS = 10 * 60_000
 /** The latest stop per OpenCode session, for a Run whose model call started before it but opened after it. */
 const hostInterrupts = new Map<string, { at: number; reason: string }>()
 
-/** The module copy that opened each Run: the session manager is shared, its host-note state is not. */
+/** The module copy that opened each Run, for when copies share one session manager (the `?copy=` test harness) but not host-note state. */
 const runCopies = processShared("language-model.run-copies.v1", () => new WeakMap<CursorSession, symbol>())
 const thisCopy = Symbol("language-model copy")
 const openedByAnotherCopy = (session: CursorSession) => (runCopies.get(session) ?? thisCopy) !== thisCopy
