@@ -111,6 +111,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
+| Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
 Package exports are defined in `package.json`. Root exports `createCursor` and
 classic `CursorPlugin`; `CursorPluginV2` stays off the root. Auxiliary APIs stay
@@ -219,7 +220,7 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `isRetryable: true`, `x-should-retry: true` and no status, so both hosts retry.
 - Fork: a final failure's status comes from Cursor's `ErrorDetails` enum where it
   names the cause (`cursorFailureKind`): login and API-key errors 401, usage,
-  spend and plan limits 402, account rate limits 429, High Load
+  spend and plan limits and account rate limits 429, High Load
   (`ERROR_RESOURCE_EXHAUSTED`) and `ERROR_PROVIDER_ERROR` 400 with a message
   saying it is not the user's key. OpenCode 2 reads 429 as `provider.rate-limit`
   and T3 titles that "Usage limit reached", so only real limits keep it. Among
@@ -304,8 +305,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   A >100 MiB or incomplete transfer graph warns and warm-reuses; it never remints.
   Track the host notes the checkpoint holds (field 22), across turns, deduplicated
   and bounded, and send them again when it is replaced. A note counts as held once
-  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts and waiting notes
-  with the new conversation before its Run opens.
+  Cursor took it and a changed checkpoint followed; until then its Run owns it. A reset saves steer receipts, waiting notes
+  and shell watches with the new conversation before its Run opens.
 - Fork: a Run still in progress (held on a host tool for a second, at most once
   per `HELD_RUN_SAVE_INTERVAL_MS`; shutdown; a cancel without `turn_ended`)
   saves its latest checkpoint and the blobs it
@@ -593,6 +594,18 @@ follow-up Run, settles through the same ledger. 1.x supports
 without host detection. Do not invent per-call tier
 attribution or bill unpriced Auto. Use the [log runbook](docs/cache-log-runbook.md)
 for cache, token and billing claims.
+
+Plan usage limits (2.x) come from Cursor IDE's `DashboardService`
+(`GetCurrentPeriodUsage`, `GetPlanInfo`) on `apiBaseURL`; recent spend from its
+`GetFilteredUsageEvents`, paged over a fixed window and kept only when the
+pages add up to Cursor's count. One account-keyed snapshot (hash of the token's
+`sub`, no token on disk) is shared by every session, Location and process: atomic newer-only writes, one leased fetcher,
+shared failure backoff, watched files re-read periodically. Refresh only while a
+client watches. The `./tui` entry imports only host-provided `@opentui/solid`
+and `solid-js`, the RPC definition and transport-free modules. The desktop
+`./gui-experimental` entry is one CommonJS file `bun build` bundles from those
+modules, requiring only the app's `solid-js`; it names the app's registries by
+id and exports a plain definition, never the host SDK.
 
 ## HARD STOP — release / version bump / tag gate (non-optional)
 

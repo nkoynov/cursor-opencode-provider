@@ -8,6 +8,7 @@ import {
   displayOptions,
   isCatchAllOptionLabel,
   parseAnswerSegments,
+  parseHostAnswers,
   type CursorAskQuestionItem,
 } from "../src/protocol/ask-question.js"
 import { handleInteractionQuery } from "../src/protocol/interactions.js"
@@ -249,7 +250,7 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
       ],
       allowMultiple: true,
     }
-    const [segment] = parseAnswerSegments(
+    const [segment] = parseHostAnswers(
       [question],
       JSON.stringify({ answers: [["Frontend", "Backend, API", "Docs, mostly"]] }),
     )
@@ -257,6 +258,92 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
       question_id: "q1",
       selected_option_ids: ["opt_front", "opt_back"],
       freeform_text: "Docs, mostly",
+    })
+  })
+
+  // #244: labels with ", " reached Cursor as the user's own text.
+  describe("option labels that contain a comma", () => {
+    const LOWER: CursorAskQuestionItem = {
+      id: "q1",
+      prompt: "Lower the limit?",
+      options: [
+        { id: "opt_yes", label: "Yes, lower it (Recommended)" },
+        { id: "opt_yes_short", label: "Yes" },
+        { id: "opt_no", label: "No, keep it" },
+      ],
+      allowMultiple: false,
+    }
+    const MULTI = { ...LOWER, allowMultiple: true }
+    const result = (question: CursorAskQuestionItem, output: string) =>
+      askQuestionResultFromToolOutput({ title: "t", questions: [question], runAsync: false }, output, false)
+
+    it("keeps OpenCode 2's choices apart", () => {
+      expect(result(LOWER, JSON.stringify({ answers: [["Yes, lower it (Recommended)"]] }))).toEqual({
+        success: { answers: [{ question_id: "q1", selected_option_ids: ["opt_yes"] }] },
+      })
+      expect(result(MULTI, JSON.stringify({ answers: [["No, keep it", "Yes", "only for now, then raise it"]] }))).toEqual({
+        success: { answers: [{
+          question_id: "q1",
+          selected_option_ids: ["opt_no", "opt_yes_short"],
+          freeform_text: "only for now, then raise it",
+        }] },
+      })
+    })
+
+    it("reads an OpenCode 1.x single-select answer as one choice", () => {
+      expect(result(LOWER, questionToolOutput([[LOWER.prompt, "Yes, lower it (Recommended)"]]))).toEqual({
+        success: { answers: [{ question_id: "q1", selected_option_ids: ["opt_yes"] }] },
+      })
+      // A typed answer that starts with a label is still the user's own text.
+      expect(answerForQuestion(QUESTION, "Redis, but with a TTL")).toEqual({
+        question_id: "q1",
+        freeform_text: "Redis, but with a TTL",
+      })
+    })
+
+    it("splits an OpenCode 1.x multi-select answer where a label ends, the longest first", () => {
+      expect(result(MULTI, questionToolOutput([[MULTI.prompt, "Yes, lower it (Recommended), No, keep it"]]))).toEqual({
+        success: { answers: [{ question_id: "q1", selected_option_ids: ["opt_yes", "opt_no"] }] },
+      })
+      expect(answerForQuestion(MULTI, "Yes, only for now, then raise it, No, keep it")).toEqual({
+        question_id: "q1",
+        selected_option_ids: ["opt_yes_short", "opt_no"],
+        freeform_text: "only for now, then raise it",
+      })
+    })
+
+    // Labels come from the model and the answer from the user, both unbounded:
+    // a parse that retries every label at every position froze the host.
+    it("splits in linear time however large the labels and the answer", () => {
+      const prefix = Array.from({ length: 5_000 }, () => "a").join(", ")
+      const huge: CursorAskQuestionItem = {
+        id: "q1",
+        prompt: "Which?",
+        options: [
+          ...Array.from({ length: 100 }, (_, index) => ({ id: `opt_${index}`, label: `${prefix}, z${index}` })),
+          { id: "opt_redis", label: "Redis" },
+        ],
+        allowMultiple: true,
+      }
+      const pasted = Array.from({ length: 100_000 }, () => "a").join(", ")
+      expect(answerForQuestion(huge, `${pasted}, Redis, ${prefix}, z7`)).toEqual({
+        question_id: "q1",
+        selected_option_ids: ["opt_redis", "opt_7"],
+        freeform_text: pasted,
+      })
+    })
+
+    it("matches labels whose lowercase form is longer, such as İstanbul", () => {
+      const cities: CursorAskQuestionItem = {
+        id: "q1",
+        prompt: "Which regions?",
+        options: [{ id: "opt_ist", label: "İstanbul" }, { id: "opt_redis", label: "Redis" }],
+        allowMultiple: true,
+      }
+      expect(answerForQuestion(cities, "İstanbul, Redis")).toEqual({
+        question_id: "q1",
+        selected_option_ids: ["opt_ist", "opt_redis"],
+      })
     })
   })
 
@@ -290,7 +377,7 @@ describe("OpenCode answers → Cursor AskQuestionResult (CLI iX parity)", () => 
   })
 
   it("reads OpenCode 2 JSON answers positionally", () => {
-    expect(parseAnswerSegments([QUESTION], JSON.stringify({ answers: [["Redis"]] }))).toEqual([["Redis"]])
+    expect(parseAnswerSegments([QUESTION], JSON.stringify({ answers: [["Redis"]] }))).toEqual(["Redis"])
   })
 
   it("does not split a single answer on a quoted copy of its own question", () => {

@@ -11,9 +11,13 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CursorLocalCancellationError, CursorServerError } from "../src/errors.js"
 import { createCursor, type CursorRetryOptions } from "../src/index.js"
+import plugin from "../src/plugin-opencode2.js"
+import { markCompactionSession } from "../src/compaction-marker.js"
+import type { AISDKHooks, PluginContext, SessionCompaction } from "../src/opencode2/types.js"
 import { CURSOR_WIRE_MODEL_ID_KEY } from "../src/models.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { encodePersistedHostNotes } from "../src/protocol/host-notes.js"
@@ -44,6 +48,7 @@ import {
 } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import {
+  CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
   CURSOR_COMPACTION_OPTION,
@@ -69,7 +74,7 @@ import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-f
 import { beginEmittedStep, finishEmittedStep, recordEmittedPart } from "../src/protocol/turn-provenance.js"
 import { sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { seedText } from "./seed-text.js"
-import { trackNativeShellNotice } from "../src/shell-completion.js"
+import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 
 const ORIGIN = "https://agentn.native-compaction-test.cursor.sh"
@@ -78,6 +83,7 @@ const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as con
 type Run = {
   request: Record<string, any>
   authorization: string
+  headers: http2.IncomingHttpHeaders
   received: Array<Record<string, any>>
   send: (message: Record<string, unknown>) => void
   raw: (bytes: Buffer) => void
@@ -142,6 +148,7 @@ beforeAll(async () => {
           run = {
             request: message.run_request,
             authorization: String(headers.authorization ?? ""),
+            headers,
             received: [],
             send: (value) => { if (!stream.closed) stream.write(frame(encodeMessage("AgentServerMessage", value))) },
             raw: (bytes) => { if (!stream.closed) stream.write(bytes) },
@@ -336,6 +343,165 @@ describe("native compaction", () => {
     expect(Array.from(next.conversation_state)).toEqual(Array.from(checkpoint(92)))
     expect(next.action.user_message_action.prepend_user_messages ?? []).toEqual([])
     expect(next.action.user_message_action.user_message.text).toContain("Next")
+  })
+
+  it.each([false, true])("uses the current OpenCode 2 compaction variant (held Run and prior language hook: %s)", async (held) => {
+    script = held ? heldFirst() : (run, message) => answer(run, message)
+    const parts = await read({ prompt: [user("Hello")], tools })
+    const call = parts.find((part) => part.type === "tool-call")
+
+    const registration = async () => ({ dispose: async () => {} })
+    const reload = async () => {}
+    let compact: ((event: SessionCompaction) => void | Promise<void>) | undefined
+    let resolveLanguage: ((event: AISDKHooks["language"]) => void | Promise<void>) | undefined
+    let connected = false
+    const ctx = {
+      aisdk: {
+        hook: async (name, callback) => {
+          if (name === "language") resolveLanguage = callback as typeof resolveLanguage
+          return registration()
+        },
+      },
+      event: { subscribe: () => undefined },
+      location: { directory: root },
+      integration: {
+        transform: registration,
+        reload,
+        connection: {
+          active: async () => connected ? { type: "credential", id: "fake-account", label: "Cursor" } : undefined,
+          resolve: async () => ({ type: "key", key: "fake-compaction-token" }),
+        },
+      },
+      provider: {
+        transform: registration,
+        reload,
+        get: async ({ providerID }) => {
+          expect(providerID).toBe("cursor")
+          return { data: {
+            settings: { agentBaseURL: ORIGIN },
+            headers: { authorization: "Bearer stale-token", "x-model-route": "provider" },
+          } }
+        },
+      },
+      model: {
+        list: async () => ({ data: [{
+          id: "composer-long",
+          providerID: "cursor",
+          modelID: "composer-2.5",
+          limit: { context: 1_000_000, output: 32_000 },
+          settings: { reasoningEffort: "low" },
+          headers: { "X-Model-Route": "model" },
+          variants: [{
+            id: "high",
+            settings: { reasoningEffort: "high", maxMode: true },
+            headers: { "x-model-route": "variant" },
+          }],
+        }] }),
+      },
+      session: {
+        hook: async (name, callback) => {
+          if (name === "compaction") compact = callback as typeof compact
+          return registration()
+        },
+        get: async ({ sessionID }) => ({ id: sessionID, location: { directory: root } }),
+      },
+      tool: { transform: registration, hook: registration, reload },
+    } satisfies PluginContext
+    const cleanup = await plugin.setup(ctx)
+    try {
+      connected = true
+      const event: SessionCompaction = {
+        sessionID: SESSION,
+        agent: "compaction",
+        model: { id: "composer-long", providerID: "cursor", variant: "high" },
+        system: [],
+        messages: [user("Hello"), assistant("Cursor answer")],
+        tools: {},
+      }
+      if (!compact || !resolveLanguage) throw new Error("Missing plugin hooks")
+      if (held) {
+        if (!call) throw new Error("Missing held tool call")
+        await resolveLanguage({
+          model: { ...event.model, modelID: "composer-2.5" },
+          sdk: {},
+          options: {},
+          // A different variant's SDK resolved last and its endpoint is no longer usable.
+          language: { doStream: async () => { throw new Error("stale model") } },
+        })
+        event.messages = [
+          { id: "user", ...user("Hello") },
+          { id: "assistant", role: "assistant", content: [
+            { type: "tool-call", id: call.toolCallId, name: call.toolName, input: { command: "make" } },
+          ] },
+          { role: "tool", content: [
+            { type: "tool-result", id: call.toolCallId, name: call.toolName, result: { type: "text", value: "built once" } },
+          ] },
+        ]
+        Object.assign(ctx.session, {
+          context: async () => [{ id: "assistant", type: "assistant", model: event.model, tokens: { input: 1 } }],
+        })
+      }
+      await compact(event)
+      expect(event.result).toEqual({ summary: "CURSOR SUMMARY" })
+      expect(runs).toHaveLength(2)
+      const { request, authorization, headers } = runs[1]!
+      expect(authorization).toBe("Bearer fake-compaction-token")
+      expect(headers["x-model-route"]).toBe("variant")
+      expect(request.action).toEqual({ summarize_action: {} })
+      expect(request.conversation_id).toBe(runs[0]!.request.conversation_id)
+      expect(request.conversation_state).toEqual(checkpoint(held ? 2 : 1))
+      if (held) {
+        const results = runs[0]!.received.filter((message) => message.exec_client_message)
+        expect(results).toHaveLength(1)
+        expect(JSON.stringify(results[0])).toContain("built once")
+      }
+      expect(request.requested_model).toMatchObject({
+        model_id: "composer-2.5",
+        max_mode: true,
+        parameters: [{ id: "effort", value: "high" }],
+      })
+
+      const stale: SessionCompaction = { ...event, model: { ...event.model, variant: "removed" } }
+      await compact(stale)
+      expect(stale.options?.[CURSOR_COMPACTION_HOOK_OPTION]).toBe("failed")
+      expect(stale.options?.[CURSOR_COMPACTION_FAILURE_OPTION]).toBe("model-resolution")
+      await expect(compaction([user("Summarize")], stale.options)).rejects.toMatchObject({
+        message: "Cursor compaction could not resolve the selected model and variant",
+        isRetryable: false,
+        responseHeaders: { "x-should-retry": "false" },
+      })
+      expect(runs).toHaveLength(2)
+
+      markCompactionSession(SESSION, false)
+      await read({ prompt: [summaryCopy(), user("Next")], tools })
+      expect(runs[2]!.request.conversation_id).toBe(request.conversation_id)
+      expect(runs[2]!.request.conversation_state).toEqual(checkpoint(92))
+      expect(runs[2]!.request.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+
+      script = (run, message) => {
+        if (message.run_request?.action.summarize_action) rejectRun(run, "invalid_argument")
+        else answer(run, message)
+      }
+      const failed: SessionCompaction = {
+        ...event,
+        messages: [summaryCopy(), user("Next"), { id: "assistant", ...assistant("Cursor answer") }],
+        result: undefined,
+        options: {},
+      }
+      const preserved = getCheckpoint(request.conversation_id)
+      await compact(failed)
+      expect(failed.options?.[CURSOR_COMPACTION_FAILURE_OPTION]).toBe("summary-run")
+      await expect(compaction([user("Summarize")], failed.options)).rejects.toMatchObject({
+        message: "Cursor compaction could not complete its summary Run",
+        isRetryable: false,
+        responseHeaders: { "x-should-retry": "false" },
+      })
+      expect(getCheckpoint(request.conversation_id)).toBe(preserved)
+      expect(runs).toHaveLength(4)
+    } finally {
+      markCompactionSession(SESSION, false)
+      await cleanup?.()
+    }
   })
 
   it("re-sends chronological instruction updates on the next turn after an in-place summary", async () => {
@@ -2742,7 +2908,6 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(sent[2]).toContain("BG-OUTPUT-9999")
   })
 
-  // A notice that came without a held step's results is the documented repeat after a failed summary.
   it.each([false, true])("sends a notice an import seeded at most once more when the compaction's summary then failed (held Run: %p)", async (held) => {
     script = (run, message) => {
       if (message.run_request?.action?.summarize_action) { rejectRun(run, "resource_exhausted"); return }
@@ -2768,7 +2933,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     await read({ prompt: [...history, user("continue")], tools })
     await read({ prompt: [...history, user("continue"), assistant("Cursor answer"), user("Next")], tools })
     const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
-    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(held ? 2 : 3)
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
     expect(sent[1]).toContain("BG-OUTPUT-9999")
   })
 
@@ -2892,6 +3057,129 @@ describe("compaction when the checkpoint is missing host history", () => {
     expect(runs[importRun]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
     const imported = seedText(runs[importRun]!.request.action.user_message_action)
     for (const kept of ["BUILD-OK", request, followUp]) if (kept) expect(imported).toContain(kept)
+  })
+
+  it.each([
+    { scenario: "the host replaces its history", restarted: false },
+    { scenario: "the provider restarts", restarted: true },
+    { scenario: "the host retries the wake after restart", restarted: true, repeatsWake: true },
+    { scenario: "the summary fails and is retried", restarted: false, failsFirst: true },
+    { scenario: "the notice was already reported", restarted: true, reported: true },
+  ])("keeps an idle shell notice across in-place compaction when $scenario", async ({ restarted, repeatsWake, failsFirst, reported }) => {
+    script = failsFirst ? failFirstSummary() : (run, message) => answer(run, message)
+    const start = user("Start the server")
+    const hostShellId = "sh_idle"
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId })
+    if (reported) markShellCompletionSeen(SESSION, 9)
+    expect(textOf(await read({ prompt: [start], tools }))).toBe("Cursor answer")
+    expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+    const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nIDLE-COMPACTION-MARKER\n</background-result>`
+    const history = [start, assistant("Cursor answer"), user(notice)]
+    if (failsFirst) {
+      // Fork: under `expect().rejects` Bun never delivers the summary Run's ping reply here.
+      expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
+      expect((await getPersistedConversation(root, SESSION))?.hostNote).toBeUndefined()
+    }
+    expect(textOf(await compaction(history, hook))).toBe("CURSOR SUMMARY")
+    const firstContinuation = runs.length
+    expect(firstContinuation).toBe(failsFirst ? 3 : 2)
+    expect(runs.at(-1)!.request.action.summarize_action).toEqual({})
+
+    if (restarted) await restart()
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: repeatsWake ? [carrier, assistant("Cursor answer"), user(notice)] : [carrier], tools })
+    const resumed = runs[firstContinuation]!.request
+    expect(resumed.conversation_id).toBe(runs[0]!.request.conversation_id)
+    expect(resumed.action.user_message_action.user_message.text.split("IDLE-COMPACTION-MARKER")).toHaveLength(reported ? 1 : 2)
+    await read({ prompt: [carrier, assistant("Cursor answer"), user(notice), user("Next")], tools })
+    expect(runs[firstContinuation + 1]!.request.action.user_message_action.user_message.text).not.toContain("IDLE-COMPACTION-MARKER")
+  })
+
+  it.each([
+    { restarted: false, imports: false },
+    { restarted: true, imports: false },
+    { restarted: true, imports: true },
+  ])("delivers once a notice that trailed the held step compaction ended (restart: $restarted, import: $imports)", async ({ restarted, imports }) => {
+    script = heldFirst({ endsWithoutTurnEnded: imports })
+    const first = await read({ prompt: [user("Run make")], tools })
+    const call = first.find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[imports ? 2 : 1]!.request.action.summarize_action).toEqual({})
+    await Bun.sleep(0)
+    if (restarted) await restart()
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[imports ? 1 : 2]).toContain("BG-OUTPUT-9999")
+  })
+
+  it.each(["a bridged todowrite", "an aborted bash", "only a bridged todowrite"])("delivers once after the compaction a notice that trailed a held step ending in %s", async (last) => {
+    const todo = { update_todos_tool_call: { args: { todos: [{ id: "todo", content: "Review the logs", status: 1 }] } } }
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(1) })
+        const onlyMirror = last === "only a bridged todowrite"
+        run.send({ interaction_update: { tool_requests_listed: { call_count: onlyMirror ? 1 : 2 } } })
+        if (!onlyMirror) run.send({ exec_server_message: { id: 1, shell_args: { command: "ls -la", tool_call_id: "call-make" } } })
+        if (last.includes("todowrite")) {
+          run.send({ interaction_update: { tool_call_started: { call_id: "todo-call", tool_call: todo } } })
+          run.send({ interaction_update: { tool_call_completed: { call_id: "todo-call", tool_call: todo } } })
+        } else {
+          // Read-only, so the step's two shells run together instead of the second waiting for the first's result.
+          run.send({ exec_server_message: { id: 2, shell_args: { command: "ls -la src", tool_call_id: "call-list" } } })
+        }
+      } else if (message.exec_client_message) {
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } },
+        } } })
+        run.send({ conversation_checkpoint_update: checkpoint(2) })
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const todoTool = { type: "function" as const, name: "todowrite", inputSchema: { type: "object", properties: { todos: { type: "array" } } } }
+    const first = await read({ prompt: [user("Run make")], tools: [...tools, todoTool] })
+    const calls = first.flatMap((part) => part.type === "tool-call" ? [part] : [])
+    expect(calls).toHaveLength(last === "only a bridged todowrite" ? 1 : 2)
+    if (last === "only a bridged todowrite") {
+      const held = runs[0]!
+      held.send({ conversation_checkpoint_update: checkpoint(2) })
+      held.send({ interaction_update: { turn_ended: {} } })
+    }
+    if (last === "an aborted bash") {
+      expect(sessionManager.markExecAborted(sessionManager.findOpenByOpenCodeSessionId(SESSION)!, 2)).toBe(true)
+    }
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+    const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+    const hookPrompt: LanguageModelV3Prompt = [
+      user("Run make"),
+      { role: "assistant", content: calls.map((call) => ({ type: "tool-call" as const, toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) })) },
+      { role: "tool", content: calls.map((call) => ({ type: "tool-result" as const, toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text" as const, value: "done" } })) },
+      user(notice),
+    ]
+    expect(textOf(await compaction(hookPrompt, hook))).toBe("CURSOR SUMMARY")
+    expect(runs[1]!.request.action.summarize_action).toEqual({})
+    await Bun.sleep(0)
+
+    const carrier = user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+    await read({ prompt: [carrier], tools })
+    await read({ prompt: [carrier, assistant("Cursor answer"), user("Next")], tools })
+    const sent = runs.map((run) => JSON.stringify(run.request) + JSON.stringify(run.received))
+    expect(sent.join("\n").split("BG-OUTPUT-9999")).toHaveLength(2)
+    expect(sent[2]).toContain("BG-OUTPUT-9999")
   })
 
   it("recognizes the assistant answer included in the imported history after restart", async () => {
@@ -5500,7 +5788,7 @@ describe("native compaction import baseline", () => {
 })
 
 describe("native compaction across OpenCode Locations", () => {
-  it("refuses to summarize a conversation whose Run another module copy holds", async () => {
+  it("refuses to summarize a conversation whose Run a copy that cannot hand it over holds", async () => {
     script = (run, message) => answer(run, message)
     await read({ prompt: [user("Hello")], tools })
     const shared = (globalThis as unknown as Record<symbol, Map<string, Set<string>>>)[
@@ -5513,6 +5801,85 @@ describe("native compaction across OpenCode Locations", () => {
       expect(runs).toHaveLength(1)
     } finally {
       shared.delete(SESSION)
+    }
+  })
+
+  // OpenCode 2.5.1 loads a fresh copy of the plugin's module graph on every
+  // plugin reload (`packages/plugin/src/source.bun.ts` `prepareSource`); the
+  // copy it replaced still holds the Run its last step left waiting on tools.
+  it("takes the session's held Run over from an earlier copy, and imports the host's history with its results", async () => {
+    const globals = globalThis as unknown as Record<symbol, unknown>
+    const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")] as Map<string, unknown>
+    const stops = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")] as Set<unknown>
+    const ownHandoffs = new Set(handoffs.keys())
+    const ownStops = new Set(stops)
+    const graph = path.join(root, "earlier-copy")
+    fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
+    fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+    const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
+    const earlier = await load("index.ts") as typeof import("../src/index.js")
+    const earlierConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
+    const earlierModel = await load("language-model.ts") as typeof import("../src/language-model.js")
+    const earlierSessions = await load("session.ts") as typeof import("../src/session.js")
+    earlierConnect.cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      script = heldFirst()
+      const earlierLanguage = earlier.createCursor({
+        name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+      }).languageModel("composer-2.5")
+      const first = await read({ prompt: [user("Run make")], tools }, SESSION, earlierLanguage as never)
+      const call = first.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      expect(sessionManager.hasOpenRunElsewhere(SESSION)).toBe(true)
+
+      const hookPrompt: LanguageModelV3Prompt = [
+        user("Run make"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built by 2.x" } }] },
+      ]
+      const earlierRun = earlierSessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)!
+      const missingBefore = earlierRun.checkpointMissingToolResults
+      const refused = async () => {
+        const failure = await compaction(hookPrompt).then(() => undefined, (error: unknown) => error)
+        expect(APICallError.isInstance(failure) && failure.message).toContain("another OpenCode location")
+        expect(earlierSessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBe(earlierRun)
+        expect(!!earlierRun.checkpointMissingToolResults).toBe(!!missingBefore)
+        expect(runs).toHaveLength(1)
+      }
+      // Mid-step, the earlier copy keeps its Run.
+      earlierRun.pumpActive = true
+      await refused()
+      earlierRun.pumpActive = false
+      // So it does when a step starts while the Run is being saved, and the Run is left as it was.
+      const earlierPersistence = await load("protocol/conversation-persistence.ts") as
+        typeof import("../src/protocol/conversation-persistence.js")
+      earlierPersistence.setConversationPersistenceHookForTests((phase) => {
+        if (phase === "before-write") earlierRun.pumpActive = true
+      })
+      try {
+        await refused()
+      } finally {
+        earlierPersistence.setConversationPersistenceHookForTests(undefined)
+        earlierRun.pumpActive = false
+      }
+
+      expect(textOf(await compaction(hookPrompt, { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }))).toBe("CURSOR SUMMARY")
+      expect(earlierSessions.sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBeUndefined()
+      expect(sessionManager.hasOpenRunElsewhere(SESSION)).toBe(false)
+      // The earlier copy's Run got no result: its checkpoint lacks it, so the import brings it.
+      expect(runs[0]!.received.some((message) => message.exec_client_message)).toBe(false)
+      const imported = runs[1]!.request
+      expect(imported.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+      expect(seedText(imported.action.user_message_action)).toContain("built by 2.x")
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+      expect(runs[2]!.request.conversation_id).toBe(imported.conversation_id)
+      expect(runs).toHaveLength(3)
+    } finally {
+      earlierSessions.sessionManager.dispose()
+      await earlierModel.settleRunSavesForTests()
+      earlierModel.resetTurnStateForTests()
+      for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
+      for (const listener of [...stops]) if (!ownStops.has(listener)) stops.delete(listener)
     }
   })
 })

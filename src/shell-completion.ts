@@ -444,8 +444,11 @@ export function deferShellNotice(sessionKey: string, note: string): void {
  * Apply #150 one-report / AwaitShell-final / Stop rules to host-emitted
  * background-result notes for tracked native shells. Untracked notes pass.
  * Allowed notices are marked reported so duplicates are suppressed.
+ * A caller saving deferred notes with the summary owns their next delivery.
  */
-export function filterHostBackgroundResultNotes(sessionKey: string, notes: readonly string[]): string[] {
+export function filterHostBackgroundResultNotes(
+  sessionKey: string, notes: readonly string[], options?: { deferToNextTurn: boolean },
+): string[] {
   if (!sessionKey || notes.length === 0) return [...notes]
   const s = store()
   const out: string[] = []
@@ -456,9 +459,10 @@ export function filterHostBackgroundResultNotes(sessionKey: string, notes: reado
       continue
     }
     if (watch.phase === "reported") continue
-    if (s.awaiting.get(sessionKey)?.has(watch.shellId) || s.compacting.has(sessionKey)) {
+    const awaiting = s.awaiting.get(sessionKey)?.has(watch.shellId)
+    if (awaiting || (!options?.deferToNextTurn && s.compacting.has(sessionKey))) {
       watch.pendingNote = note
-      watch.phase = s.awaiting.get(sessionKey)?.has(watch.shellId) ? "held" : "ready"
+      watch.phase = awaiting ? "held" : "ready"
       continue
     }
     watch.phase = "reported"
@@ -469,14 +473,15 @@ export function filterHostBackgroundResultNotes(sessionKey: string, notes: reado
   return out
 }
 
-/** Native notices a history import's seed carried: its checkpoint holds them, so they count as reported. */
-export function settleSeededShellNotices(sessionKey: string, seededText: string): void {
-  for (const watch of store().watches.values()) {
-    const note = watch.sessionKey === sessionKey && watch.nativeHost ? watch.pendingNote : undefined
-    if (!note || (!seededText.includes(note.trim()) && !seededText.includes(hostNoteBody(note)))) continue
+/** An adopted history import already reported these exact host notices. */
+export function reportImportedShellNotices(sessionKey: string, notes: readonly string[]): void {
+  for (const note of notes) {
+    const watch = nativeWatchForNote(sessionKey, note)
+    if (!watch || watch.phase === "reported") continue
     watch.phase = "reported"
-    watch.completion = undefined
+    watch.quiet = true
     watch.pendingNote = undefined
+    watch.completion = undefined
   }
 }
 

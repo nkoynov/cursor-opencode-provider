@@ -186,6 +186,11 @@ async function collect(model: Model, prompt: Prompt, sessionKey: string, tools =
 const failure = (pending: Promise<unknown>) => pending.then(() => undefined, (error: Error) => error)
 const textOf = (parts: LanguageModelV3StreamPart[]) =>
   parts.filter((part) => part.type === "text-delta").map((part) => (part as { delta: string }).delta).join("")
+const textSpansOf = (parts: LanguageModelV3StreamPart[]) => {
+  const spans = new Map<string, string>()
+  for (const part of parts) if (part.type === "text-delta") spans.set(part.id, (spans.get(part.id) ?? "") + part.delta)
+  return [...spans.values()]
+}
 const injectionsOf = (run: FakeRun) =>
   run.received.map((message) => message.conversation_action?.inject_context_action).filter(Boolean)
 const userText = (run: FakeRun) => seedText(run.received[0]!.run_request.action.user_message_action)
@@ -1081,7 +1086,7 @@ describe("a steer sent while Cursor waits inside a step", () => {
           expect(textOf(second)).toBe("Read it. STEERED")
           expect(runs).toHaveLength(1)
         } else {
-          expect(textOf(second)).toBe(progressOff ? "Checking the workspace\n\nSTEERED" : "Read it.\n\nSTEERED")
+          expect(textSpansOf(second)).toEqual([progressOff ? "Checking the workspace" : "Read it.", "STEERED"])
           expect(runs).toHaveLength(2)
           expect(runs[1]!.received[0]!.run_request.conversation_id).toBe(runs[0]!.received[0]!.run_request.conversation_id)
           expect(userText(runs[1]!)).toBe(message.text)

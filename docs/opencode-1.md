@@ -103,6 +103,11 @@ reselect the dedicated 500k entry to use its full host context budget.
 Image copies and generation use the classic plugin's permission-gated
 `cursor_image_save`; see [image staging limits](../README.md#saving-cursor-images).
 
+## Progress notes
+
+The classic plugin shows [progress notes](../README.md#progress-notes) as
+assistant text before the tool or question, even with thinking hidden.
+
 ## Usage and cost
 
 Tool steps report estimates of streamed output and reasoning; the final step
@@ -332,7 +337,8 @@ The provider shares Cursor CLI's limits of 10 transport retries and 3 server
 retries across this turn, including OpenCode's retries. OpenCode can stop earlier.
 Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host
 to bypass count limits while retaining replay guards, Stop, final errors, the
-two-resume cutoff and the 180 s consecutive semantic-stall retry window.
+two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
+the host receives ends that window; the next stall starts a new one.
 See [retry limits](../README.md#retry-limits) for classification and SDK options.
 
 ## Troubleshooting

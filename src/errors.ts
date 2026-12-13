@@ -24,6 +24,8 @@ export type CursorErrorDiagnostics = {
   grpcStatus?: number | string
   rstCode?: number
   code?: string
+  /** Cursor's named reason, `aiserver.v1.ErrorDetails.error`; absent when it named none. */
+  cursorError?: number
   retryAfterMs?: number
   /** The message Cursor's error carried (Connect error envelope or `grpc-message`). */
   serverMessage?: string
@@ -57,6 +59,7 @@ export class CursorProviderError extends Error {
   readonly grpcStatus?: number | string
   readonly rstCode?: number
   readonly code?: string
+  readonly cursorError?: number
   readonly retryAfterMs?: number
   /** Cursor's classified verdict, or false once provider retries must stop. */
   readonly retryable?: boolean
@@ -86,6 +89,7 @@ export class CursorProviderError extends Error {
     this.grpcStatus = options.grpcStatus
     this.rstCode = options.rstCode
     this.code = options.code
+    this.cursorError = options.cursorError
     this.retryAfterMs = options.retryAfterMs
     this.retryable = options.retryable
     this.serverMessage = options.serverMessage
@@ -116,6 +120,37 @@ const CONNECT_CODE_HTTP_STATUS: Readonly<Record<string, number>> = {
 
 /** Status for a final failure whose Connect code maps to 5xx (internal, unknown, …). */
 const NON_RETRYABLE_SERVER_STATUS = 400
+
+/**
+ * `ErrorDetails.Error` values that name a limit on the user's plan, usage or
+ * request rate: Cursor CLI's upgrade and payment actions, and the other rate
+ * limits Cursor names (OpenAI, GPT-4 Vision preview, API key).
+ */
+const CURSOR_LIMIT_ERRORS: ReadonlySet<number> = new Set([
+  9, 7, 23, 67, 10, 8, 50, 51, 22,
+  44, 45,
+  14, 28, 34,
+])
+/** CUSTOM_MESSAGE and CUSTOM carry only Cursor's text, not a reason. */
+const CURSOR_TEXT_ONLY_ERRORS: ReadonlySet<number> = new Set([29, 52])
+
+/**
+ * Cursor sends user limits, its provider errors and High Load all as
+ * `resource_exhausted`, and hosts show a 429 as a usage or rate limit. It stays
+ * for a named limit or an unnamed reason; any other reason Cursor names is a
+ * final server error.
+ */
+function statusForConnectCode(error: CursorProviderError): number {
+  if (error.code === undefined || !Object.hasOwn(CONNECT_CODE_HTTP_STATUS, error.code)) {
+    return CONNECT_CODE_HTTP_STATUS.unknown!
+  }
+  const reason = error.cursorError
+  if (
+    error.code === "resource_exhausted" && reason !== undefined &&
+    !CURSOR_LIMIT_ERRORS.has(reason) && !CURSOR_TEXT_ONLY_ERRORS.has(reason)
+  ) return NON_RETRYABLE_SERVER_STATUS
+  return CONNECT_CODE_HTTP_STATUS[error.code]!
+}
 
 /**
  * The error the host receives. Like Cursor CLI, a request Cursor declared not
@@ -157,13 +192,10 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
   }
   if (!auth && (!(error instanceof CursorProviderError) || error.retryable !== false)) return error
   const kind = auth ? "auth" : cursorFailureKind(error)
-  const connectStatus = error.code !== undefined && Object.hasOwn(CONNECT_CODE_HTTP_STATUS, error.code)
-    ? CONNECT_CODE_HTTP_STATUS[error.code]!
-    : CONNECT_CODE_HTTP_STATUS.unknown!
+  const refused = kind === "content-refusal"
   const status = auth
     ? (error.statusCode === 403 ? 403 : 401)
-    : kind === undefined ? connectStatus : HOST_STATUS_BY_KIND[kind]
-  const refused = kind === "content-refusal"
+    : refused ? 400 : (kind && FORK_STATUS_BY_KIND[kind]) ?? statusForConnectCode(error)
   return new APICallError({
     message: sanitizeHostTerminalMessage(hostTerminalMessage(error, kind, context.modelId)),
     url: "cursor://agent.v1.AgentService/Run",
@@ -181,8 +213,9 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
 // BAD_API_KEY, NOT_LOGGED_IN, INVALID_AUTH_ID, AUTH_TOKEN_NOT_FOUND, AUTH_TOKEN_EXPIRED,
 // AGENT_REQUIRES_LOGIN, UNAUTHORIZED, BAD_USER_API_KEY
 const CURSOR_AUTH_ERRORS = new Set([1, 2, 3, 11, 12, 18, 38, 42])
-// FREE_USER_USAGE_LIMIT, PRO_USER_USAGE_LIMIT, PRO_USER_ONLY, USAGE_PRICING_REQUIRED(_CHANGEABLE)
-const CURSOR_USAGE_LIMIT_ERRORS = new Set([9, 10, 23, 44, 45])
+// FREE_USER_USAGE_LIMIT, PRO_USER_USAGE_LIMIT, PRO_USER_ONLY, USAGE_PRICING_REQUIRED(_CHANGEABLE),
+// FREE_TIER_UPGRADE_REQUIRED
+const CURSOR_USAGE_LIMIT_ERRORS = new Set([9, 10, 23, 44, 45, 67])
 // FREE/PRO_USER_RATE_LIMIT_EXCEEDED, GENERIC_RATE_LIMIT_EXCEEDED, API_KEY_RATE_LIMIT, RATE_LIMITED(_CHANGEABLE)
 const CURSOR_RATE_LIMIT_ERRORS = new Set([7, 8, 22, 34, 50, 51])
 const CURSOR_ERROR_RESOURCE_EXHAUSTED = 41
@@ -190,15 +223,11 @@ const CURSOR_ERROR_PROVIDER_ERROR = 57
 
 export type CursorFailureKind = "auth" | "usage-limit" | "rate-limit" | "capacity" | "provider" | "content-refusal"
 
-// OpenCode 2 reads 401/403 as provider.auth, 402 as provider.quota and 429 as
-// provider.rate-limit; the 5xx become NON_RETRYABLE_SERVER_STATUS, provider.invalid-request.
-const HOST_STATUS_BY_KIND: Readonly<Record<CursorFailureKind, number>> = {
+// Fork: where `statusForConnectCode` misreads a kind. OpenCode 2 reads 401/403 as provider.auth,
+// and a capacity refusal without details is no limit of the user's.
+const FORK_STATUS_BY_KIND: Partial<Record<CursorFailureKind, number>> = {
   auth: 401,
-  "usage-limit": 402,
-  "rate-limit": 429,
-  capacity: 503,
-  provider: 502,
-  "content-refusal": 400,
+  capacity: NON_RETRYABLE_SERVER_STATUS,
 }
 
 /** The content refusal along a wrapped failure's causes. */
@@ -423,16 +452,6 @@ export function sanitizeHostTerminalMessage(message: string): string {
   return text
 }
 
-/**
- * Each of OpenCode 2.4.2's context-overflow and 413 message patterns contains
- * one of these words; split, a forwarded error cannot start its shrink loop.
- */
-const HOST_OVERFLOW_WORDS = /prompt|input|context|token|length|limit|large|exceed|maximum|reduce|range|\u8D85\u957F/gi
-
-export function withoutHostOverflowWords(message: string): string {
-  return message.replace(HOST_OVERFLOW_WORDS, (word) => `${word[0]}${WORD_JOINER}${word.slice(1)}`)
-}
-
 export class CursorRetryExhaustedError extends CursorProviderError {
   readonly attempts: number
   readonly elapsedMs?: number
@@ -455,6 +474,7 @@ export class CursorRetryExhaustedError extends CursorProviderError {
         grpcStatus: last.grpcStatus,
         rstCode: last.rstCode,
         code: last.code,
+        cursorError: last.cursorError,
         retryAfterMs: last.retryAfterMs,
         cause: last,
       },
@@ -670,6 +690,7 @@ export function hostRetryError(cause: CursorProviderError, beforeOutput = false)
       grpcStatus: cause.grpcStatus,
       rstCode: cause.rstCode,
       code: cause.code,
+      cursorError: cause.cursorError,
       retryAfterMs: cause.retryAfterMs,
       cause,
     },
@@ -690,6 +711,7 @@ export function noProgressResumeError(cause: CursorProviderError, resumes: numbe
       replaySafe: false,
       retryable: false,
       code: cause.code,
+      cursorError: cause.cursorError,
       cause,
     },
   )
@@ -743,6 +765,7 @@ export function retrySuppressedError(
       grpcStatus: cause.grpcStatus,
       rstCode: cause.rstCode,
       code: cause.code,
+      cursorError: cause.cursorError,
       retryAfterMs: cause.retryAfterMs,
       cause,
     },

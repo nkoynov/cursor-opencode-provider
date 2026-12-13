@@ -487,7 +487,7 @@ describe("doStream with a mid-turn user message", () => {
     expect(spans).toEqual([
       "text-start", "text-delta:Both files say alpha.", "text-end",
       "reasoning-start", "reasoning-delta:checking 3.ts", "reasoning-end",
-      "text-start", "text-delta:\n\nok", "text-end",
+      "text-start", "text-delta:ok", "text-end",
     ])
   })
 
@@ -517,8 +517,9 @@ describe("doStream with a mid-turn user message", () => {
 
     expect(injections(held.writes)).toEqual([])
     expect(followUps).toEqual(["also check 3.ts"])
-    const texts = parts.filter((part: any) => part.type === "text-delta").map((part: any) => part.delta)
-    expect(texts).toEqual(["Deferred call ran.", "\n\nok"])
+    const texts = parts.filter((part: any) => part.type === "text-delta").map((part: any) => [part.id, part.delta])
+    expect(texts.map(([, delta]: string[]) => delta)).toEqual(["Deferred call ran.", "ok"])
+    expect(new Set(texts.map(([id]: string[]) => id)).size).toBe(2)
   })
 
   it("keeps the step unfinished while a steer's follow-up Run continues it, so a Stop there keeps the conversation", async () => {

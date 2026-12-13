@@ -1,5 +1,6 @@
 import {
   CURSOR_PROVIDER_ID,
+  CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
@@ -52,16 +53,18 @@ import {
 import { createDirectMcpPlacement } from "./opencode2/mcp-direct.js"
 import { registerTodoTools } from "./opencode2/todo-tools.js"
 import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
+import { registerCursorUsage } from "./opencode2/usage.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
 import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
-import { hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
+import { compactionFailure, type CompactionFailure } from "./compaction-run.js"
+import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
 import { awaitHostHistoryRewrite, noteHostHistoryRewrite } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
 import { rememberHostSkillFiles } from "./context/skills.js"
-import { trace } from "./debug.js"
+import { errorMessage, trace } from "./debug.js"
 import { withAbortDeadline } from "./deadline.js"
-import { CursorAuthError, CursorTransportError, withoutHostOverflowWords } from "./errors.js"
+import { CursorAuthError, CursorTransportError } from "./errors.js"
 import { processShared } from "./process-shared.js"
 import { loadSessionForPermissions, sessionRulesDenyEdits } from "./protocol/session-edits.js"
 import {
@@ -77,7 +80,7 @@ import {
 import { isHostPlanAgent, type HostPrimaryAgent } from "./protocol/cursor-mode.js"
 import { CursorPlugin } from "./plugin.js"
 import { nativeToolRefusal, preserveNativeToolResults, type ToolRefusal } from "./opencode2/tool-results.js"
-import type { LanguageModelV3, LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import type { CreateCursorOptions } from "./index.js"
 import type {
   Cleanup,
@@ -185,8 +188,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
   setup: async (ctx: PluginContext): Promise<Cleanup> => {
     const cacheDir = opencodeGlobalCacheDir()
-    // Language models this copy built, by OpenCode model id and Cursor wire id.
-    const compactionLanguages = new Map<string, LanguageModelV3>()
     const workspaceRoot = ctx.location?.directory || process.cwd()
     // CreatePlan writes where OpenCode 2.0's Plan agent keeps plan files.
     // OpenCode 2.0 sets a plugin up once per location instance and again on a
@@ -389,28 +390,22 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
 
     // ── AI SDK wiring ────────────────────────────────────────
+    const createHostSdk = (providerID: string, hostOptions: Record<string, unknown>) => createSdk({
+      name: providerID || CURSOR_PROVIDER_ID,
+      // Per-request workspace comes from the session's directory header.
+      workspaceRoot,
+      cacheDir,
+      ...hostOptions,
+      // Resolve the current login for every Run, including during compaction.
+      getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
+      defaultDialect: OPENCODE_2_TOOL_DIALECT,
+    } as CreateCursorOptions)
+
     await track(
       ctx.aisdk.hook("sdk", async (event) => {
         if (!isCursorPackage(event.package, event.model.providerID)) return
-        // The host's generic loader runs before plugin hooks and may already
-        // have created a Cursor SDK with a captured token. Own our package's
-        // SDK so current integration credentials are resolved on every Run.
-        event.sdk = createSdk({
-          name: event.model.providerID || CURSOR_PROVIDER_ID,
-          // Static fallback only. This hook fires once per model/package, not
-          // per session, and 2.0 runs one daemon across many projects — the
-          // real per-request directory comes from `x-opencode-directory`
-          // (set on `session.model.request`) and the session-directory mark.
-          workspaceRoot,
-          cacheDir,
-          ...event.options,
-          // Keep after host options: a captured resolver/token must not bypass
-          // the integration's current credential and renewal path.
-          getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
-          // Keep after `event.options` so the OC2 plugin always selects the
-          // `path`/`shell` dialect when advertised schemas are opaque.
-          defaultDialect: OPENCODE_2_TOOL_DIALECT,
-        } as CreateCursorOptions)
+        // Replace the generic loader's SDK, which may have captured a token.
+        event.sdk = createHostSdk(event.model.providerID, event.options)
       }),
     )
 
@@ -420,12 +415,6 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         if (!event.language && typeof event.sdk?.languageModel === "function") {
           // `modelID` is the Cursor wire id; `id` may be a synthetic long-context entry.
           event.language = event.sdk.languageModel(event.model.modelID || event.model.id)
-        }
-        // The compaction hook asks the same language model for Cursor's summary.
-        const language = event.language as LanguageModelV3 | undefined
-        if (typeof language?.doStream === "function") {
-          compactionLanguages.set(event.model.id, language)
-          if (event.model.modelID) compactionLanguages.set(event.model.modelID, language)
         }
       }),
     )
@@ -579,11 +568,11 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
      * failed call marks the request so the host's model call fails at once.
      */
     const answerCursorCompaction = async (event: SessionCompaction): Promise<void> => {
-      event.options ??= {}
-      const decline = (reason: string) => {
-        trace(`compaction hook: ${reason} sessionID=${event.sessionID}`)
-        event.options![CURSOR_COMPACTION_HOOK_OPTION] = reason
-      }
+      const providerOptions = { ...event.options }
+      delete providerOptions[CURSOR_COMPACTION_HOOK_OPTION]
+      delete providerOptions[CURSOR_COMPACTION_FAILURE_OPTION]
+      event.options = { ...providerOptions }
+      let phase: CompactionFailure = "model-resolution"
       try {
         const context = ctx.session.context
           ? await ctx.session.context({ sessionID: event.sessionID }).catch(() => undefined)
@@ -592,16 +581,34 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           // A background precompute runs beside the live step; Cursor summarizes
           // in the background itself, as for Cursor CLI. OpenCode stops asking
           // after two declines until the next compaction.
-          return decline("declined")
+          event.options[CURSOR_COMPACTION_HOOK_OPTION] = "declined"
+          return
         }
-        const language = compactionLanguages.get(event.model.id)
-        if (!language) return decline("unavailable")
-        const { [CURSOR_COMPACTION_HOOK_OPTION]: _ignored, ...providerOptions } = event.options
+
+        // OpenCode's hook supplies the selection, not the constructed SDK.
+        // Resolve the effective catalog entry every time. A language hook for
+        // another variant can run last, or the host can reuse its cached SDK.
+        const { providerID, id, variant: selected } = event.model
+        const listed = await hostModels?.list()
+        const model = listed?.data.find((item) => item.providerID === providerID && item.id === id)
+        if (!model) throw new Error(`Cursor compaction model ${id} is missing from the host catalog`)
+        const variantID = selected === "default" ? undefined : selected
+        const variant = model.variants.find((item) => item.id === variantID)
+        if (variantID && !variant) throw new Error(`Cursor compaction variant ${variantID} is missing from the host catalog`)
+        const { data: provider } = await ctx.provider.get({ providerID })
+        const settings = compactionModelSettings(provider.settings, model.settings, variant?.settings)
+        const headers = new Headers(provider.headers)
+        for (const source of [model.headers, variant?.headers]) {
+          for (const [name, value] of Object.entries(source ?? {})) headers.set(name, value)
+        }
+        headers.delete("authorization")
+        const language = createHostSdk(providerID, {
+          ...settings,
+          headers: Object.fromEntries(headers),
+        }).languageModel(model.modelID || model.id)
+
         const directory = getSessionDirectory(event.sessionID)
-        // The host's own call would carry the model's and its variant's settings
-        // through the AI SDK route; this direct call adds them itself.
-        const listed = hostModels ? await hostModels.list().catch(() => undefined) : undefined
-        const model = listed?.data.find(({ providerID, id }) => providerID === event.model.providerID && id === event.model.id)
+        phase = "summary-run"
         const { summary } = await summarizeThroughModel(language, {
           prompt: hookPrompt(event.system, event.messages),
           headers: {
@@ -610,7 +617,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           },
           providerOptions: {
             cursor: {
-              ...modelRequestSettings(model, event.model.variant),
+              ...modelRequestSettings(settings),
               ...providerOptions,
               [CURSOR_COMPACTION_OPTION]: true,
               [CURSOR_COMPACTION_HOOK_OPTION]: "hook",
@@ -623,9 +630,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         trace(`compaction hook: answered sessionID=${event.sessionID} variant=${event.model.variant ?? "-"} ` +
           `chars=${summary.length}`)
       } catch (error) {
-        const cause = (error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 500)
-        // The host's own model call that follows fails with this text, so the user sees why.
-        decline(cause ? `failed: ${withoutHostOverflowWords(cause)}` : "failed")
+        const failure = compactionFailure(error, phase)
+        event.options[CURSOR_COMPACTION_HOOK_OPTION] = "failed"
+        event.options[CURSOR_COMPACTION_FAILURE_OPTION] = failure
+        trace(`compaction hook: summary failed sessionID=${event.sessionID} reason=${failure}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -880,16 +888,33 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }, RETRY_INTERVAL_MS)
     ;(retry as unknown as { unref?: () => void }).unref?.()
 
+    // ── Usage limits ────────────────────────────────────────
+    const usage = await registerCursorUsage(ctx).catch((error: unknown) => {
+      // Usage is a display aid: a host that refuses the RPC keeps the provider.
+      trace(`opencode2 usage: rpc registration failed: ${errorMessage(error)}`)
+      return undefined
+    })
+    if (usage) registrations.push(usage)
+
     const onCredentialSwitch = () => {
       loadedCatalog = undefined
       resetRefreshBackoff()
       credentialGeneration++
+      usage?.credentialChanged()
+    }
+    const onHostEvent = (event: unknown) => {
+      toolLifecycle(event)
+      const type = (event as { type?: unknown } | null)?.type
+      if (usage && typeof type === "string" && EXECUTION_ENDED.has(type)) {
+        const sessionID = eventPayload(event)?.sessionID
+        if (typeof sessionID === "string") usage.executionEnded(sessionID)
+      }
     }
 
     // Own the observer before iteration: an iterator can throw synchronously
     // and invoke onStreamClosed before subscribeSessionActivity returns.
     observePermissionCalls()
-    const unsubscribe = subscribeSessionActivity(ctx, refreshModels, onCredentialSwitch, toolLifecycle, () => {
+    const unsubscribe = subscribeSessionActivity(ctx, refreshModels, onCredentialSwitch, onHostEvent, () => {
       hostEventsObserved = false
       releasePermissionCalls()
     })
@@ -922,6 +947,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
   },
 }
 
+/** Host events that end a session turn (opencode `packages/core/src/plugin/warming.ts`). */
+const EXECUTION_ENDED = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
 const SHUTDOWN_SAVE_TIMEOUT_MS = 2_000
 const CACHE_PUBLICATION_TIMEOUT_MS = 10_000
 // Outlasts one AvailableModels call with its retry, plus the token and the catalog publication.

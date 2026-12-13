@@ -241,7 +241,7 @@ describe("host labels for Cursor's ErrorDetails", () => {
   it("keeps genuine usage, spend and plan limits and account rate limits as limits", () => {
     for (const error of [9, 10, 23, 44, 45]) {
       const host = forHost(connectFrameError(detailsFrame("resource_exhausted", error, { title: "You've hit your usage limit" })))
-      expect(host.statusCode).toBe(402)
+      expect(host.statusCode).toBe(429)
       expect(host.message).toBe("Cursor usage limit on your account: You've hit your usage limit")
       expect(t3Title(openCodeErrorType(host))).toBe("Usage limit reached")
     }
@@ -359,7 +359,7 @@ describe("host labels for Cursor's ErrorDetails", () => {
     const unnamed = forHost(connectFrameError(detailsFrame("resource_exhausted", 0, { title: "Limit", retryable: false })))
     expect(unnamed.statusCode).toBe(429)
     const other = forHost(connectFrameError(detailsFrame("resource_exhausted", 63, { title: "Slow pool", retryable: false })))
-    expect(other.statusCode).toBe(429)
+    expect(other.statusCode).toBe(400)
   })
 
   it("spends capacity attempts only on High Load among Cursor's named errors", () => {

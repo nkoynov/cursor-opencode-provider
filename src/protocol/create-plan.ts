@@ -363,7 +363,7 @@ export function createPlanApprovalOutcome(
 ): CreatePlanApprovalOutcome {
   if (isError) return { kind: "declined" }
   const [segment] = parseAnswerSegments([createPlanApprovalItem(question)], output, { singleChoice: true })
-  const answer = (typeof segment === "string" ? segment : segment?.join(", ") ?? "").trim()
+  const answer = (segment ?? "").trim()
   if (!answer || answer === "Unanswered") return { kind: "declined" }
   const lower = answer.toLowerCase()
   if (lower === CREATE_PLAN_APPROVAL_YES.toLowerCase()) return { kind: "approved" }

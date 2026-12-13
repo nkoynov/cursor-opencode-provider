@@ -22,7 +22,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   host contract (`test/opencode2-conformance.types.ts`).
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
-  (`test/plugin-opencode2.test.ts`).
+  (`test/plugin-opencode2.test.ts`). The host also reuses cached language
+  models without replaying the language hook. A compaction cache keyed by model
+  ID let the last resolved variant take a later request. Resolve the selected
+  variant from the effective catalog for each compaction. Carry fixed failure
+  reasons across the hook boundary so a held-Run rejection and a failed summary
+  can be distinguished in OpenCode's saved session error
+  (`test/native-compaction.test.ts`).
 - **Disposers own registrations, not globals.** Setup runs per location and on
   reload. Disposing an older setup erased a live agent switch and plan directory
   (`setHostAgentModeSwitch`, `setNativePlansDir`). Every setup also observes
@@ -68,6 +74,13 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   verdicts. An output-only failure needs `x-should-retry: true` and no status:
   2.x then continues after the shown output (`hostFacingError`,
   `test/errors.test.ts`, `test/run-error-host.test.ts`).
+- **A final 429 reads as the user's limit.** 2.x classifies it as
+  `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
+  sends its provider errors and High Load with `resource_exhausted`, like usage
+  and rate limits, so a Connect code alone mislabels them (#246). Keep 429 only
+  when `ErrorDetails.error` names a limit (Cursor CLI's upgrade and payment
+  actions, or a named rate limit) or names no reason; any other named reason is
+  a final server error. Every wrapper that copies `code` copies `cursorError`.
 - **A new plugin header does not prove a new SDK.** Pin the intended binary,
   isolate config, use the 2.1.4 `plugins` configuration key and a local wrapper
   directory with an index entry, check the `package` that `provider.list`
@@ -176,12 +189,23 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `Instructions from:` block (`test/host-notes.test.ts`).
 - **Report a completion only where it is kept.** The filter marks a notice
   reported and drops the host's later copies, so a Run that failed to open, or a
-  stopped replay, lost it. Store the notice in the same step and forget it once
-  the request is written (`test/host-notes.test.ts`, `test/host-notes-run.test.ts`).
+  stopped replay, lost it. Store the notice in the same step, persist the
+  updated shell watch with settled-replay / quiet-wake snapshot writes so a
+  restart does not restore an older `watching` phase, and forget the notice once
+  the request is written (`persistSettledToolReplay`, `test/host-notes.test.ts`,
+  `test/host-notes-run.test.ts`). When a continuation write fails, let its
+  replacement record a completion only after uploading the seed that contains
+  it. Otherwise a later host copy reports the same completion again.
+  Keep a compacted step's notices even when all its results were settled
+  locally. An in-place compaction of an idle wake also needs to save its trailing
+  notices for the next turn before OpenCode drops that history. When the replacement import already
+  checkpointed the exact host notice, retire its watch before compaction
+  releases pending notices (`test/native-compaction.test.ts`).
 - **Filtering a notice does not cancel its turn.** OpenCode starts a turn for
   each completion. With the notice filtered out, the request held only `.` and
   the model replied again. End the host step without a Run when every notice in
-  it is settled, but open one again when the host retries a turn whose Run
+  it is settled, including a late notice saved by a settled tool replay. Open
+  one again when the host retries a turn whose Run
   failed (`endQuietShellWake`, `test/host-notes-run.test.ts`).
 - **A dead server reports no exit.** A job that died with it stayed `running`.
   Derive the end from the PID only for a restored view whose PID was alive here
@@ -304,6 +328,7 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   the conversation the steers waited in: clear them when the turn consumes it,
   not after its Run opens. A turn that then failed with 413 left receipts whose
   copies no longer existed, and compaction refused to discard them (#232). Any
-  other reset keeps receipts and waiting notes until its Run opens: deleting
-  the old snapshot deleted them too, and a restart after a 413 lost them (#242,
-  `replaceSavedConversation`).
+  other reset keeps receipts, waiting notes and shell watches until its Run
+  opens: deleting the old snapshot deleted them too, and a restart after a 413
+  lost them (#242, #252, `replaceSavedConversation`). Reload the saved workspace
+  base when the context cache evicts it before the reset.

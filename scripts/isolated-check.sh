@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-compaction] [--live-shell]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -18,6 +18,11 @@
 # archive is extracted, and again immediately before the key is passed.
 # The key is then given to this checkout's scripts/live-test.sh and the
 # built plugin, still inside the boundary. The revision's shell is not run.
+#
+# --live-narration uses that same trust decision. It runs this checkout's
+# scripts/live-test.sh --narration as the read-only control, then
+# scripts/live-question.py, which answers a native question. Only
+# eval/narration is mounted beside the scripts for its fixtures.
 #
 # --live-compaction uses that same trust decision and this checkout's
 # scripts/live-compaction.sh. It runs only when the diff touches compaction
@@ -139,7 +144,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-compaction] [--live-shell]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell]" >&2
   exit 2
 }
 
@@ -327,14 +332,45 @@ check_run_isolated() {
 # like any check.
 check_run_live() {
   local worktree="$1"
+  shift
   check_supervise --src "$worktree" \
-    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 \
+    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 --tool timeout --tool gtimeout \
     --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
     --env CURSOR_API_KEY \
     --set OPENCODE_CONFIG_ROOT=/src \
     --set OPENCODE_REVIEW_HOME=/tmp/review-opencode \
     --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
-    -- bash /opt/harness/scripts/live-test.sh
+    -- bash /opt/harness/scripts/live-test.sh "$@"
+}
+
+# The read-only control, then the explanation before a native question.
+check_run_live_narration() {
+  local code=0 question=0
+  check_run_live "$1" --narration || code=$?
+  check_run_live_question "$1" || question=$?
+  if [[ "$question" -gt "$code" ]]; then code="$question"; fi
+  return "$code"
+}
+
+# Only the eval's own fixtures are mounted beside the scripts. The 2.x
+# process daemon needs a short socket path, as in the shell scenario.
+check_run_live_question() {
+  local worktree="$1"
+  # The control may take minutes. Verify the head again before forwarding
+  # the key to a second boundary, even when the control failed.
+  git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head" || return 2
+  check_refuse_moved_commit "$check_fetched" || return 2
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --ro-bind "$ROOT/eval/narration:/opt/harness/eval/narration" \
+    --env CURSOR_API_KEY \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    --set "OPENCODE_LIVE_MODEL=${OPENCODE_LIVE_MODEL:-}" \
+    --set "OPENCODE_LIVE_VARIANT=${OPENCODE_LIVE_VARIANT:-}" \
+    --set "NARRATION_QUESTION_RUNS=${NARRATION_QUESTION_RUNS:-}" \
+    -- python3 -B /opt/harness/scripts/live-question.py
 }
 
 # Same trust boundary as check_run_live. The script is this checkout's.
@@ -342,11 +378,23 @@ check_run_live() {
 # this checkout's catalog, not the archived subject at /src.
 check_run_live_compaction() {
   local worktree="$1"
+  local -a mounts=(
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts"
+    --ro-bind "$ROOT/src:/opt/harness/src"
+    --ro-bind "$ROOT/node_modules:/opt/harness/node_modules"
+  )
+  if [[ "$(uname -s)" == Darwin ]]; then
+    # Seatbelt translates paths in place. Bun then tries to read the parent
+    # checkout's inaccessible package.json during catalog resolution. Give it
+    # the same three directories under a private parent owned by check_cleanup.
+    local harness="${compare_dir:?}/compaction-harness"
+    mkdir "$harness" || return 2
+    cp -R "$ROOT/scripts" "$ROOT/src" "$ROOT/node_modules" "$harness/" || return 2
+    mounts=(--ro-bind "$harness:/opt/harness")
+  fi
   check_supervise --src "$worktree" \
-    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 \
-    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
-    --ro-bind "$ROOT/src:/opt/harness/src" \
-    --ro-bind "$ROOT/node_modules:/opt/harness/node_modules" \
+    --tool bun --tool node --tool git --tool python3 --tool opencode --tool opencode1 --tool timeout --tool gtimeout \
+    "${mounts[@]}" \
     --env CURSOR_API_KEY \
     --set OPENCODE_CONFIG_ROOT=/src \
     --set OPENCODE_REVIEW_HOME=/tmp/review-opencode \
@@ -765,10 +813,11 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_compaction=0 live_shell=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
+      --live-narration) live_narration=1 ;;
       --live-compaction) live_compaction=1 ;;
       --live-shell) live_shell=1 ;;
       --help|-h) usage ;;
@@ -888,6 +937,20 @@ check_main() {
       exit 2
       ;;
   esac
+
+  if [[ "$live_narration" -eq 1 ]]; then
+    action="$(check_live_action "$live_narration" "$checks")"
+    if [[ "$action" == run ]]; then
+      git -C "$ROOT" fetch --no-tags origin "pull/${pr}/head"
+      check_refuse_moved_commit "$fetched"
+      local narration_code=0
+      check_run_live_narration "$worktree" || narration_code=$?
+      if [[ "$narration_code" -gt "$live_code" ]]; then live_code="$narration_code"; fi
+    else
+      echo "NARRATION_EVAL=skipped ($action)"
+      echo "NARRATION_QUESTION=skipped ($action)"
+    fi
+  fi
 
   local compaction_code=0 compaction_action touched=0
   compaction_action="$(check_live_action "$live_compaction" "$checks")"

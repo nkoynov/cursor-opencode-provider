@@ -67,8 +67,14 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   assistant had started replying after the tool result. If that turn never
   ended (a Run error, a shutdown, a failed or stopped import), the next turn
   rebuilds from the host history.
-- The summary runs with the session's model variant: the plugin adds the
-  model's and the variant's settings, as OpenCode's own model call would.
+- The plugin resolves the selected model and variant from OpenCode's current
+  catalog and provider settings. This works as the first request after a
+  plugin reload, even when OpenCode has cached the language model.
+- After a plugin reload, turns can keep running on the provider copy the host
+  cached while the compaction hook comes from the new one. The compaction asks
+  the copy that holds the session's Run to save and close it, then imports the
+  hook's messages if that Run still waited on tool results. It fails only while
+  that Run is mid-step, or when the copy predates this hand-off.
 - **History Cursor does not hold** (another model answered, no checkpoint, an
   uncheckpointed request, an unanswered steer, a history rewrite, or a restart
   with unanswered tool calls): the hook's messages are imported into a fresh
@@ -98,10 +104,11 @@ conversation id, and the next turn resumes Cursor's checkpoint.
   `compaction.background: false` to skip them.
 - A summary Cursor reports as failed, or that is empty, model marker tokens
   or under 100 visible characters, is asked for once more.
-- A failed summary fails the compaction (`compaction.failed`) without a 413 or
-  an overflow message, so OpenCode neither shrinks nor retries it. The
-  conversation keeps its checkpoint. The host's error names the cause
-  ("Cursor compaction failed: …").
+- A failed compaction records where it stopped, such as model resolution,
+  the held Run, history import or the summary Run. OpenCode records the failure
+  without shrinking or retrying the request. The session keeps its latest
+  valid checkpoint. With `CURSOR_PROVIDER_DEBUG=1`, the provider trace includes
+  the original error.
 - A Stop cancels a summary in progress; the conversation keeps its checkpoint.
 
 ## Compaction with another provider
@@ -169,7 +176,14 @@ EOF
 cat > "$OPENCODE_CONFIG_DIR/plugins/cursor/index.js" <<EOF
 export { default } from "/absolute/path/to/cursor-opencode-provider/dist/plugin-opencode2.js"
 EOF
+cat > "$OPENCODE_CONFIG_DIR/plugins/cursor/tui.js" <<EOF
+export { default } from "/absolute/path/to/cursor-opencode-provider/dist/tui/index.js"
+EOF
+ln -sf /absolute/path/to/cursor-opencode-provider/dist/gui-experimental.cjs \
+  "$OPENCODE_CONFIG_DIR/plugins/cursor/gui-experimental.cjs"
 ```
+
+`index.js` is the server half (provider, tools, the usage RPC); `tui.js` is the TUI half and `gui-experimental.cjs` the desktop app half that draw [usage limits](#usage-limits). A directory without `exports` in its `package.json` loads them by these file names. If you give it `exports`, map all three: `".": "./index.js"`, `"./tui": "./tui.js"` and `"./gui-experimental": "./gui-experimental.cjs"`. The desktop app evaluates that file's own text and lets it require only the modules the app provides, so link the built bundle rather than re-exporting it. Without a display half the provider works, but that client shows no Cursor usage.
 
 ## Authenticate
 
@@ -236,7 +250,7 @@ export OPENCODE_CONFIG_DIR=~/.config/opencode2
 ```
 
 Example config for the plugin directory created above (with its own
-`package.json` and `index.js`):
+`package.json`, `index.js`, `tui.js` and `gui-experimental.cjs`):
 
 ```json
 {
@@ -267,6 +281,11 @@ opencode2 api provider.list
 - **Rebuild after every change** (`bun run build`). The daemon reads `dist/`, not `src/`.
 - **Plugin reload does not refresh the running AI SDK.** The daemon caches SDKs and language models separately from plugin hooks. A new plugin `copy=#…` header can therefore appear while turns still use earlier code. Fully restart the daemon after rebuilding; for cost-reporting changes, confirm fresh `billing: step=` records on tool and final finishes.
 
+## Progress notes
+
+[Progress notes](../README.md#progress-notes) appear as assistant text in the
+timeline. Hiding reasoning leaves these notes visible.
+
 ## Usage and cost
 
 Tool steps report estimates of streamed output and reasoning; the final step
@@ -277,6 +296,31 @@ Estimates and the one-token display minimum can
 exceed measured output, and output at its catalog rate can raise the minimum
 settlement cost. See [accounting limits](../README.md#known-limitations) and
 the [billing diagnostics](cache-log-runbook.md#3-validate-the-totals-sent-to-opencode).
+
+## Usage limits
+
+The plugin reads the Cursor account's plan usage the way Cursor IDE's usage view does: `DashboardService/GetCurrentPeriodUsage` and `GetPlanInfo` on `apiBaseURL`, with the connection's own token. Recent spend comes from the same service's `GetFilteredUsageEvents`, summed as CodexBar sums Cursor's usage events. The package's `./tui` entry shows it in the TUI:
+
+- **Sidebar** (`Cursor Usage · <plan>`), laid out like CodexBar: a card per lane (Cursor for Auto; Third Party for API models; then Total, or `Weekly` on a weekly plan) with `N% left` and `Resets in 5d 2h`, a bar, the pace (`N% in reserve/deficit · Lasts until reset` or `Runs out in …`) and, on a monthly plan, `≈ N% / day to last until reset`; then CodexBar's cost grid over the last 7 local days, today included: *Cursor-metered* (what the plan deducted, the events' `chargedCents`), *Today* and *Last 7 days Cost* (token cost at API rates), *Last 7 days tokens* and *Requests*. A sum with an event missing its amount shows `—`, and the grid is left out when the events cannot be read in full. Then extra usage against the spend limit (`(team)` for a pooled budget). Click the title to collapse it to `(Cursor 55% · 3P 47% · Total 55%)`, like the MCP section; the choice persists.
+- **Prompt footer**, for a session on a Cursor model: `Cursor 55% · 3P 47% left` (Total only for a plan that reports nothing else; the reset is on each card).
+
+Numbers use the runtime locale, as OpenCode's own counts do. `/cursor-usage` (also in the command palette as *Hide/Show Cursor usage*) turns the display off and on; it is on by default, and the choice is shared live by every running TUI. *Refresh Cursor usage* refetches unless the data is under 30 s old. While the display is off, the TUI makes no calls.
+
+**OpenCode Desktop** loads the `./gui-experimental` entry instead (OpenCode's GUI plugin API is experimental). A session on a Cursor model gets a composer pill with the footer's line, colored when a lane runs low; clicking it opens a popover with the sidebar's content: cards, cost grid and extra usage. *Refresh Cursor usage* is in the command palette. The desktop app's own switch in **Settings › Extensions › Plugins** turns the display off; it is on by default. The desktop app reads plugins from `opencode.json(c)` only, so list the plugin there.
+
+**One fetch for every session.** Sessions, Locations and OpenCode processes share one snapshot per Cursor account under `<host cache>/cursor-usage/` (keyed by a hash of the account, never holding a token). One process fetches at a time under a lease; every other process picks up the new file. As in Cursor IDE, data is fresh for 30 s, refreshed after 5 min while a TUI or desktop window watches, and retried 30 min after a failure. A turn on a Cursor model refreshes it while one watches; nothing refreshes while none does.
+
+**Other clients** call the server plugin's RPC with the definition from `./rpc`:
+
+```ts
+import { cursorUsageRpc } from "cursor-opencode-provider/rpc"
+
+const usage = client.rpc(cursorUsageRpc)
+const state = await usage.get({})            // { snapshot, error?, retryAt? }
+usage.events.on("changed", (event) => event.data)
+```
+
+The npm package exports `./tui` and `./gui-experimental`. A local wrapper directory needs its own `tui.js` and a linked `gui-experimental.cjs` next to `index.js`, mapped in `exports` when its `package.json` has them; see [Config isolation](#config-isolation).
 
 ## Workspace directory
 
@@ -377,7 +421,7 @@ output, or a read of the record that found its process running. The notice
 also says when the provider found the job gone.
 
 OpenCode posts
-[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.4.5/packages/core/src/shell/result.ts#L79-L100)
+[`<background-result kind="shell" …>`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell/result.ts#L79-L100)
 for native background jobs; the provider treats final-state wrappers (all kinds)
 as host notes and filters them for #150 (one report; suppress after AwaitShell
 final or Stop). OpenCode starts a turn for each notice. When every notice of that
@@ -395,16 +439,16 @@ results; distinct command output remains on stdout.
 
 The shell integration follows each host's execution order. OpenCode 1.18.31
 [checks permissions before `shell.env`](https://github.com/anomalyco/opencode/blob/v1.18.31/packages/opencode/src/tool/shell.ts#L599-L637).
-OpenCode 2.0.27 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/shell.ts#L263-L307),
+OpenCode 2.5.1 [runs `create.before` before its permission callback and then spawns the selected executable](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell.ts#L960-L985),
 so the adapter keeps the original command and shell basename intact for
-[the native scanner](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/tool/plugin/shell.ts#L125-L145).
-OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/aisdk.ts#L652-L685).
+[the native scanner](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts#L376-L411).
+OpenCode 2.x's [AI SDK conversion lowers tool errors to ordinary text](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/aisdk.ts#L694-L712).
 The session hooks preserve the native result status in each tool part's provider
 metadata before conversion, so reads, writes, deletes and other tools remain
 failures in continuations and replayed history. The tool after hook retains typed
 permission causes to distinguish configured denials from user rejection;
 successful output that resembles an error is left successful.
-A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.0.27/packages/core/src/permission.ts#L244-L255).
+A [decline without feedback bypasses the tool after hook](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/permission.ts#L363-L369).
 The permission and terminal-failure events release unstarted shell reservations
 immediately; running jobs retain their records. Disposing another project's setup
 keeps pending shell approvals while an event observer remains. A replacement
@@ -495,7 +539,8 @@ including appended `<system-reminder>` or `<system-update>` text parts.
 Only retry identity ignores these notes; Cursor still receives their content.
 Set `CURSOR_ENDLESS_RETRIES=1` or `true` before starting the host (or its daemon)
 to bypass count limits while retaining replay guards, Stop, final errors, the
-two-resume cutoff and the 180 s consecutive semantic-stall retry window.
+two-resume cutoff and the 180 s consecutive semantic-stall retry window. A step
+the host receives ends that window; the next stall starts a new one.
 See [retry limits](../README.md#retry-limits) for classification and SDK options.
 
 ## Mid-turn steers and Stop
@@ -646,6 +691,9 @@ Then `/connect` → **Cursor** if credentials are missing. Filter the picker by 
 |---------|-------------|
 | No Cursor models in the picker | `/connect` → **Cursor** (or shared `auth.json`). Dedicated `OPENCODE_CONFIG_DIR`. Plugin is a **directory** re-exporting `plugin/opencode2`, not a bare `.js`. Filter by provider **Cursor** (`time.released` is `0`). Remove leftover `providers.cursor` (see [Safe transition](#safe-transition)). |
 | Local daemon publishes the npm package | `opencode2 api provider.list` shows `"package": "aisdk:cursor-opencode-provider@<version>"` for `cursor`. Rebuild (`bun run build`) so `dist/index.js` exists, load the plugin from that build rather than a copy under `node_modules`, unset `CURSOR_OPENCODE2_USE_LOCAL_DIST`, and restart the daemon. To name the entry yourself, set `CURSOR_OPENCODE2_DEV_ENTRY` before start; see [From a local clone](#from-a-local-clone). |
+| No *Cursor Usage* sidebar section or footer | **No `/cursor-usage` command in the palette:** the TUI half did not load. A local wrapper needs `tui.js`, or a `"./tui"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); restart OpenCode after adding it. **The command is there:** check that it reads *Hide Cursor usage*; *Show Cursor usage* means the display is off. The footer shows only in a session on a Cursor model, and so does the section until a first snapshot exists. **Still nothing:** the TUI waits for the server plugin's `cursor.usage` RPC, retrying up to every 30 s, so the server half (`index.js`) must load too. With `CURSOR_PROVIDER_DEBUG=1`, a host that refuses the RPC logs `opencode2 usage: rpc registration failed`. `Usage unavailable: …` in the section is the fetch's error; every process retries it 30 min later. |
+| No Cursor usage pill in OpenCode Desktop | The pill shows only on a session whose composer uses a Cursor model, once the server answered. Check that the plugin is listed in `opencode.json(c)` (the desktop app ignores `cli.json`) and that **Settings › Extensions › Plugins** lists it as loaded and switched on. A local wrapper needs the linked `gui-experimental.cjs`, or a `"./gui-experimental"` export when its `package.json` has `exports` ([Config isolation](#config-isolation)); rebuilding the clone (`bun run build`) reloads it. |
+| Usage cards but no cost grid | The grid needs every usage event of the last 7 days. A page that fails, a count that changes while paging, or a malformed event drops the grid until the next refresh; the cards stay. |
 | The model cannot find an MCP tool and searches files for it instead | The server set `"codemode": true`, so its tools stay inside `execute`. Remove that field to put them on the direct catalog; see [MCP tools](#mcp-tools). |
 | A prompt immediately after startup does not see MCP tools | Expected. OpenCode connects MCP servers asynchronously and does not block startup on a slow server. The next turn in the same session includes tools that have connected. Do not treat this as a catalog bug or delay startup to wait for MCP. |
 | Picker / auth broke after an upgrade | You are likely still on the next-era `ctx.catalog` build or the dump-era plugin. Follow [Safe transition](#safe-transition) and restart. |

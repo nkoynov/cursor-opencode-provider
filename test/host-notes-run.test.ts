@@ -42,11 +42,11 @@ import {
   setConversationPersistenceHookForTests,
 } from "../src/protocol/conversation-persistence.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
-import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
+import { MAX_FROZEN_REQUEST_CONTEXTS, resetFrozenRequestContextsForTests, setFrozenRequestContext } from "../src/context/frozen.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import {
-  beginShellKillCall, encodeShellCompletions, endShellKillCall, listShellCompletionsForTests, markShellCompletionSeen, restoreShellCompletions,
-  setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
+  beginShellKillCall, encodeShellCompletions, endShellKillCall, listShellCompletionsForTests, markShellCompletionSeen,
+  restoreShellCompletions, setShellCompletionIdleDeliver, trackNativeShellNotice, watchManagedShell,
 } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
@@ -216,6 +216,7 @@ function finishClassicShell(root: string, sessionKey: string, shellId: number, o
 function restartProcess(): void {
   sessionManager.dispose()
   resetTurnStateForTests()
+  resetNativeShellViews()
   resetTurnProvenanceForTests()
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
@@ -1232,6 +1233,101 @@ describe("host notes through a full provider Run", () => {
     }
   }, 30_000)
 
+  it.each(["an upload abort without a host Stop", "a failed write and a failed rebuild", "a failed write and a successful rebuild"])("sends a step's background notice on the next message after %s", async (failure) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-undelivered-step-notice-"))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const realDeliver = sessionManager.deliverClaim.bind(sessionManager)
+    const deliver = spyOn(sessionManager, "deliverClaim")
+    try {
+      const sessionKey = "ses_undelivered_step_notice"
+      let failToken = false
+      const model = createCursor({
+        name: "cursor", agentBaseURL: ORIGIN, cacheDir: root,
+        getAccessToken: async () => { if (failToken) throw new Error("token refresh failed"); return "example-token" },
+      }).languageModel("composer-2.5")
+      const tools: LanguageModelV3CallOptions["tools"] = [{
+        type: "function", name: "shell", description: "Run a native shell command",
+        inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      }]
+      // Each Run gets its own checkpoint, as on Cursor, so a delivered note counts as checkpointed.
+      let checkpoints = 0
+      const endRun = (run: FakeRun, text: string) => {
+        run.send({ interaction_update: { text_delta: { text } } })
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, ++checkpoints]) })
+        run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
+      }
+      onRun = (run, message) => {
+        if (message.exec_client_message) {
+          run.send({ interaction_update: { tool_call_completed: { call_id: "call-make" } } })
+          endRun(run, "Built.")
+          return
+        }
+        if (!message.run_request) return
+        if (runs.length !== 2) { endRun(run, "Ready."); return }
+        const struct = readAllFields(encodeJsonAsValue({ command: "make" })).find((field) => field.fn === 5)!.bytes!
+        run.send({ exec_server_message: { id: 1, mcp_args: { name: "opencode-shell", tool_call_id: "call-make", args: readAllFields(struct).map((field) => field.bytes!) } } })
+      }
+      const text = (value: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text: value }] })
+      await collect(model, [text("Hello.")], sessionKey, tools)
+      const prompt: Prompt = [text("Hello."), { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text("Build it.")]
+      const call = (await collect(model, prompt, sessionKey, tools)).find((part) => part.type === "tool-call")
+      if (call?.type !== "tool-call") throw new Error("Expected a shell call")
+      trackNativeShellNotice({ sessionKey, shellId: 9, command: "serve", hostShellId: "sh_bg9" })
+      const notice = '<background-result kind="shell" id="sh_bg9" state="completed" command="serve">\nBG-OUTPUT-9999\n</background-result>'
+      const step: Prompt = [
+        ...prompt,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "shell", input: JSON.parse(call.input) }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "shell", output: { type: "text", value: "built" } }] },
+        text(notice),
+      ]
+      const controller = new AbortController()
+      if (failure === "an upload abort without a host Stop") {
+        deliver.mockImplementationOnce(async (claim, frames, before, options) => {
+          controller.abort()
+          return realDeliver(claim, frames, before, options)
+        })
+      } else {
+        deliver.mockImplementationOnce(async (claim, frames, before, options) => {
+          const write = spyOn(claim.session.stream, "write").mockImplementationOnce(() => {
+            failToken = failure === "a failed write and a failed rebuild"
+            throw new Error("Result upload failed")
+          })
+          try {
+            return await realDeliver(claim, frames, before, options)
+          } finally {
+            write.mockRestore()
+          }
+        })
+      }
+      const stepFailure = await (async () => {
+        const { stream } = await openStream(model, step, sessionKey, controller.signal, tools)
+        const reader = stream.getReader()
+        while (!(await reader.read()).done) { /* drain */ }
+      })().then(() => undefined, (error: unknown) => error)
+      if (failure === "a failed write and a successful rebuild") {
+        expect(stepFailure).toBeUndefined()
+        expect(runs).toHaveLength(3)
+        expect(seedText(runs[2]!.received[0]!.run_request.action.user_message_action)).toContain("BG-OUTPUT-9999")
+        await collect(model, [...step, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text(notice), text("next")], sessionKey, tools)
+        expect(runs[3]!.received[0]!.run_request.action.user_message_action.user_message.text).not.toContain("BG-OUTPUT-9999")
+        return
+      }
+      expect(stepFailure).toBeInstanceOf(Error)
+      failToken = false
+
+      const next: Prompt = [...step, text("continue")]
+      await collect(model, next, sessionKey, tools)
+      await collect(model, [...next, { role: "assistant", content: [{ type: "text", text: "Ready." }] }, text("next")], sessionKey, tools)
+      const sent = runs.map((run) => JSON.stringify(run.received)).join("\n")
+      expect(sent.split("BG-OUTPUT-9999")).toHaveLength(2)
+      expect(listShellCompletionsForTests(sessionKey)).toMatchObject([{ hostShellId: "sh_bg9", phase: "reported" }])
+    } finally {
+      deliver.mockRestore()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   it("continues four pending background launches with completion notices without launching them again", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-background-notes-"))
     cacheHttp2SessionForTests(ORIGIN, client)
@@ -1314,12 +1410,12 @@ describe("host notes through a full provider Run", () => {
         run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
         endTurn(run, "Ready.")
       }
-      const initial = [user("Start the server.")]
       const hostShellId = "sh_wake"
       const view = registerNativeBackgroundedShell({
         sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
       })!
       trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      const initial = [user("Start the server.")]
       expect(textOf(await collect(model, initial, sessionKey))).toBe("Ready.")
       if (settle === "killed") beginShellKillCall("cursor_kill_1", sessionKey, "kill 4242")
       recordNativeShellExit(hostShellId, "exited", settle === "killed" ? undefined : 0)
@@ -1341,7 +1437,11 @@ describe("host notes through a full provider Run", () => {
       expect(runs).toHaveLength(opensRun ? 2 : 1)
       await settleRunSavesForTests()
       // Holding a notice back has to survive a restart without another turn.
-      if (settle === "killed") restartProcess()
+      if (settle === "killed") {
+        restartProcess()
+        expect(textOf(await collect(model, wake, sessionKey))).toBe("")
+        expect(runs).toHaveLength(1)
+      }
 
       // OpenCode 2 leaves an empty assistant message out of the next request.
       await collect(model, [...wake, ...(opensRun ? [assistant("Ready.")] : []), user("Thanks.")], sessionKey)
@@ -1579,6 +1679,7 @@ describe("host notes through a full provider Run", () => {
       const initial = [user("Read probe.txt.")]
       const call = (await collect(model, initial, sessionKey)).find(part => part.type === "tool-call")
       if (call?.type !== "tool-call") throw new Error("Expected read")
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "echo READY", hostShellId: "sh_settled" })
       const step: Prompt = [...initial,
         { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: JSON.parse(call.input) }] },
         { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "read", output: { type: "text", value: "alpha" } }] },
@@ -1651,7 +1752,13 @@ describe("host notes through a full provider Run", () => {
       expect(original.filter(message => message.conversation_action?.inject_context_action)
         .map(message => message.conversation_action.inject_context_action.user_context.user_message.text)).toEqual([instructions])
       await settleRunSavesForTests()
-      if (!failsSave) restartProcess()
+      if (!failsSave) {
+        restartProcess()
+        const wake = [...step, assistant(anotherCopy ? "Neweranswer." : "Read complete."), user(delayed)]
+        expect(textOf(await collect(model, wake, sessionKey))).toBe("")
+        expect(runs).toHaveLength(1)
+        expect(textOf(await collect(model, replay, sessionKey))).toBe(notice)
+      }
 
       const followup: Prompt = [
         ...replay, assistant(keepsNotice ? notice : "Read complete."), user("What happened?"),
@@ -1939,6 +2046,90 @@ describe("host notes through a full provider Run", () => {
       expect(decodePersistedHostNotes(saved?.hostNote)).toEqual([note])
       expect(decodePersistedHostNotes(saved?.runHostNote)).toEqual([])
     } finally {
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it.each([
+    { evicted: false, failedSave: false },
+    { evicted: true, failedSave: false },
+    { evicted: true, failedSave: true },
+  ])("keeps background shell watches across a failed reset (evicted base: $evicted, failed prior save: $failedSave)", async ({ evicted, failedSave }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-reset-shell-watches-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_reset_shell_watches"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root })
+        .languageModel("claude-sonnet-4-5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const assistant = (text: string): Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x11]) })
+        endTurn(run, "Started.")
+      }
+      const hostShellId = "sh_reset_watch"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+      markShellCompletionSeen(sessionKey, view.shellId)
+      const initial = [user("Start the server.")]
+      if (failedSave) {
+        setConversationPersistenceHookForTests((stage) => {
+          if (stage === "before-write") throw new Error("Initial snapshot write failed")
+        })
+      }
+      expect(textOf(await collect(model, initial, sessionKey))).toBe("Started.")
+      await settleRunSavesForTests()
+      setConversationPersistenceHookForTests()
+      expect(Boolean(await getPersistedConversation(root, sessionKey))).toBe(!failedSave)
+
+      if (evicted) {
+        for (let index = 0; index < MAX_FROZEN_REQUEST_CONTEXTS; index++) {
+          setFrozenRequestContext(`other-conversation-${index}`, {})
+        }
+      }
+
+      // Foreign assistant history forces a conversation reset; the measured gpt-5.4-mini
+      // seed is oversized so the turn fails with 413 before its Run opens.
+      const rebuilt = [
+        { role: "system", content: "Additional context. ".repeat(12_000) } as Prompt[number],
+        ...initial,
+        assistant("Reply from another model"),
+        user("Next"),
+      ]
+      const failed = await collect(model, rebuilt, sessionKey, undefined, {
+        cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" },
+      }).then(() => undefined, (error: unknown) => error)
+      expect(APICallError.isInstance(failed) && failed.statusCode).toBe(413)
+      expect(failed).toMatchObject({ message: expect.stringMatching(/^prompt is too long/i) })
+      expect(runs).toHaveLength(1)
+      await settleRunSavesForTests()
+      // The reset kept field 24 even though there were no steers or waiting notes.
+      const saved = await getPersistedConversation(root, sessionKey)
+      expect(saved?.conversationId).not.toBe(runs[0]!.received[0]!.run_request.conversation_id)
+      expect(saved?.checkpoint).toBeUndefined()
+      expect(JSON.parse(saved?.shellCompletions ?? "{}").watches).toMatchObject([
+        { shellId: view.shellId, hostShellId, phase: "reported", quiet: true },
+      ])
+
+      restartProcess()
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nDone.\n</background-result>`
+      const next = [...initial, assistant("Reply from another model"), user(notice), user("Next")]
+      expect(textOf(await collect(model, next, sessionKey))).toBe("Started.")
+      expect(JSON.parse(encodeShellCompletions(sessionKey)!).watches).toMatchObject([
+        { shellId: view.shellId, hostShellId, phase: "reported", quiet: true },
+      ])
+      const request = runs[1]!.received[0]!.run_request
+      expect(request.conversation_id).not.toBe(runs[0]!.received[0]!.run_request.conversation_id)
+      expect(seedText(request.action.user_message_action)).toContain("Reply from another model")
+      expect(seedText(request.action.user_message_action)).not.toContain(notice)
+    } finally {
+      setConversationPersistenceHookForTests()
+      resetNativeShellViews()
       sessionManager.dispose()
       await settleRunSavesForTests()
       fs.rmSync(root, { recursive: true, force: true })

@@ -937,13 +937,17 @@ while pending:
   done <<< "$listing"
 }
 
-# macOS's own python3 launches an interpreter outside the system directories.
-isolate_darwin_python_file() {
+# Resolve developer tool launchers before entering Seatbelt. The shims
+# need Xcode libraries outside the profile. Allow only the selected file.
+isolate_darwin_launched_file() {
   case "$1" in
-    python|python3|python3.*) ;;
+    python|python3|python3.*)
+      "$1" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null ;;
+    git)
+      [[ "$(command -v git)" == /usr/bin/git ]] || return 1
+      xcrun --find git 2>/dev/null ;;
     *) return 1 ;;
   esac
-  "$1" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null
 }
 
 # Seatbelt refuses setuid ps. This stand-in prints arguments, never the
@@ -960,7 +964,7 @@ isolate_darwin_install_ps() {
   {
     printf '#!%s\n' "$py"
     cat << 'EOF'
-import ctypes, struct, sys
+import ctypes, struct, sys, time
 
 lib = libc = ctypes.CDLL(None, use_errno=True)
 PROC_ALL_PIDS = 1
@@ -1003,6 +1007,16 @@ def info(pid):
     data = raw.raw
     pid_v, ppid = struct.unpack_from("<II", data, 12)
     pgid = struct.unpack_from("<I", data, 100)[0]
+    # proc_bsdinfo ends in pbi_start_tvsec and pbi_start_tvusec.
+    started, micros = struct.unpack_from("<QQ", data, INFO_SIZE - 16)
+    minutes, seconds = divmod(max(0, int(time.time() - started - micros / 1_000_000)), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    elapsed = f"{minutes:02}:{seconds:02}"
+    if days or hours:
+        elapsed = f"{hours:02}:{elapsed}"
+    if days:
+        elapsed = f"{days}-{elapsed}"
     status = struct.unpack_from("<I", data, 4)[0]
     comm = data[48:64].split(b"\0", 1)[0].decode("utf-8", "replace")
     command = arguments(pid_v)
@@ -1018,6 +1032,7 @@ def info(pid):
         "pid": pid_v,
         "ppid": ppid,
         "pgid": pgid,
+        "etime": elapsed if started else "",
         "stat": stat,
         "command": command,
         "args": command,
@@ -1183,7 +1198,7 @@ isolate_darwin_prepare() {
     name="$(isolate_at tools "$i")"
     i=$((i + 1))
     isolate_darwin_allow_python_runtime "$name" || return 2
-    real="$(isolate_tool_file "$name" || isolate_darwin_python_file "$name" || true)"
+    real="$(isolate_tool_file "$name" || isolate_darwin_launched_file "$name" || true)"
     [[ -n "$real" ]] || continue
     ln -sfn "$real" "$darwin_tools/$name"
     isolate_darwin_allow_file "$real" || return 2
@@ -1290,6 +1305,7 @@ isolate_darwin() {
     "CURSOR_ISOLATE_SANDBOX=1"
     # Git's system config can be outside the readable trees.
     "GIT_CONFIG_NOSYSTEM=1"
+    "GIT_ATTR_NOSYSTEM=1"
     "GIT_TEMPLATE_DIR=${darwin_tmp}/git-templates"
   )
   n="$(isolate_count env_names)"

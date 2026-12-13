@@ -164,11 +164,80 @@ under the boundary temp). Passing unit tests never sets the trust variables. A
 failed check never receives the key. The PR's own `scripts/live-test.sh` is not
 executed.
 
+For narration changes, add `--live-narration` with the same trust variables.
+On a trusted local build, run
+`OPENCODE_LIVE_MODEL=cursor/default bash scripts/live-test.sh --narration`.
+Repeat with the affected model and a different model family. Each host gets a
+fresh sample file and permission to read only that file. The model must select
+it, give a specific progress update, read it once and return the random value.
+The review wrapper observes the original completion field and the grader
+checks the order of the host's JSON events. It reports categories without
+printing the note or answer.
+
+| `NARRATION_EVAL` | Evidence |
+|---|---|
+| `marked` | A thinking block with a positive marker became the visible note. |
+| `fallback` | An unmarked thinking block became the visible note. |
+| `text-control` | Cursor sent ordinary text. The display worked but promotion was untested. |
+| `inconclusive` | The host output matched but the source was missing or ambiguous. |
+| `failed` | Check model compliance, read status, event order and wire evidence before attributing a defect. |
+
+Use the independent bytes in `test/narration.test.ts` to challenge the negative
+and missing flags even when a live model produces only text controls.
+
+After the read-only control, `--live-narration` fetches the PR head again.
+If it still matches the trusted commit, the harness runs
+`scripts/live-question.py` in a fresh sandbox. Locally, run
+`python3 scripts/live-question.py` on a trusted build. Each run copies
+`eval/narration/loader.py` and `settings.json` into a fresh workspace, starts
+its own `opencode serve` with its own config, and sends the same prompt:
+look at the loader, then ask before changing anything. The host allows only
+read, glob, grep, list, question and edit. The script answers the first
+option of every question through the host's own API (`/question` on 1.x,
+session forms on 2.x) and waits for the turn to end.
+
+The grader reads the transcript while the question is pending and again
+after the turn ends. At both points it checks that the expected plugin
+initialized exactly once. Both views must show the same explanation in one
+visible text part before the question, without repeats. A note added after the
+reply fails as `not-visible-before-answer`. The host must record the chosen
+answers, and the explanation must never appear in reasoning.
+The model must not edit before the answer, nor in the same step as the
+question, and must edit `loader.py` after it. Whether the edit matches the
+chosen option is not checked. Reasoning parts count as hidden. The wire
+observer records the marker, a short hash and the length of each thinking
+block and text run, plus the question, which comes from Cursor's AskQuestion
+(`ask`) or a direct call to the host's question tool (`tool`). The observer
+reads the marker from the original bytes, so it also works on a build whose
+schema predates the field. The grader matches the normalized text by hash
+and length. Duplicate or malformed markers make the result inconclusive.
+A marked block found anywhere in a reasoning part, or a block marked
+`narration: false` found in visible text, fails the run, also when the host
+joined it to the blocks around it. Blocks shorter than 24 characters are
+left out of that search, since they can occur in other text by chance.
+
+Defaults: `cursor/claude-opus-5-5` with variant `High`, one run per major.
+Set `OPENCODE_LIVE_MODEL` (with `OPENCODE_LIVE_VARIANT`, if needed),
+`NARRATION_QUESTION_RUNS` and, for a local run, `NARRATION_QUESTION_OUT`: a
+new or empty directory that keeps each run's transcript, wire record and
+edited file, failed runs included. The isolated check does not keep them.
+Each run prints `NARRATION_QUESTION_RUN` with its result and the host and
+wire order, and each major prints a count per result.
+
+| Result | Evidence |
+|---|---|
+| `marked` | The visible explanation came from a thinking block with `narration: true`. Only this counts as live marker coverage. |
+| `fallback` | It came from an unmarked thinking block. |
+| `text-control` | Cursor sent it as ordinary text. Promotion was untested. |
+| `inconclusive` | The visible text matched no single wire block, or the wire record was unreadable. |
+| `failed` | The reason says what failed. `hidden-marked` means a marked block was kept as reasoning. `no-explanation` can also be the model asking without explaining, and `question-failed` the host rejecting its question call. |
+
 Use `--live-compaction` with the same trust variables to exercise changes to
 compaction. The harness checks the PR diff before forwarding the key. The
 boundary mounts this checkout's `src` and `node_modules` beside `scripts`
-so the context helper loads this checkout's catalog; it does not import the
-archived subject's TypeScript. The
+so the context helper loads this checkout's catalog. On macOS, the harness
+stages these three directories under a private parent so Bun can resolve
+dependencies without access to the rest of the checkout. The
 local equivalent, `scripts/live-compaction.sh`, plants facts, forces two
 summaries and checks that the original conversation answers the recall prompt.
 `scripts/compaction-eval.sh` additionally scores the stored summary and the
