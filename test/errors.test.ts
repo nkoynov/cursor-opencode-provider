@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { APICallError } from "@ai-sdk/provider"
 import {
   CursorAuthError,
+  CursorLateFailureError,
   CursorProtocolError,
   CursorRetryExhaustedError,
   CursorServerError,
@@ -222,6 +223,11 @@ describe("Cursor provider errors", () => {
     expect(stopped.map(failure => [failure.cursorError, (hostFacingError(failure) as APICallError).statusCode]))
       .toEqual(stopped.map(() => [41, 400]))
     expect(hostRetryError(highLoad).cursorError).toBe(41)
+
+    // PROVIDER_ERROR, slow pool and High Load failing a long step twice.
+    const late = [57, 63, 41].map(error => new CursorLateFailureError(exhausted(error, false), 200_000))
+    expect(late.map(failure => [failure.cursorError, (hostFacingError(failure) as APICallError).statusCode]))
+      .toEqual([[57, 400], [63, 400], [41, 400]])
 
     // Usage, rate, plan and pricing limits, and a reason Cursor left unnamed or
     // gave only as text, still read as a limit.

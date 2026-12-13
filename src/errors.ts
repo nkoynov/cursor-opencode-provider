@@ -736,6 +736,7 @@ export class CursorLateFailureError extends CursorProviderError {
         grpcStatus: cause.grpcStatus,
         rstCode: cause.rstCode,
         code: cause.code,
+        cursorError: cause.cursorError,
         retryAfterMs: cause.retryAfterMs,
         cause,
       },
