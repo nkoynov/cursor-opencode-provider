@@ -18,6 +18,7 @@ import {
 import { withAbortDeadline } from "../deadline.js"
 import { processShared } from "../process-shared.js"
 import http2 from "node:http2"
+import { setTimeout as delay } from "node:timers/promises"
 import type { Duplex } from "node:stream"
 import type { TLSSocket } from "node:tls"
 import { openProxiedTlsSocket, proxyEndpoint, resolveHttpsProxyUrl } from "./https-proxy.js"
@@ -77,6 +78,7 @@ async function withUnaryAttempts<T>(
   timeoutMs: number,
   timeoutCode: string,
   run: (signal: AbortSignal) => Promise<T>,
+  cancel?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -90,9 +92,10 @@ async function withUnaryAttempts<T>(
         run,
       )
     } catch (error) {
-      if (attempt >= UNARY_ATTEMPTS || !(error instanceof CursorTransportError) || !error.transient) throw error
+      if (attempt >= UNARY_ATTEMPTS || cancel?.aborted || !(error instanceof CursorTransportError) || !error.transient) throw error
       trace(`${operation}: attempt ${attempt} failed (${errorMessage(error)}); retrying in ${UNARY_RETRY_DELAY_MS}ms`)
-      await new Promise((resolve) => setTimeout(resolve, UNARY_RETRY_DELAY_MS))
+      await delay(UNARY_RETRY_DELAY_MS, undefined, { signal: cancel }).catch(() => undefined)
+      if (cancel?.aborted) throw error
     }
   }
 }
@@ -151,6 +154,13 @@ async function unaryJson(
   return withUnaryAttempts(operation, timeoutMs, timeoutCode, async (deadline) => {
     const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline
     const headers = buildBaseHeaders(token, clientVersion, options.headers)
+    const networkFailure = (cause: unknown) => new CursorTransportError(`${operation} network request failed`, {
+      // A caller that cancelled wants no second attempt.
+      transient: !options.signal?.aborted,
+      replaySafe: true,
+      code: errorCode(cause),
+      cause,
+    })
     let res: Response
     try {
       res = await fetch(url, {
@@ -164,13 +174,7 @@ async function unaryJson(
         signal,
       })
     } catch (cause) {
-      throw new CursorTransportError(`${operation} network request failed`, {
-        // A caller that cancelled wants no second attempt.
-        transient: !options.signal?.aborted,
-        replaySafe: true,
-        code: errorCode(cause),
-        cause,
-      })
+      throw networkFailure(cause)
     }
 
     if (!res.ok) {
@@ -180,10 +184,10 @@ async function unaryJson(
     try {
       return (await res.json()) as Record<string, unknown>
     } catch (cause) {
-      if (options.signal?.aborted) throw cause
+      if (options.signal?.aborted) throw networkFailure(cause)
       throw unaryBodyError(operation, cause)
     }
-  })
+  }, options.signal)
 }
 
 export async function unaryAvailableModels(

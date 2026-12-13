@@ -580,6 +580,41 @@ describe("DashboardService fetch", () => {
     expect((error as Error).message).toBe("GetPlanInfo network request failed")
   })
 
+  it("makes no second attempt once its caller aborts during the retry wait", async () => {
+    const caller = new AbortController()
+    let attempts = 0
+    const started = Date.now()
+    const error = await withFetch((url) => {
+      if (!url.endsWith("/GetPlanInfo")) return new Response("", { status: 404 })
+      attempts++
+      setTimeout(() => caller.abort(), 50)
+      throw Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" })
+    }, () => unaryDashboard("GetPlanInfo", "token-a", { apiBaseURL: BASE, signal: caller.signal })
+      .then(() => undefined, (cause: unknown) => cause))
+    expect(attempts).toBe(1)
+    expect(Date.now() - started).toBeLessThan(400)
+    expect((error as Error).message).toBe("GetPlanInfo network request failed")
+  })
+
+  it("reports a caller abort while reading the answer as a cancelled request", async () => {
+    const caller = new AbortController()
+    const error = await withFetch((url, init) => {
+      if (!url.endsWith("/GetPlanInfo")) return new Response("", { status: 404 })
+      // Like fetch: the body read fails once the request's signal aborts.
+      const body = new ReadableStream({
+        start(stream) {
+          init.signal!.addEventListener("abort", () => stream.error(init.signal!.reason), { once: true })
+        },
+      })
+      setTimeout(() => caller.abort(), 20)
+      return new Response(body, { status: 200 })
+    }, () => unaryDashboard("GetPlanInfo", "token-a", {
+      apiBaseURL: BASE,
+      signal: caller.signal,
+    }).then(() => undefined, (cause: unknown) => cause))
+    expect(error).toMatchObject({ message: "GetPlanInfo network request failed", transient: false })
+  })
+
   it("classifies malformed JSON as a protocol error", async () => {
     const error = await withFetch(
       () => new Response("not json", { status: 200 }),
