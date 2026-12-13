@@ -3011,6 +3011,10 @@ onCopyStateReplaced((sessionKey) => {
   promptIdentityBySession.delete(sessionKey)
   toolCatalogBySession.delete(sessionKey)
   mirroredTodosBySession.delete(sessionKey)
+  // The new state already holds the notes of a Run closed by a hand-off (`persistRunInProgress`).
+  const injections = hostNoteInjectionsBySession.get(sessionKey)
+  for (const [injectionId, entry] of injections ?? []) if (entry.session.closed) injections!.delete(injectionId)
+  if (injections?.size === 0) hostNoteInjectionsBySession.delete(sessionKey)
 })
 
 async function saveSettledToolReplay(
