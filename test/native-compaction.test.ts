@@ -3076,7 +3076,7 @@ describe("compaction when the checkpoint is missing host history", () => {
     const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nIDLE-COMPACTION-MARKER\n</background-result>`
     const history = [start, assistant("Cursor answer"), user(notice)]
     if (failsFirst) {
-      // Fork: under `expect().rejects` Bun never delivers the summary Run's ping reply here.
+      // Fork: Bun's `expect().rejects` stalls the test server's replies while the first turn's snapshot save is in flight.
       expect(await compaction(history, hook).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
       expect((await getPersistedConversation(root, SESSION))?.hostNote).toBeUndefined()
     }
