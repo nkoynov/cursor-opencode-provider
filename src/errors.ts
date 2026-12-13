@@ -224,9 +224,12 @@ const CURSOR_ERROR_PROVIDER_ERROR = 57
 export type CursorFailureKind = "auth" | "usage-limit" | "rate-limit" | "capacity" | "provider" | "content-refusal"
 
 // Fork: where `statusForConnectCode` misreads a kind. OpenCode 2 reads 401/403 as provider.auth,
-// and a capacity refusal without details is no limit of the user's.
+// a limit sent with another code would read as that code, and a capacity refusal without details is no
+// limit of the user's.
 const FORK_STATUS_BY_KIND: Partial<Record<CursorFailureKind, number>> = {
   auth: 401,
+  "usage-limit": 429,
+  "rate-limit": 429,
   capacity: NON_RETRYABLE_SERVER_STATUS,
 }
 

@@ -270,6 +270,9 @@ describe("Cursor provider errors", () => {
     expect(denied).toBeInstanceOf(CursorServerError)
     expect(denied).toMatchObject({ code: "permission_denied", retryable: false, transient: false })
     expect(hostFacingError(denied)).toMatchObject({ statusCode: 403, isRetryable: false })
+    // A usage or rate limit reads as a limit, not as auth, whatever Connect code carries it.
+    expect([10, 51].map(error => (hostFacingError(errorFor("permission_denied", error)) as APICallError).statusCode))
+      .toEqual([429, 429])
 
     const final = hostFacingError(errorFor("unknown", 29)) as APICallError
     expect(final).toMatchObject({ statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
