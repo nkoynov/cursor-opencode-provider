@@ -319,6 +319,34 @@ describe("replay frame analysis", () => {
     expect(analyzeReplayFrame(kvFrame(id, getBlob, unknown), { kv }).barrier).toBe("unknown-or-malformed-frame")
     expect(analyzeReplayFrame(kvFrame(id, getBlob, span, span), { kv }).barrier).toBe("unknown-or-malformed-frame")
   })
+
+  const execControl = (bytes: number[]) => {
+    const payload = Uint8Array.from(bytes)
+    let decoded: Record<string, unknown> | undefined
+    try {
+      decoded = decodeMessage<Record<string, any>>("AgentServerMessage", payload).exec_server_control_message
+    } catch {}
+    return analyzeReplayFrame(payload, { execControl: decoded ?? {} })
+  }
+  const abort = (body: number[]) => lengthDelimited(5, Uint8Array.from(lengthDelimited(1, Uint8Array.from(body))))
+
+  it("treats an exec abort alone as a control frame", () => {
+    const captured = [0x2a, 0x04, 0x0a, 0x02, 0x08, 0x09]
+    expect(describeFrameLayout(Uint8Array.from(captured))).toBe("5:2{1:2{1:0}}")
+    expect(execControl(captured)).toEqual({ barrier: undefined })
+    expect(execControl(abort([...varint(1 << 3), ...varint(300)]))).toEqual({ barrier: undefined })
+  })
+
+  it("keeps the barrier for any other exec control shape", () => {
+    for (const bytes of [
+      abort([]),
+      abort([...varint(1 << 3), 9, ...varint(2 << 3), 1]),
+      abort([...varint(1 << 3), 9, ...varint(1 << 3), 10]),
+      abort(lengthDelimited(1, Uint8Array.of(9))),
+      lengthDelimited(5, Uint8Array.from(lengthDelimited(2, Uint8Array.of(0x08, 9)))),
+      [...abort([...varint(1 << 3), 9]), ...lengthDelimited(1, Uint8Array.from(lengthDelimited(1, Uint8Array.of(0x0a, 0))))],
+    ]) expect(execControl(bytes).barrier).toBe("unknown-or-malformed-frame")
+  })
 })
 
 function updateFrame(field: number, body: number[]): Uint8Array {

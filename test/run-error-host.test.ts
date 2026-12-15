@@ -1243,6 +1243,69 @@ describe("checkpoint eligibility across host results", () => {
     }, 30_000)
   }
 
+  for (const abort of [false, true]) {
+    it(`rebuilds from history a Run cut right after a result${abort ? " and Cursor's abort of the answered exec" : ""}`, async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-answered-abort-"))
+      const requests: Array<{ conversation_id: string; action: { resume_action?: unknown; user_message_action?: { user_message: { text: string } } } }> = []
+      scripted = (stream, message) => {
+        const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+        if (message.run_request) {
+          requests.push(message.run_request as typeof requests[number])
+          if (requests.length === 1) {
+            send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+            send({ exec_server_message: { id: 1, shell_stream_args: { command: "echo first", tool_call_id: "first" } } })
+          } else {
+            send({ interaction_update: { text_delta: { text: "All done." } } })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          }
+          return
+        }
+        const reply = message.exec_client_message as { id: number; shell_stream?: { exit?: unknown } } | undefined
+        if (!reply?.shell_stream?.exit) return
+        // Since 2026-12-14 Cursor withdraws an exec it already has the result of, in the middle of the Run.
+        if (abort) send({ exec_server_control_message: { abort: { id: reply.id } } })
+        stream.end()
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      try {
+        const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN,
+          workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+        const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Run the command" }] }]
+        const options = { prompt, headers: { "x-opencode-session-id": `ses_answered_abort_${abort}` },
+          tools: [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }] }
+        const read = async () => {
+          const parts: LanguageModelV3StreamPart[] = []
+          const { stream } = await model.doStream(options)
+          const reader = stream.getReader()
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            parts.push(value)
+          }
+          return parts
+        }
+        const call = (await read()).find(part => part.type === "tool-call")
+        if (!call || call.type !== "tool-call") throw new Error("Expected a host command")
+        prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] })
+        prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: "first completed" } }] })
+
+        const outcome = await read().then(parts => parts, (error: Error) => error)
+        if (outcome instanceof Error) throw outcome
+        expect(outcome.filter(part => part.type === "text-delta").map(part => part.delta).join("")).toBe("All done.")
+        expect(requests).toHaveLength(2)
+        expect(requests[1]!.action.resume_action).toBeUndefined()
+        expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
+        expect(seedText(requests[1]!.action.user_message_action).match(/first completed/g)).toHaveLength(1)
+      } finally {
+        sessionManager.dispose()
+        await settleRunSavesForTests()
+        setHostCacheDirOverride(undefined)
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    }, 30_000)
+  }
+
   it("reports a foreign-history rebase over a measured route's context as an overflow, and sends it whole elsewhere", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-rebase-overflow-"))
     let requests = 0
@@ -1444,7 +1507,7 @@ describe("host calls still running when the Run dies", () => {
       | "kv-final" | "none", key: string,
     before?: "unknown-frame" | "cursor-run-call" | "catalog-lookup" | "catalog-started" | "provider-exec" | "terminal-poll"
       | "refusal" | "missing-read" | "soft-denied" | "handshake-without-write",
-    queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "checkpoint"
+    queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "host-exec-abort" | "checkpoint"
       | "catalog-lookup" | "catalog-started" | "catalog-invalid" | "own-completion") => {
     const requests: RunRequest[] = []
     let firstRun: http2.ServerHttp2Stream | undefined
@@ -1534,6 +1597,9 @@ describe("host calls still running when the Run dies", () => {
           send({ interaction_update: { text_delta: { text: "Next, the tests." } } })
           send({ exec_server_message: { id: 2, shell_stream_args: { command: "echo second", tool_call_id: "second" } } })
           send({ exec_server_control_message: { abort: { id: 2 } } })
+        } else if (queued === "host-exec-abort") {
+          // Cursor withdraws the call the host is running: the model never gets the result history will hold.
+          send({ exec_server_control_message: { abort: { id: 1 } } })
         } else if (queued?.startsWith("catalog-")) {
           const args = { server: "opencode", tool_name: "slack_read" }
           send({ interaction_update: { tool_call_started: { call_id: "lookup", tool_call: { get_mcp_tools_tool_call: { args } } } } })
@@ -1708,7 +1774,7 @@ describe("host calls still running when the Run dies", () => {
     ["held", "kv-final", undefined, undefined], ["held", "none", undefined, undefined],
     ["held", "null-error", undefined, undefined], ["open", "null-error", undefined, undefined],
     ["held", "reset", "provider-exec", undefined], ["ordered", "reset", "provider-exec", undefined],
-    ["held", "reset", "handshake-without-write", undefined],
+    ["held", "reset", "handshake-without-write", undefined], ["held", "clean-close", undefined, "host-exec-abort"],
   ] as const) {
     it(`ends the turn once the running call's result is in when the Run cannot be rebuilt (${step} step, ${cut}${before ? `, ${before}` : ""}${queued ? `, queued ${queued}` : ""})`, async () => {
       const { requests, prompt, read, cleanup, waitForCut } = setup(step, cut, `ses_held_tool_refuse_${step}_${cut}_${before}_${queued}`, before, queued)

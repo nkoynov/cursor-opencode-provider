@@ -467,12 +467,15 @@ import {
   announcedCallsClaimed,
   AttemptReplaySafety,
   describeFrameLayout,
+  forgetHeldExec,
   heldRunLossRebuildable,
   historyCoverage,
   hostExecs,
   markResumeCheckpoint,
   markRunInjectionDelivered,
+  markWithdrawnHostExec,
   resumedReplaySafety,
+  soleExecAbortId,
   takeAppendedInjection,
   trackRunInjection,
   uncoveredExecs,
@@ -678,9 +681,9 @@ const INTERACTION_UPDATE_HEARTBEAT_FIELD = 13
 
 /**
  * True when the raw frame holds exactly one control message: a KV request, a
- * checkpoint update, or an interaction update that is only a heartbeat. Extra
- * fields inside a KV request are tolerated (Cursor has sent them live); extra
- * top-level fields are not.
+ * checkpoint update, an exec abort, or an interaction update that is only a
+ * heartbeat. Extra fields inside a KV request are tolerated (Cursor has sent
+ * them live); extra top-level fields are not.
  */
 export function isSoleControlFrame(payload: Uint8Array): boolean {
   const fields = readAllFieldsStrict(payload)
@@ -688,7 +691,7 @@ export function isSoleControlFrame(payload: Uint8Array): boolean {
   const [field] = fields
   if (field!.wt !== 2) return false
   if (field!.fn === ASM_KV_SERVER_MESSAGE_FIELD || field!.fn === ASM_CHECKPOINT_UPDATE_FIELD) return true
-  return isSoleHeartbeat(payload, fields)
+  return isSoleHeartbeat(payload, fields) || soleExecAbortId(payload) !== undefined
 }
 
 /** True when the frame is an interaction update holding only a heartbeat. */
@@ -1206,18 +1209,6 @@ function runEndQueued(session: CursorSession): boolean {
   }) ?? false
 }
 
-/** The id of an exec abort that is the frame's only content (`exec_server_control_message` #5 → abort #1 → id #1). */
-function soleExecAbortId(payload: Uint8Array): number | undefined {
-  const [control, ...rest] = readAllFieldsStrict(payload) ?? []
-  if (!control || rest.length || control.fn !== 5 || control.wt !== 2 || !control.bytes) return undefined
-  const [abort, ...others] = readAllFieldsStrict(control.bytes) ?? []
-  if (!abort || others.length || abort.fn !== 1 || abort.wt !== 2 || !abort.bytes) return undefined
-  const fields = readAllFieldsStrict(abort.bytes)
-  if (!fields || fields.length !== 1 || fields[0]!.fn !== 1 || fields[0]!.wt !== 0) return undefined
-  const id = Number(fields[0]!.varint)
-  return Number.isSafeInteger(id) ? id : undefined
-}
-
 /** A read the closed stream settles at once; the bound only guards against one that never does. */
 const LOST_RUN_UNREAD_WAIT_MS = 100
 
@@ -1277,8 +1268,9 @@ function queuedFinalVerdict(run: LostRun): CursorProviderError | undefined {
  * Fork: whether a lost held Run can go on from host history: its interrupted pass, continued by the frames the held
  * reader queued unread, recorded on a copy of its replay state as the pump would have recorded them, so the same rules
  * judge both (catalog lookups and announced calls included). The held reader answers aborts of the host's own execs
- * itself, so a queued abort of any other exec withdraws one nothing ran and is left out. An exec the provider answered
- * needs what `historyCoverage` asks of it, as for any rebuild.
+ * itself, so a queued abort of any other exec withdraws one nothing ran and is left out; a queued one of the host's
+ * own leaves the model without a result history will hold. An exec the provider answered needs what
+ * `historyCoverage` asks of it, as for any rebuild.
  */
 function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): string | undefined {
   const answered = uncoveredExecs(run.replaySafety, completed).find((exec) => !exec.host)
@@ -1297,7 +1289,10 @@ function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): str
     }
     if (frame.flags & 0x02) continue
     const abortId = soleExecAbortId(payload)
-    if (abortId !== undefined && !hostIds.has(abortId)) continue
+    if (abortId !== undefined) {
+      if (hostIds.has(abortId)) return "aborted-host-exec"
+      continue
+    }
     let asm: Record<string, unknown>
     try {
       asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
@@ -3572,7 +3567,7 @@ function isCurrentHeartbeatGeneration(session: CursorSession, generation: number
   return heartbeatGenerationBySession.get(session) === generation
 }
 
-/** `ExecServerControlMessage`: Cursor withdrew an exec, e.g. when it stops the Run. */
+/** `ExecServerControlMessage`: Cursor withdrew an exec, e.g. when it stops the Run, or once it has the exec's result. */
 export function applyExecControl(session: CursorSession, control: Record<string, unknown>, where: string): void {
   const id = (control.abort as Record<string, unknown> | undefined)?.id
   if (typeof id !== "number") {
@@ -3580,12 +3575,14 @@ export function applyExecControl(session: CursorSession, control: Record<string,
     return
   }
   if (dropHeldExec(session.stepOrder, id)) {
+    forgetHeldExec(session.replaySafety, session.sessionId, id)
     trace(`exec control: Cursor aborted held execId=${id} (${where}) sessionId=${session.sessionId} — it will not run`)
     return
   }
   const pending = session.pending.get(id)
   // Interaction answers share the pending map under their own ids, never an exec's.
   const marked = pending !== undefined && isOwedCursorExec(pending) && sessionManager.markExecAborted(session, id)
+  if (marked) markWithdrawnHostExec(session.replaySafety ??= {}, session.sessionId, id)
   trace(
     `exec control: Cursor aborted execId=${id} (${where}) sessionId=${session.sessionId} ` +
       `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`,

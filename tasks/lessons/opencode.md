@@ -228,6 +228,11 @@ These are failure lessons shared by both hosts, not a replacement for
   unknown frames still forbid that host retry (`test/run-interruption.test.ts`).
   Immediately after completed host results, history recovery needs every observed
   exec's result, no new output, and no opaque interaction or unknown frame.
+  Counting every exec control frame as unknown marked each Run history-unsafe
+  once Cursor began aborting execs it already had the results of mid-Run
+  (2026-12-14). An abort alone is a control frame (`soleExecAbortId`); what it
+  withdraws is judged where it is applied, on every path (`applyExecControl`,
+  `test/exec-abort.test.ts`).
   Its first tests sent execs without the `tool_call_started` Cursor sends before
   each one, so the lifecycle barrier blocked every live rebuild
   ([#112](https://github.com/oakimov/cursor-opencode-provider/issues/112)).

@@ -219,6 +219,22 @@ export function uncoveredExecs(state: ReplaySafetyState | undefined, completed: 
     : OWNED_ANSWERS.has(exec.answer) && !(exec.callId && hostExecs.some((owner) => owner.callId === exec.callId && resultHeld(owner)))))
 }
 
+/** Fork: Cursor withdrew an exec step order held back; nothing ran it, so history owes no result for it. */
+export function forgetHeldExec(state: ReplaySafetyState | undefined, sessionId: string, id: number): void {
+  const at = state?.execs?.findIndex((exec) => exec.held && exec.sessionId === sessionId && exec.id === id) ?? -1
+  if (at >= 0) state!.execs!.splice(at, 1)
+}
+
+/**
+ * Fork: Cursor withdrew an exec the host still runs. Host history will hold the host's result, which the model never
+ * got, so history no longer shows what the model saw.
+ */
+export function markWithdrawnHostExec(state: ReplaySafetyState, sessionId: string, id: number): void {
+  state.historyRebaseUnsafe = true
+  ;(state.attempt ??= {}).unrebuildable ??= "aborted-owed-exec"
+  trace(`recovery: history-unsafe cause=aborted-owed-exec id=${id} sessionId=${sessionId}`)
+}
+
 /** Fork: the Run accepted a checkpoint it may resume from. */
 export function markResumeCheckpoint(state: ReplaySafetyState | undefined): void {
   if (state) state.sinceCheckpoint = undefined
@@ -790,7 +806,22 @@ export function describeFrameLayout(payload: Uint8Array, depth = 3): string {
   }).join(",")
 }
 
-/** Classify one decoded server frame without performing any protocol side effects. */
+/** The id of an exec abort that is the frame's only content (`exec_server_control_message` #5 → abort #1 → id #1). */
+export function soleExecAbortId(payload: Uint8Array): number | undefined {
+  const [control, ...rest] = readAllFieldsStrict(payload) ?? []
+  if (!control || rest.length || control.fn !== 5 || control.wt !== 2 || !control.bytes) return undefined
+  const [abort, ...others] = readAllFieldsStrict(control.bytes) ?? []
+  if (!abort || others.length || abort.fn !== 1 || abort.wt !== 2 || !abort.bytes) return undefined
+  const fields = readAllFieldsStrict(abort.bytes)
+  if (!fields || fields.length !== 1 || fields[0]!.fn !== 1 || fields[0]!.wt !== 0) return undefined
+  const id = Number(fields[0]!.varint)
+  return Number.isSafeInteger(id) ? id : undefined
+}
+
+/**
+ * Classify one decoded server frame without performing any protocol side effects. An exec abort alone is a control
+ * frame: what it withdraws is settled where the abort is applied.
+ */
 export function analyzeReplayFrame(
   payload: Uint8Array,
   decoded: DecodedReplayFrame,
@@ -807,7 +838,7 @@ export function analyzeReplayFrame(
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)
     || !decodedMatchesWire(topLevel, decoded)
-    || !!decoded.execControl
+    || (!!decoded.execControl && soleExecAbortId(payload) === undefined)
 
   const started = decoded.interactionUpdate?.tool_call_started as Record<string, unknown> | undefined
   const completed = decoded.interactionUpdate?.tool_call_completed as Record<string, unknown> | undefined

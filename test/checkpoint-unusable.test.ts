@@ -175,6 +175,16 @@ describe("isSoleControlFrame", () => {
     expect(isSoleControlFrame(payload({ interaction_update: { heartbeat: {} } }))).toBe(true)
   })
 
+  it("accepts an exec abort alone, and no other exec control shape", () => {
+    // `5:2{1:2{1:0}}`, the layout Cursor sends mid-Run since 2026-12-14.
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x09))).toBe(true)
+    expect(isSoleControlFrame(payload({ exec_server_control_message: { abort: { id: 300 } } }))).toBe(true)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x09, 0x10, 0x01))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x12, 0x02, 0x08, 0x09))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x02, 0x0a, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x09, ...unknownTopLevelField))).toBe(false)
+  })
+
   it("tolerates extra fields inside a KV request", () => {
     const blobId = Array.from({ length: 32 }, (_, i) => 200 + (i % 50))
     const args = [0x0a, 0x20, ...blobId, 0x18, 0x01]

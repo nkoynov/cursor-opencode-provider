@@ -7,6 +7,7 @@ import {
   resetTurnStateForTests,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { historyCoverage } from "../src/replay-safety.js"
 import { toolsToDescriptors, type ParsedExecRequest } from "../src/protocol/tools.js"
 import { announceCall, createStepOrder, holdExec } from "../src/step-order.js"
 import { SessionManager, sessionManager, type CursorSession, type Frame } from "../src/session.js"
@@ -140,6 +141,38 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
     expect(clientMessages(session.writes).map((message) => message.kv_client_message?.id).filter((id) => id !== undefined)).toEqual([7])
     expect(session.pending.get(1)?.aborted).toBe(true)
     expect(session.heldFrames?.map((held) => held.payload)).toEqual([text("Moving on.").payload])
+    expect(session.replaySafety?.historyRebaseUnsafe).toBe(true)
+    expect(session.replaySafety?.attempt?.unrebuildable).toBe("aborted-owed-exec")
+  })
+
+  it("leaves history able to rebuild the Run after Cursor aborts an exec the host already answered", async () => {
+    const script = scriptedFrames([listed(1), ...shell(1, "a")])
+    const session = heldSession(script.frames)
+    const { controller, parts } = collector()
+    const recover = async () => { throw new Error("no") }
+    await pumpWithRecovery({ initialSession: session, controller, recover })
+    expect(await deliverContinuationResults(session, [shellResult(session, 1)])).toBe(session)
+
+    script.push(execAbort(1), text("Done."), turnEnded())
+    await pumpWithRecovery({ initialSession: session, controller, recover })
+
+    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")).toBe("Done.")
+    expect(session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
+    expect(session.replaySafety?.attempt?.unrebuildable).toBeUndefined()
+    expect(historyCoverage(session.replaySafety, new Set()).complete).toBe(false)
+    expect(historyCoverage(session.replaySafety, new Set([`${session.sessionId}:1`])).complete).toBe(true)
+  })
+
+  it("keeps history from rebuilding the Run when Cursor aborts an exec the host still owes mid-pass", async () => {
+    const script = scriptedFrames([listed(2), ...shell(1, "a"), execAbort(1), ...shell(2, "b")])
+    const session = heldSession(script.frames)
+    const { controller } = collector()
+    await pumpWithRecovery({ initialSession: session, controller, recover: async () => { throw new Error("no") } })
+    await until(() => session.pending.get(1)?.aborted === true)
+
+    expect(session.pending.get(1)?.aborted).toBe(true)
+    expect(session.replaySafety?.historyRebaseUnsafe).toBe(true)
+    expect(session.replaySafety?.attempt?.unrebuildable).toBe("aborted-owed-exec")
   })
 
   it("aborts an exec the tool-call ordering still holds back", async () => {

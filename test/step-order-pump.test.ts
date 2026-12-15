@@ -15,6 +15,7 @@ import { recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT, toolsToDescriptors } from "../src/protocol/tools.js"
+import { historyCoverage } from "../src/replay-safety.js"
 import { HELD_CALL_CANCELLED_REASON } from "../src/step-order.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
@@ -510,6 +511,9 @@ describe("model order in a step that changes a file", () => {
     expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
     expect(replyOrder(f.writes)).toEqual([1])
     expect(finishes(f.parts).at(-1)!.finishReason.unified).toBe("stop")
+    expect(f.session.replaySafety?.execs?.map((exec) => exec.id)).toEqual([1])
+    expect(f.session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
+    expect(historyCoverage(f.session.replaySafety, new Set([`${f.session.sessionId}:1`])).complete).toBe(true)
   })
 
   it("applies an already queued abort before releasing its held call", async () => {
@@ -524,6 +528,8 @@ describe("model order in a step that changes a file", () => {
     expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read"])
     expect(replyOrder(f.writes)).toEqual([1])
     expect(finishes(f.parts).at(-1)!.finishReason.unified).toBe("stop")
+    expect(f.session.replaySafety?.execs?.map((exec) => exec.id)).toEqual([1])
+    expect(historyCoverage(f.session.replaySafety, new Set([`${f.session.sessionId}:1`])).complete).toBe(true)
   })
 
   it("rechecks a held tool against the permitted catalog on release", async () => {
