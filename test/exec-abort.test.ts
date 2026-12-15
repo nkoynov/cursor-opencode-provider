@@ -323,6 +323,28 @@ describe("a lost held Run's queued exec aborts", () => {
     expect(lostRunUnrebuildable(lostRun([execAbort(2)]), new Set(["run-1:1", "run-1:2"]))).toBe("aborted-host-exec")
   })
 
+  it("owes only the execs the host still runs when the Run closes", () => {
+    const manager = new SessionManager()
+    const session = heldSession(scriptedFrames().frames)
+    sessionManager.close(session, "ordinary-cleanup")
+    session.closed = false
+    manager.registerPending(1, session, "shell_stream", "shell")
+    // An input-image write the provider answered itself, under Cursor's exec id.
+    manager.registerPending(2, session, "write_result", "write")
+    session.pending.get(2)!.answered = true
+    session.replaySafety = {
+      execs: [1, 2].map((id) => ({ sessionId: session.sessionId, id, callId: `call-${id}`, host: true })),
+      announcedCalls: ["call-1", "call-2"],
+    }
+    manager.close(session, "remote-error")
+    const run = manager.lostRun(session.sessionId)!
+    expect(run.owedExecIds).toEqual(new Set([1]))
+    const completed = new Set([`${session.sessionId}:1`, `${session.sessionId}:2`])
+    expect(lostRunUnrebuildable({ ...run, heldFrames: [execAbort(2)] }, completed)).toBeUndefined()
+    expect(lostRunUnrebuildable({ ...run, heldFrames: [execAbort(1)] }, completed)).toBe("aborted-host-exec")
+    manager.dispose()
+  })
+
   it("refuses an exec control frame of any other shape", () => {
     const extra = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x10, 0x00) }
     expect(lostRunUnrebuildable(lostRun([extra]), new Set(["run-1:1", "run-1:2"]))).toBe("unknown-or-malformed-frame")

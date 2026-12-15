@@ -331,6 +331,7 @@ import {
 import { getPersistedConversation, initializeConversationPersistence } from "./protocol/conversation-persistence.js"
 import {
   heartbeatOnlyIdleMs,
+  isOwedCursorExec,
   putBackFrame,
   readSessionFrame,
   resolveContinuationPolicy,
@@ -3647,16 +3648,6 @@ export function attachSessionHeartbeat(session: CursorSession): void {
 const EXEC_HEARTBEAT_MS = 3_000
 const execHeartbeatsPendingBySession = new WeakSet<CursorSession>()
 const execHeartbeatCount = new WeakMap<PendingExec, number>()
-
-/** A Cursor exec the host still runs, as opposed to an interaction answer or a display-only mirror. */
-function isOwedCursorExec(pending: PendingExec): boolean {
-  return !pending.bridged
-    && !pending.answered
-    && pending.resultField !== ASK_QUESTION_RESULT_FIELD
-    && pending.resultField !== SWITCH_MODE_RESULT_FIELD
-    && pending.resultField !== CREATE_PLAN_RESULT_FIELD
-}
-
 /**
  * Tell Cursor each exec the host is still running is alive, as Cursor CLI does
  * while its exec handler runs. A failed write is left to the session heartbeat,

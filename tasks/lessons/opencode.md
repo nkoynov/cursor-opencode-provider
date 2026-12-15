@@ -274,8 +274,10 @@ These are failure lessons shared by both hosts, not a replacement for
   Counting every exec control frame as unknown marked each Run history-unsafe
   once Cursor began aborting execs it already had the results of mid-Run
   (2026-12-14). An abort alone is a control frame (`soleExecAbortId`, the only
-  shape any reader applies); what it withdraws is judged where it is applied:
-  the pump, the held reader and a lost Run's queued frames. The first fix judged
+  shape the held reader applies; the pump marks any other exec control
+  `unknown-or-malformed-frame` before applying what protobufjs decoded); what
+  it withdraws is judged where it is applied: the pump, the held reader and a
+  lost Run's queued frames. The first fix judged
   a lost Run's queued abort against every host exec the Run had, so an abort of
   one already delivered still asked for "continue"; judge it against the execs
   still owed when the Run closed (`owedExecIds`, `lostRunUnrebuildable`;

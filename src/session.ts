@@ -6,6 +6,9 @@ import { CursorProtocolError, type CursorProviderError } from "./errors.js"
 import { StreamWriteDrainError, writeStreamMessage } from "./stream-write.js"
 import { RUNNING_TOOL_CAP_MS, sessionActivity, type SessionActivitySource } from "./activity.js"
 import { processShared } from "./process-shared.js"
+import { ASK_QUESTION_RESULT_FIELD } from "./protocol/ask-question.js"
+import { CREATE_PLAN_RESULT_FIELD } from "./protocol/create-plan.js"
+import { SWITCH_MODE_RESULT_FIELD } from "./protocol/switch-mode.js"
 
 /**
  * Open Runs of every copy of this package in the process, by OpenCode session
@@ -591,6 +594,15 @@ type SessionManagerOptions = {
 
 export function stoppedWith(session: CursorSession): string | undefined {
   return session.stoppedWithSessionId ?? session.openCodeSessionId
+}
+
+/** A Cursor exec the host still runs, as opposed to an interaction answer or a display-only mirror. */
+export function isOwedCursorExec(pending: PendingExec): boolean {
+  return !pending.bridged
+    && !pending.answered
+    && pending.resultField !== ASK_QUESTION_RESULT_FIELD
+    && pending.resultField !== SWITCH_MODE_RESULT_FIELD
+    && pending.resultField !== CREATE_PLAN_RESULT_FIELD
 }
 
 export class SessionManager {
@@ -1197,7 +1209,7 @@ export class SessionManager {
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
-        owedExecIds: new Set(session.pending.keys()),
+        owedExecIds: new Set([...session.pending].flatMap(([id, pending]) => isOwedCursorExec(pending) ? [id] : [])),
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },
         ...(reason === "ambiguous-partial-write" ? { ambiguousDelivery: true as const } : {}),
         // The calls' results can come back as late as a running tool may last.
