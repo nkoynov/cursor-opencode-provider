@@ -271,6 +271,7 @@ describe("SessionManager", () => {
     expect(mgr.lostRun(lost.sessionId)).toMatchObject({
       replaySafety: { attempt: { unrebuildable: "unknown-or-malformed-frame" } },
       heldFrames: [{ flags: 0 }, { flags: 2 }],
+      owedExecIds: new Set([1]),
     })
     expect(mgr.lostRun(done.sessionId)).toBeUndefined()
     expect(mgr.lostRun(idle.sessionId)).toBeUndefined()

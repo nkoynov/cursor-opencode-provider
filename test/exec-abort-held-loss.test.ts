@@ -1,0 +1,320 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test"
+import fs from "node:fs"
+import http2 from "node:http2"
+import net from "node:net"
+import os from "node:os"
+import path from "node:path"
+import { type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { createCursor } from "../src/index.js"
+import { decodeFramePayload } from "../src/protocol/framing.js"
+import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { setHostCacheDirOverride } from "../src/context/paths.js"
+import { sessionManager } from "../src/session.js"
+import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
+import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
+import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { seedText } from "./seed-text.js"
+
+const ORIGIN = "https://agentn.exec-abort-held-loss.cursor.sh"
+const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
+let server: http2.Http2Server
+let scripted: ((stream: http2.ServerHttp2Stream, message: Record<string, unknown>) => void) | undefined
+const savedProxy: Record<string, string | undefined> = {}
+
+function frame(payload: Uint8Array, flags = 0): Buffer {
+  const header = Buffer.alloc(5)
+  header[0] = flags
+  header.writeUInt32BE(payload.length, 1)
+  return Buffer.concat([header, Buffer.from(payload)])
+}
+
+beforeAll(async () => {
+  for (const key of PROXY_KEYS) { savedProxy[key] = process.env[key]; delete process.env[key] }
+  server = http2.createServer()
+  server.on("stream", (stream) => {
+    stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
+    stream.on("error", () => {})
+    let pending = Buffer.alloc(0)
+    stream.on("data", (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk])
+      while (pending.length >= 5) {
+        const length = pending.readUInt32BE(1)
+        if (pending.length < 5 + length) break
+        const message = decodeMessage<Record<string, unknown>>("AgentClientMessage", decodeFramePayload({ flags: pending[0]!, payload: pending.subarray(5, 5 + length) }))
+        pending = pending.subarray(5 + length)
+        scripted?.(stream, message)
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve) })
+})
+
+afterAll(async () => {
+  closeCachedHttp2SessionsForTests()
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  for (const key of PROXY_KEYS) {
+    if (savedProxy[key] === undefined) delete process.env[key]
+    else process.env[key] = savedProxy[key]
+  }
+})
+
+afterEach(() => {
+  setHostCacheDirOverride(undefined)
+  sessionManager.dispose()
+  resetTurnStateForTests()
+  resetConversationPersistenceForTests()
+  resetConversationBindingsForTests()
+  resetCheckpointsForTests()
+  scripted = undefined
+})
+
+type RunRequest = { conversation_id: string; action: { resume_action?: unknown; user_message_action?: { user_message: { text: string } } } }
+type ToolCall = Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
+const shellCall = (callId: string) => ({ shell_tool_call: { args: { command: `run ${callId}`, tool_call_id: callId } } })
+const shellExec = (id: number, callId: string) => ({ id, shell_stream_args: { command: `run ${callId}`, tool_call_id: callId } })
+const sender = (stream: http2.ServerHttp2Stream) => (value: Record<string, unknown>) =>
+  stream.write(frame(encodeMessage("AgentServerMessage", value)))
+
+function harness(key: string) {
+  const requests: RunRequest[] = []
+  let firstRun: http2.ServerHttp2Stream | undefined
+  const connections: http2.ClientHttp2Session[] = []
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-exec-abort-held-loss-"))
+  const connect = async () => {
+    const current = connections.at(-1)
+    if (current && !current.closed && !current.destroyed) return
+    const next = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`)
+    await new Promise<void>((resolve, reject) => { next.once("connect", () => resolve()); next.once("error", reject) })
+    connections.push(next)
+    cacheHttp2SessionForTests(ORIGIN, next)
+  }
+  const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN,
+    workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+  const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Do the work" }] }]
+  const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
+  const read = async () => {
+    const parts: LanguageModelV3StreamPart[] = []
+    await connect()
+    const { stream } = await model.doStream({ prompt, tools, headers: { "x-opencode-session-id": key } })
+    const reader = stream.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return parts
+      parts.push(value)
+    }
+  }
+  const hostCommands = async () => (await read())
+    .filter((part): part is ToolCall => part.type === "tool-call" && !part.providerExecuted)
+  const pushResult = (call: ToolCall, value: string, text?: string) => {
+    prompt.push({ role: "assistant", content: [...text ? [{ type: "text" as const, text }] : [],
+      { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] })
+    prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value } }] })
+  }
+  const waitClosed = async () => {
+    for (let i = 0; i < 500 && sessionManager.findOpenByOpenCodeSessionId(key); i++) await Bun.sleep(10)
+  }
+  /** The continuation after the cut: the rebuilt Run's seed, or the refusal's message. */
+  const outcome = async () => {
+    const result = await read().then(() => undefined, (error: Error) => error)
+    if (result) return { rebuilt: false, message: result.message, seed: "" }
+    expect(requests).toHaveLength(2)
+    expect(requests[1]!.action.resume_action).toBeUndefined()
+    return { rebuilt: true, message: "", seed: seedText(requests[1]!.action.user_message_action) }
+  }
+  const cleanup = async () => {
+    sessionManager.dispose()
+    await settleRunSavesForTests()
+    for (const connection of connections) connection.destroy()
+    setHostCacheDirOverride(undefined)
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+  const rerun = (stream: http2.ServerHttp2Stream) => {
+    const send = sender(stream)
+    send({ interaction_update: { text_delta: { text: "All done." } } })
+    send({ interaction_update: { turn_ended: {} } })
+    stream.end()
+  }
+  /** Records a Run request; a second one is the rebuild, which ends at once. */
+  const runRequest = (stream: http2.ServerHttp2Stream, message: Record<string, unknown>) => {
+    requests.push(message.run_request as RunRequest)
+    if (requests.length > 1) {
+      rerun(stream)
+      return false
+    }
+    firstRun = stream
+    return true
+  }
+  return { requests, hostCommands, pushResult, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
+    session: () => sessionManager.findOpenByOpenCodeSessionId(key)! }
+}
+
+const commands = (calls: ToolCall[]) => calls.map((call) => JSON.parse(call.input).command)
+const execReply = (message: Record<string, unknown>) =>
+  message.exec_client_message as { id: number; shell_stream?: { exit?: unknown } } | undefined
+
+describe("exec aborts around a Run lost while the host runs its calls", () => {
+  // Exec 1 is delivered and step order releases exec 2 to the host; Cursor then withdraws exec 1, which the held
+  // reader queues as nothing waits on it any more, and cuts while exec 2 runs.
+  for (const abort of [false, true]) {
+    it(`rebuilds after Cursor ${abort ? "withdraws" : "keeps"} a delivered exec while the released call runs`, async () => {
+      const h = harness(`ses_held_loss_delivered_${abort}`)
+      let cut!: () => void
+      const cutDone = new Promise<void>((resolve) => { cut = resolve })
+      scripted = (stream, message) => {
+        const send = sender(stream)
+        if (message.run_request) {
+          if (!h.runRequest(stream, message)) return
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+          send({ interaction_update: { text_delta: { text: "Running both." } } })
+          send({ interaction_update: { tool_call_started: { call_id: "first", tool_call: shellCall("first") } } })
+          send({ interaction_update: { tool_call_started: { call_id: "second", tool_call: shellCall("second") } } })
+          send({ interaction_update: { tool_requests_listed: { call_count: 2 } } })
+          send({ exec_server_message: shellExec(1, "first") })
+          send({ exec_server_message: shellExec(2, "second") })
+          return
+        }
+        const reply = execReply(message)
+        if (reply?.id !== 1 || !reply.shell_stream?.exit) return
+        setTimeout(() => { if (abort) send({ exec_server_control_message: { abort: { id: 1 } } }) }, 40)
+        setTimeout(() => { stream.end(); cut() }, 120)
+      }
+      try {
+        const calls1 = await h.hostCommands()
+        expect(commands(calls1)).toEqual(["run first"])
+        h.pushResult(calls1[0]!, "first result", "Running both.")
+        const calls2 = await h.hostCommands()
+        expect(commands(calls2)).toEqual(["run second"])
+        await cutDone
+        await h.waitClosed()
+        expect(h.requests).toHaveLength(1)
+        h.pushResult(calls2[0]!, "second result")
+        const result = await h.outcome()
+        expect(result.message).toBe("")
+        expect(result.seed).toContain("first result")
+        expect(result.seed).toContain("second result")
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+
+  // Cursor withdraws exec 1 while the host runs it, so its result never reaches the model; the next pass sends exec 2
+  // and Cursor cuts while exec 2 runs.
+  for (const abort of [false, true]) {
+    it(`${abort ? "refuses" : "rebuilds"} a Run cut in a later pass ${abort ? "after Cursor withdrew" : "with"} an exec the host ran`, async () => {
+      const h = harness(`ses_held_loss_earlier_pass_${abort}`)
+      const nextPass = (send: ReturnType<typeof sender>) => {
+        send({ interaction_update: { text_delta: { text: "Now the second." } } })
+        send({ interaction_update: { tool_call_started: { call_id: "second", tool_call: shellCall("second") } } })
+        send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+        send({ exec_server_message: shellExec(2, "second") })
+      }
+      scripted = (stream, message) => {
+        const send = sender(stream)
+        if (message.run_request) {
+          if (!h.runRequest(stream, message)) return
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+          send({ interaction_update: { text_delta: { text: "Running first." } } })
+          send({ interaction_update: { tool_call_started: { call_id: "first", tool_call: shellCall("first") } } })
+          send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+          send({ exec_server_message: shellExec(1, "first") })
+          if (abort) {
+            setTimeout(() => send({ exec_server_control_message: { abort: { id: 1 } } }), 30)
+            setTimeout(() => nextPass(send), 60)
+          }
+          return
+        }
+        const reply = execReply(message)
+        if (!abort && reply?.id === 1 && reply.shell_stream?.exit) setTimeout(() => nextPass(send), 10)
+      }
+      try {
+        const calls1 = await h.hostCommands()
+        expect(commands(calls1)).toEqual(["run first"])
+        await Bun.sleep(150)
+        h.pushResult(calls1[0]!, "first result", "Running first.")
+        const calls2 = await h.hostCommands()
+        expect(commands(calls2)).toEqual(["run second"])
+        h.first().end()
+        await h.waitClosed()
+        expect(h.requests).toHaveLength(1)
+        h.pushResult(calls2[0]!, "second result")
+        const result = await h.outcome()
+        expect(result.rebuilt).toBe(!abort)
+        if (abort) expect(result.message).toContain("after history-unsafe-earlier-pass")
+        else expect(result.seed).toContain("second result")
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+
+  // Step order holds exec 2 behind exec 1, and Cursor withdraws exec 2 while the host runs exec 1. `pass1`: Cursor
+  // cuts while exec 1 runs; otherwise the next pass sends exec 3 and Cursor cuts while exec 3 runs. `extra`: the abort
+  // carries a field it never has, `5:2{1:2{1:2,2:0}}`.
+  for (const variant of ["none", "held-abort", "held-abort-pass1", "held-abort-extra", "held-abort-extra-pass1"] as const) {
+    const refused = variant.includes("extra")
+    it(`${refused ? "refuses" : "rebuilds"} a lost Run after ${variant === "none" ? "no abort" : variant.replaceAll("-", " ")}`, async () => {
+      const h = harness(`ses_held_loss_${variant}`)
+      const pass1 = variant.endsWith("pass1")
+      scripted = (stream, message) => {
+        const send = sender(stream)
+        if (message.run_request) {
+          if (!h.runRequest(stream, message)) return
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+          send({ interaction_update: { text_delta: { text: "Running both." } } })
+          send({ interaction_update: { tool_call_started: { call_id: "first", tool_call: shellCall("first") } } })
+          send({ interaction_update: { tool_call_started: { call_id: "second", tool_call: shellCall("second") } } })
+          send({ interaction_update: { tool_requests_listed: { call_count: 2 } } })
+          send({ exec_server_message: shellExec(1, "first") })
+          send({ exec_server_message: shellExec(2, "second") })
+          setTimeout(() => {
+            if (refused) stream.write(frame(Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x02, 0x10, 0x00)))
+            else if (variant !== "none") send({ exec_server_control_message: { abort: { id: 2 } } })
+          }, 30)
+          return
+        }
+        const reply = execReply(message)
+        if (!pass1 && variant !== "none" && reply?.id === 1 && reply.shell_stream?.exit) {
+          setTimeout(() => {
+            send({ interaction_update: { text_delta: { text: "Then the third." } } })
+            send({ interaction_update: { tool_call_started: { call_id: "third", tool_call: shellCall("third") } } })
+            send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+            send({ exec_server_message: shellExec(3, "third") })
+          }, 10)
+        }
+      }
+      try {
+        const calls1 = await h.hostCommands()
+        expect(commands(calls1)).toEqual(["run first"])
+        await Bun.sleep(100)
+        let last = calls1[0]!
+        let lastResult = "first result"
+        if (!pass1) {
+          h.pushResult(calls1[0]!, "first result", "Running both.")
+          const calls2 = await h.hostCommands()
+          // An abort of an unknown shape is not applied before the pump reads it, so step order releases exec 2.
+          const second = variant === "none" || refused
+          expect(commands(calls2)).toEqual([second ? "run second" : "run third"])
+          last = calls2[0]!
+          lastResult = second ? "second result" : "third result"
+        }
+        h.first().end()
+        await h.waitClosed()
+        expect(h.requests).toHaveLength(1)
+        h.pushResult(last, lastResult, pass1 ? "Running both." : undefined)
+        const result = await h.outcome()
+        expect(result.rebuilt).toBe(!refused)
+        if (refused) {
+          expect(result.message).toContain("unknown-or-malformed-frame")
+        } else {
+          expect(result.seed).toContain(lastResult)
+          expect(result.seed.includes("second result")).toBe(variant === "none")
+        }
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+})

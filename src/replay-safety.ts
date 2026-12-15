@@ -141,10 +141,12 @@ export type ReplaySafetyState = {
 
 /**
  * Fork: whether a Run Cursor ended while the host still ran its calls can go on from host history once their
- * results are in. Those calls are the interrupted pass's own; anything else it did must be history-representable.
+ * results are in. Those calls are the interrupted pass's own; anything else it did, in this pass or an earlier one,
+ * must be history-representable.
  */
 export function heldRunLossRebuildable(state: ReplaySafetyState | undefined): boolean {
-  return !state?.attempt?.unrebuildable && announcedCallsClaimed(state, state?.attempt?.announcedCalls)
+  return !state?.attempt?.unrebuildable && !state?.historyRebaseUnsafe
+    && announcedCallsClaimed(state, state?.attempt?.announcedCalls)
 }
 
 /**
@@ -219,10 +221,19 @@ export function uncoveredExecs(state: ReplaySafetyState | undefined, completed: 
     : OWNED_ANSWERS.has(exec.answer) && !(exec.callId && hostExecs.some((owner) => owner.callId === exec.callId && resultHeld(owner)))))
 }
 
-/** Fork: Cursor withdrew an exec step order held back; nothing ran it, so history owes no result for it. */
+/**
+ * Fork: Cursor withdrew an exec step order held back; nothing ran it, so history owes no result for it, and its call
+ * is no longer announced unless something else still claims it.
+ */
 export function forgetHeldExec(state: ReplaySafetyState | undefined, sessionId: string, id: number): void {
   const at = state?.execs?.findIndex((exec) => exec.held && exec.sessionId === sessionId && exec.id === id) ?? -1
-  if (at >= 0) state!.execs!.splice(at, 1)
+  if (at < 0) return
+  const [{ callId }] = state!.execs!.splice(at, 1) as [ReplayExec]
+  if (!callId || state!.execs!.some((exec) => exec.callId === callId) || state!.bridgedCalls?.includes(callId)
+    || state!.completedCalls?.includes(callId) || state!.catalogCalls?.[callId] || state!.waitCalls?.[callId]) return
+  const unannounced = (calls: string[] | undefined) => calls?.filter((announced) => announced !== callId)
+  state!.announcedCalls = unannounced(state!.announcedCalls)
+  if (state!.sinceCheckpoint) state!.sinceCheckpoint.announcedCalls = unannounced(state!.sinceCheckpoint.announcedCalls)
 }
 
 /**

@@ -470,7 +470,6 @@ import {
   forgetHeldExec,
   heldRunLossRebuildable,
   historyCoverage,
-  hostExecs,
   markResumeCheckpoint,
   markRunInjectionDelivered,
   markWithdrawnHostExec,
@@ -1267,17 +1266,16 @@ function queuedFinalVerdict(run: LostRun): CursorProviderError | undefined {
 /**
  * Fork: whether a lost held Run can go on from host history: its interrupted pass, continued by the frames the held
  * reader queued unread, recorded on a copy of its replay state as the pump would have recorded them, so the same rules
- * judge both (catalog lookups and announced calls included). The held reader answers aborts of the host's own execs
- * itself, so a queued abort of any other exec withdraws one nothing ran and is left out; a queued one of the host's
- * own leaves the model without a result history will hold. An exec the provider answered needs what
+ * judge both (catalog lookups and announced calls included). A queued abort of an exec the host still owed when the
+ * Run closed leaves the model without a result history will hold; one of any other exec withdraws an exec whose
+ * result was already delivered, or one nothing ran, and is left out. An exec the provider answered needs what
  * `historyCoverage` asks of it, as for any rebuild.
  */
-function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): string | undefined {
+export function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): string | undefined {
   const answered = uncoveredExecs(run.replaySafety, completed).find((exec) => !exec.host)
   if (answered) return `provider-answered-exec id=${answered.id}`
   const state = structuredClone(run.replaySafety ?? {})
   const interrupted = state.attempt ?? {}
-  const hostIds = new Set(hostExecs(state).filter((exec) => exec.sessionId === run.sessionId).map((exec) => exec.id))
   const pass = new AttemptReplaySafety(run.sessionId, state)
   state.attempt = interrupted
   for (const frame of run.heldFrames) {
@@ -1290,7 +1288,7 @@ function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): str
     if (frame.flags & 0x02) continue
     const abortId = soleExecAbortId(payload)
     if (abortId !== undefined) {
-      if (hostIds.has(abortId)) return "aborted-host-exec"
+      if (run.owedExecIds.has(abortId)) return "aborted-host-exec"
       continue
     }
     let asm: Record<string, unknown>
@@ -1312,7 +1310,8 @@ function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): str
     if (analysis.barrier === "non-control-exec") pass.recordExec(esm?.id, esm ? extractExecDisplayCallId(esm) : undefined)
   }
   if (heldRunLossRebuildable(state)) return undefined
-  return state.attempt?.unrebuildable ?? "a call Cursor ran itself"
+  return state.attempt?.unrebuildable
+    ?? (state.historyRebaseUnsafe ? "history-unsafe-earlier-pass" : "a call Cursor ran itself")
 }
 
 /** The WriteResult Cursor CLI's client returns for a saved binary write. */
@@ -5069,6 +5068,8 @@ function heldControlFrame(frame: Frame, observeToolLifecycle = false): HeldContr
     const update = field.bytes ? readAllFieldsStrict(field.bytes) : undefined
     if (!observeToolLifecycle || !update?.some(({ fn }) => fn === 2 || fn === 3)) return undefined
   } else if (field.fn !== ASM_KV_SERVER_MESSAGE_FIELD && field.fn !== ASM_EXEC_SERVER_CONTROL_FIELD) return undefined
+  // protobufjs drops unknown fields, so any other exec control shape goes to the pump as an unknown frame.
+  else if (field.fn === ASM_EXEC_SERVER_CONTROL_FIELD && soleExecAbortId(payload) === undefined) return undefined
   let asm: Record<string, unknown>
   try {
     asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)

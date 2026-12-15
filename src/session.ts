@@ -567,6 +567,8 @@ export type LostRun = {
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
   heldFrames: Frame[]
+  /** Fork: the exec ids the host still owed a result for when the Run closed. */
+  owedExecIds: ReadonlySet<number>
   /**
    * What the Run received that nothing read before it closed, in order after `heldFrames`: the held reader's read
    * still in flight, then the frames the stream still buffered. Cursor's end-of-stream verdict is often among them.
@@ -1195,6 +1197,7 @@ export class SessionManager {
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
+        owedExecIds: new Set(session.pending.keys()),
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },
         ...(reason === "ambiguous-partial-write" ? { ambiguousDelivery: true as const } : {}),
         // The calls' results can come back as late as a running tool may last.

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test"
 import { SessionActivityTracker } from "../src/activity.js"
 import {
   deliverContinuationResults,
+  lostRunUnrebuildable,
   preparePriorSessionForFreshTurn,
   pumpWithRecovery,
   resetTurnStateForTests,
@@ -10,7 +11,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { historyCoverage } from "../src/replay-safety.js"
 import { toolsToDescriptors, type ParsedExecRequest } from "../src/protocol/tools.js"
 import { announceCall, createStepOrder, holdExec } from "../src/step-order.js"
-import { SessionManager, sessionManager, type CursorSession, type Frame } from "../src/session.js"
+import { SessionManager, sessionManager, type CursorSession, type Frame, type LostRun } from "../src/session.js"
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 
 const frame = (message: Record<string, unknown>, flags = 0): Frame => ({
@@ -178,6 +179,27 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
     expect(session.replaySafety?.attempt?.unrebuildable).toBe("aborted-owed-exec")
   })
 
+  it("leaves an exec control frame of any other shape to the pump as an unknown frame", async () => {
+    const script = scriptedFrames([listed(1), ...shell(1, "a")])
+    const session = heldSession(script.frames)
+    const { controller } = collector()
+    const recover = async () => { throw new Error("no") }
+    await pumpWithRecovery({ initialSession: session, controller, recover })
+    // 5:2{1:2{1:1,2:0}}: an abort of exec 1 with a field Cursor never sends.
+    const extra = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x10, 0x00) }
+    script.push(extra, text("Moving on."))
+    await until(() => (session.heldFrames?.length ?? 0) === 2)
+
+    expect(session.heldFrames?.map((held) => held.payload)).toEqual([extra.payload, text("Moving on.").payload])
+    expect(session.pending.get(1)?.aborted).toBeFalsy()
+    expect(session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
+    expect(await deliverContinuationResults(session, [shellResult(session, 1)])).toBe(session)
+    script.push(turnEnded())
+    await pumpWithRecovery({ initialSession: session, controller, recover })
+    expect(session.replaySafety?.historyRebaseUnsafe).toBe(true)
+    expect(session.replaySafety?.attempt?.unrebuildable).toBe("unknown-or-malformed-frame")
+  })
+
   it("aborts an exec the tool-call ordering still holds back", async () => {
     const script = scriptedFrames([listed(1), ...shell(1, "a")])
     const session = heldSession(script.frames)
@@ -276,5 +298,33 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
     manager.markExecAborted(session, 1)
     advance(10 * 60_000)
     expect(session.closed).toBe(true)
+  })
+})
+
+describe("a lost held Run's queued exec aborts", () => {
+  const lostRun = (heldFrames: Frame[]): LostRun => ({
+    sessionId: "run-1",
+    replaySafety: {
+      execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1", id: 2, callId: "second", host: true }],
+      announcedCalls: ["first", "second"],
+    },
+    closeError: null,
+    heldFrames,
+    owedExecIds: new Set([2]),
+    expiresAt: Number.MAX_SAFE_INTEGER,
+  })
+
+  it("leaves out an abort of an exec the host already answered", () => {
+    expect(lostRunUnrebuildable(lostRun([execAbort(1)]), new Set(["run-1:1", "run-1:2"]))).toBeUndefined()
+    expect(lostRunUnrebuildable(lostRun([execAbort(7)]), new Set(["run-1:1", "run-1:2"]))).toBeUndefined()
+  })
+
+  it("refuses an abort of an exec the host still owed when the Run closed", () => {
+    expect(lostRunUnrebuildable(lostRun([execAbort(2)]), new Set(["run-1:1", "run-1:2"]))).toBe("aborted-host-exec")
+  })
+
+  it("refuses an exec control frame of any other shape", () => {
+    const extra = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x10, 0x00) }
+    expect(lostRunUnrebuildable(lostRun([extra]), new Set(["run-1:1", "run-1:2"]))).toBe("unknown-or-malformed-frame")
   })
 })

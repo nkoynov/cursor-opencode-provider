@@ -5,10 +5,12 @@ import {
   announcedCallsClaimed,
   AttemptReplaySafety,
   describeFrameLayout,
+  forgetHeldExec,
   heldRunLossRebuildable,
   historyCoverage,
   hostExecs,
   markResumeCheckpoint,
+  markWithdrawnHostExec,
   markRunInjectionDelivered,
   resumedReplaySafety,
   takeAppendedInjection,
@@ -931,6 +933,70 @@ describe("display tool lifecycle", () => {
     expect(state.execs?.filter(exec => exec.held).map(exec => exec.id)).toEqual([5])
     expect(uncoveredExecs(state, new Set(["run-1:1"])).map(exec => exec.id)).toEqual([2, 4])
     expect(uncoveredExecs(state, new Set(["run-1:1", "run-1:2"])).map(exec => exec.id)).toEqual([4])
+  })
+
+  it("keeps a lost held Run from rebuilding after an earlier pass history cannot hold", () => {
+    const state: ReplaySafetyState = {}
+    const earlier = new AttemptReplaySafety("run-1", state)
+    earlier.recordExec(1, "first")
+    earlier.recordHostExec(1)
+    markWithdrawnHostExec(state, "run-1", 1)
+    const next = new AttemptReplaySafety("run-1", state)
+    next.recordExec(2, "second")
+    next.recordHostExec(2)
+    expect(state.attempt?.unrebuildable).toBeUndefined()
+    expect(heldRunLossRebuildable(state)).toBe(false)
+  })
+
+  it("forgets a withdrawn held exec and the call only it claimed", () => {
+    const state: ReplaySafetyState = {
+      execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1", id: 2, callId: "second", held: true }],
+      announcedCalls: ["first", "second"],
+      sinceCheckpoint: { announcedCalls: ["first", "second"] },
+    }
+    forgetHeldExec(state, "run-1", 2)
+    expect(state.execs?.map(exec => exec.id)).toEqual([1])
+    expect(state.announcedCalls).toEqual(["first"])
+    expect(state.sinceCheckpoint?.announcedCalls).toEqual(["first"])
+    const next = new AttemptReplaySafety("run-1", state)
+    next.recordExec(3, "third")
+    next.recordHostExec(3)
+    state.announcedCalls!.push("third")
+    expect(heldRunLossRebuildable(state)).toBe(true)
+  })
+
+  it("keeps a withdrawn held write's call when its edit handshake still claims it", () => {
+    const state: ReplaySafetyState = {
+      execs: [
+        { sessionId: "run-1", id: 1, callId: "first", host: true },
+        { sessionId: "run-1", id: 60, callId: "edit", answer: "edit-handshake" },
+        { sessionId: "run-1", id: 2, callId: "edit", held: true },
+      ],
+      announcedCalls: ["first", "edit"],
+      sinceCheckpoint: { announcedCalls: ["first", "edit"] },
+    }
+    forgetHeldExec(state, "run-1", 2)
+    expect(state.execs?.map(exec => exec.id)).toEqual([1, 60])
+    expect(state.announcedCalls).toEqual(["first", "edit"])
+    expect(state.sinceCheckpoint?.announcedCalls).toEqual(["first", "edit"])
+    expect(historyCoverage(state, new Set(["run-1:1"])).complete).toBe(false)
+    expect(uncoveredExecs(state, new Set(["run-1:1"])).map(exec => exec.id)).toEqual([60])
+  })
+
+  it("keeps a withdrawn held exec's call that a bridge, completion, lookup or wait claims", () => {
+    for (const claim of ["bridged", "completed", "catalog", "wait"] as const) {
+      const state: ReplaySafetyState = {
+        execs: [{ sessionId: "run-1", id: 2, callId: "second", held: true }],
+        announcedCalls: ["second"],
+        ...claim === "bridged" ? { bridgedCalls: ["second"] } : {},
+        ...claim === "completed" ? { completedCalls: ["second"] } : {},
+        ...claim === "catalog" ? { catalogCalls: { second: "completed" as const } } : {},
+        ...claim === "wait" ? { waitCalls: { second: { args: "{}", completed: true as const } } } : {},
+      }
+      forgetHeldExec(state, "run-1", 2)
+      expect(state.execs).toEqual([])
+      expect(state.announcedCalls).toEqual(["second"])
+    }
   })
 
   it("carries into a resumed Run only the calls past its checkpoint something besides the provider ran", () => {

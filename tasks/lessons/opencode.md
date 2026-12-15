@@ -228,11 +228,6 @@ These are failure lessons shared by both hosts, not a replacement for
   unknown frames still forbid that host retry (`test/run-interruption.test.ts`).
   Immediately after completed host results, history recovery needs every observed
   exec's result, no new output, and no opaque interaction or unknown frame.
-  Counting every exec control frame as unknown marked each Run history-unsafe
-  once Cursor began aborting execs it already had the results of mid-Run
-  (2026-12-14). An abort alone is a control frame (`soleExecAbortId`); what it
-  withdraws is judged where it is applied, on every path (`applyExecControl`,
-  `test/exec-abort.test.ts`).
   Its first tests sent execs without the `tool_call_started` Cursor sends before
   each one, so the lifecycle barrier blocked every live rebuild
   ([#112](https://github.com/oakimov/cursor-opencode-provider/issues/112)).
@@ -276,6 +271,15 @@ These are failure lessons shared by both hosts, not a replacement for
   the result must belong to the requested task (`cursorWaitArgs`;
   `test/replay-safety.test.ts`, `soft-denied-*` and `await-*` in
   `test/run-error-host.test.ts`).
+  Counting every exec control frame as unknown marked each Run history-unsafe
+  once Cursor began aborting execs it already had the results of mid-Run
+  (2026-12-14). An abort alone is a control frame (`soleExecAbortId`, the only
+  shape any reader applies); what it withdraws is judged where it is applied:
+  the pump, the held reader and a lost Run's queued frames. The first fix judged
+  a lost Run's queued abort against every host exec the Run had, so an abort of
+  one already delivered still asked for "continue"; judge it against the execs
+  still owed when the Run closed (`owedExecIds`, `lostRunUnrebuildable`;
+  `test/exec-abort.test.ts`, `test/exec-abort-held-loss.test.ts`).
   A failed replacement open moves a Run's injected notes into the deferred
   store before retrying. The rebuild guard must recognize that retained copy
   too: recomputing recovery from the emptied injection registry otherwise
