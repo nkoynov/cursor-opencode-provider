@@ -806,13 +806,17 @@ export function describeFrameLayout(payload: Uint8Array, depth = 3): string {
   }).join(",")
 }
 
-/** The id of an exec abort that is the frame's only content (`exec_server_control_message` #5 → abort #1 → id #1). */
+/**
+ * The id of an exec abort that is the frame's only content (`exec_server_control_message` #5 → abort #1 → id #1).
+ * Cursor leaves id 0 off the wire, so an abort with an empty body withdraws exec 0.
+ */
 export function soleExecAbortId(payload: Uint8Array): number | undefined {
   const [control, ...rest] = readAllFieldsStrict(payload) ?? []
   if (!control || rest.length || control.fn !== 5 || control.wt !== 2 || !control.bytes) return undefined
   const [abort, ...others] = readAllFieldsStrict(control.bytes) ?? []
   if (!abort || others.length || abort.fn !== 1 || abort.wt !== 2 || !abort.bytes) return undefined
   const fields = readAllFieldsStrict(abort.bytes)
+  if (fields?.length === 0) return 0
   if (!fields || fields.length !== 1 || fields[0]!.fn !== 1 || fields[0]!.wt !== 0) return undefined
   const id = Number(fields[0]!.varint)
   return Number.isSafeInteger(id) ? id : undefined

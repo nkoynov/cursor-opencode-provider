@@ -335,11 +335,13 @@ describe("replay frame analysis", () => {
     expect(describeFrameLayout(Uint8Array.from(captured))).toBe("5:2{1:2{1:0}}")
     expect(execControl(captured)).toEqual({ barrier: undefined })
     expect(execControl(abort([...varint(1 << 3), ...varint(300)]))).toEqual({ barrier: undefined })
+    // `5:2{1:2}`: protobuf leaves id 0 off the wire, so the abort of a Run's first exec has an empty body.
+    expect(execControl(abort([]))).toEqual({ barrier: undefined })
   })
 
   it("keeps the barrier for any other exec control shape", () => {
     for (const bytes of [
-      abort([]),
+      lengthDelimited(5),
       abort([...varint(1 << 3), 9, ...varint(2 << 3), 1]),
       abort([...varint(1 << 3), 9, ...varint(1 << 3), 10]),
       abort(lengthDelimited(1, Uint8Array.of(9))),

@@ -179,9 +179,10 @@ describe("isSoleControlFrame", () => {
     // `5:2{1:2{1:0}}`, the layout Cursor sends mid-Run since 2026-12-14.
     expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x09))).toBe(true)
     expect(isSoleControlFrame(payload({ exec_server_control_message: { abort: { id: 300 } } }))).toBe(true)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x02, 0x0a, 0x00))).toBe(true)
     expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x09, 0x10, 0x01))).toBe(false)
     expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x12, 0x02, 0x08, 0x09))).toBe(false)
-    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x02, 0x0a, 0x00))).toBe(false)
+    expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x00))).toBe(false)
     expect(isSoleControlFrame(Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x09, ...unknownTopLevelField))).toBe(false)
   })
 

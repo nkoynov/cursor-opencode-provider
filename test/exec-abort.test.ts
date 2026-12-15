@@ -145,23 +145,26 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
     expect(session.replaySafety?.attempt?.unrebuildable).toBe("aborted-owed-exec")
   })
 
-  it("leaves history able to rebuild the Run after Cursor aborts an exec the host already answered", async () => {
-    const script = scriptedFrames([listed(1), ...shell(1, "a")])
-    const session = heldSession(script.frames)
-    const { controller, parts } = collector()
-    const recover = async () => { throw new Error("no") }
-    await pumpWithRecovery({ initialSession: session, controller, recover })
-    expect(await deliverContinuationResults(session, [shellResult(session, 1)])).toBe(session)
+  for (const id of [0, 1]) {
+    it(`leaves history able to rebuild the Run after Cursor aborts an exec the host already answered (id ${id})`, async () => {
+      const script = scriptedFrames([listed(1), ...shell(id, "a")])
+      const session = heldSession(script.frames)
+      const { controller, parts } = collector()
+      const recover = async () => { throw new Error("no") }
+      await pumpWithRecovery({ initialSession: session, controller, recover })
+      expect(await deliverContinuationResults(session, [shellResult(session, id)])).toBe(session)
 
-    script.push(execAbort(1), text("Done."), turnEnded())
-    await pumpWithRecovery({ initialSession: session, controller, recover })
+      // As Cursor sends it: id 0 is left off the wire (`5:2{1:2}`).
+      script.push(id === 0 ? { flags: 0, payload: Uint8Array.of(0x2a, 0x02, 0x0a, 0x00) } : execAbort(id), text("Done."), turnEnded())
+      await pumpWithRecovery({ initialSession: session, controller, recover })
 
-    expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")).toBe("Done.")
-    expect(session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
-    expect(session.replaySafety?.attempt?.unrebuildable).toBeUndefined()
-    expect(historyCoverage(session.replaySafety, new Set()).complete).toBe(false)
-    expect(historyCoverage(session.replaySafety, new Set([`${session.sessionId}:1`])).complete).toBe(true)
-  })
+      expect(parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")).toBe("Done.")
+      expect(session.replaySafety?.historyRebaseUnsafe).toBeUndefined()
+      expect(session.replaySafety?.attempt?.unrebuildable).toBeUndefined()
+      expect(historyCoverage(session.replaySafety, new Set()).complete).toBe(false)
+      expect(historyCoverage(session.replaySafety, new Set([`${session.sessionId}:${id}`])).complete).toBe(true)
+    })
+  }
 
   it("keeps history from rebuilding the Run when Cursor aborts an exec the host still owes mid-pass", async () => {
     const script = scriptedFrames([listed(2), ...shell(1, "a"), execAbort(1), ...shell(2, "b")])
