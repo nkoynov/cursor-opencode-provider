@@ -1202,7 +1202,7 @@ const LOST_RUN_LIMIT_VERDICT_STALE_MS = 60_000
 
 function staleLimitVerdict(run: LostRun, failure: CursorProviderError, now: number): boolean {
   const kind = cursorFailureKind(failure)
-  return (kind === "usage-limit" || kind === "rate-limit") && now - run.closedAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
+  return (kind === "usage-limit" || kind === "rate-limit") && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
 }
 
 /** Cursor already ended the Run in a frame the held reader queued behind the one being handled. */
@@ -2740,17 +2740,18 @@ async function doStreamImpl(
         .flatMap((sessionId) => sessionManager.lostRun(sessionId) ?? [])
       for (const run of lostRuns) await settleLostRunFrames(run)
       const now = Date.now()
-      const finalVerdict = [
+      const verdicts = [
         ...lostRuns.map((run) => ({ run, failure: run.closeError })),
         ...lostRuns.map((run) => ({ run, failure: queuedFinalVerdict(run) })),
-      ].find(({ run, failure }) => {
-        if (!failure || !isFinalVerdict(failure)) return false
-        if (!staleLimitVerdict(run, failure, now)) return true
-        trace(`continuation: lost Run ${run.sessionId} ended on a ${cursorFailureKind(failure)} verdict ` +
-          `${Math.round((now - run.closedAt) / 1_000)}s ago — asking Cursor again`)
-        return false
-      })?.failure
+      ].flatMap(({ run, failure }) => failure && isFinalVerdict(failure) ? [{ run, failure }] : [])
+      const finalVerdict = verdicts.find(({ run, failure }) => !staleLimitVerdict(run, failure, now))?.failure
       if (finalVerdict) throw hostFacingError(finalVerdict, { modelId })
+      for (const run of new Set(verdicts.map(({ run }) => run))) {
+        trace(`continuation: lost Run ${run.sessionId} ended on a limit verdict ` +
+          `${Math.round((now - run.verdictAt) / 1_000)}s ago — asking Cursor again`)
+        // A retry of this step within the minute gets the same refusal without another Run.
+        run.verdictAt = now
+      }
       const ambiguous = lostRuns.some((run) => run.ambiguousDelivery)
       const completedToolResults = new Set(extractToolResults(prompt).map((result) => `${result.sessionId}:${result.execId}`))
       const keepLostRunNotes = () => {
