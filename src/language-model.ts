@@ -1204,7 +1204,7 @@ function staleLimitVerdict(run: LostRun, failure: CursorProviderError, now: numb
   return isHostLimitRefusal(failure) && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
 }
 
-/** Fork: the Run that asks again stands for the lost Run's calls; only its own limit refusal takes the verdict's place. */
+/** Fork: the Run that rebuilds a lost Run stands for its calls; only that Run's own limit refusal takes the verdict's place. */
 function forgetLostRunVerdict(run: LostRun): void {
   run.closeError = null
   run.heldFrames = run.heldFrames.filter((frame) => !(frame.flags & 0x02))
@@ -2785,7 +2785,7 @@ async function doStreamImpl(
           `${Math.round((now - run.verdictAt) / 1_000)}s ago — asking Cursor again`)
         forgetLostRunVerdict(run)
       }
-      reaskedLostRuns = staleLimits
+      reaskedLostRuns = lostRuns
       keepLostRunNotes()
       session = await openSession({ recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) } })
     } else {

@@ -581,7 +581,7 @@ export type LostRun = {
   unread?: { read?: Promise<IteratorResult<Frame>>; buffered: Frame[] }
   /** A host result went out in part, or into a drain that failed: Cursor may hold it, so it is not sent again. */
   ambiguousDelivery?: true
-  /** Fork: when Cursor gave the verdict the Run closed on, on the clock the continuation reads. */
+  /** Fork: when the Run closed, or when a Run that rebuilt it got its own limit refusal, on the clock the continuation reads. */
   verdictAt: number
   expiresAt: number
 }
