@@ -412,6 +412,8 @@ describe("foreign-history rebase", () => {
     expect(APICallError.isInstance(thrown)).toBe(true)
     expect((thrown as APICallError).statusCode).toBe(413)
     expect((thrown as APICallError).message).toMatch(/^prompt is too long/i)
+    // OpenCode 2.6 reads the overflow from the body's message; with no body it shows only the status and URL.
+    expect(JSON.parse((thrown as APICallError).responseBody!).error.message).toBe((thrown as APICallError).message)
   })
 
   it("trims an import to the newest messages that fit and says how many it left out", () => {

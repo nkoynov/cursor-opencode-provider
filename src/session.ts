@@ -581,6 +581,8 @@ export type LostRun = {
   unread?: { read?: Promise<IteratorResult<Frame>>; buffered: Frame[] }
   /** A host result went out in part, or into a drain that failed: Cursor may hold it, so it is not sent again. */
   ambiguousDelivery?: true
+  /** Fork: when the Run closed, no earlier than any verdict it carries. */
+  closedAt: number
   expiresAt: number
 }
 
@@ -1214,6 +1216,7 @@ export class SessionManager {
         owedExecIds: new Set([...session.pending].flatMap(([id, pending]) => isOwedCursorExec(pending) ? [id] : [])),
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },
         ...(reason === "ambiguous-partial-write" ? { ambiguousDelivery: true as const } : {}),
+        closedAt: this.now(),
         // The calls' results can come back as late as a running tool may last.
         expiresAt: this.now() + Math.max(this.tombstoneTtlMs, RUNNING_TOOL_CAP_MS + this.tombstoneTtlMs),
       })

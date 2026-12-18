@@ -196,17 +196,24 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
   const status = auth
     ? (error.statusCode === 403 ? 403 : 401)
     : refused ? 400 : (kind && FORK_STATUS_BY_KIND[kind]) ?? statusForConnectCode(error)
+  const message = sanitizeHostTerminalMessage(hostTerminalMessage(error, kind, context.modelId))
   return new APICallError({
-    message: sanitizeHostTerminalMessage(hostTerminalMessage(error, kind, context.modelId)),
+    message,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: status >= 500 ? NON_RETRYABLE_SERVER_STATUS : status,
     responseHeaders: { "x-should-retry": "false" },
+    responseBody: hostErrorResponseBody(message, refused ? "content_filter" : undefined),
     // OpenCode 2 reports this code as `provider.content-filter`; 1.x shows the message.
     ...(refused ? { data: { error: { code: "content_filter" } } } : {}),
     isRetryable: false,
     cause: error,
   })
+}
+
+/** OpenCode 2.6 shows this body's message for a status raised before the stream, and with no body only "HTTP 429 (POST null/Run)". */
+export function hostErrorResponseBody(message: string, code?: string): string {
+  return JSON.stringify({ error: { message, ...(code === undefined ? {} : { code }) } })
 }
 
 // `aiserver.v1.ErrorDetails.Error` values, as Cursor CLI names them without the `ERROR_` prefix.
