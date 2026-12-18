@@ -311,7 +311,7 @@ describe("a lost held Run's queued exec aborts", () => {
     closeError: null,
     heldFrames,
     owedExecIds: new Set([2]),
-    closedAt: 0,
+    verdictAt: 0,
     expiresAt: Number.MAX_SAFE_INTEGER,
   })
 

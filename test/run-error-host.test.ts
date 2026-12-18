@@ -1513,13 +1513,18 @@ describe("host calls still running when the Run dies", () => {
     before?: "unknown-frame" | "cursor-run-call" | "catalog-lookup" | "catalog-started" | "provider-exec" | "terminal-poll"
       | "refusal" | "missing-read" | "soft-denied" | "handshake-without-write",
     queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "host-exec-abort" | "checkpoint"
-      | "catalog-lookup" | "catalog-started" | "catalog-invalid" | "own-completion") => {
+      | "catalog-lookup" | "catalog-started" | "catalog-invalid" | "own-completion",
+    laterRuns: "answer" | "limit" = "answer") => {
     const requests: RunRequest[] = []
     let firstRun: http2.ServerHttp2Stream | undefined
     scripted = (stream, message) => {
       if (!message.run_request) return
       requests.push(message.run_request as RunRequest)
       const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+      if (requests.length > 1 && laterRuns === "limit") {
+        stream.end(frame(Buffer.from(TEAM_LIMIT_END), 2))
+        return
+      }
       if (requests.length > 1) {
         send({ interaction_update: { text_delta: { text: "The command finished." } } })
         send({ interaction_update: { turn_ended: {} } })
@@ -1851,6 +1856,31 @@ describe("host calls still running when the Run dies", () => {
       }
     }, 30_000)
   }
+
+  it("asks Cursor again past a stale limit verdict at most once a minute while the limit holds", async () => {
+    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", "ses_held_tool_verdict_still_limited",
+      undefined, undefined, "limit")
+    try {
+      const calls = hostCalls(await read())
+      await waitForCut()
+      setSystemTime(new Date(Date.now() + 120_000))
+      pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+      await read().catch((caught: unknown) => caught)
+      expect(requests).toHaveLength(2)
+      // OpenCode 2.6 sends the same step again after an error it got mid-stream.
+      const again = await read().catch((caught: unknown) => caught)
+      expect(APICallError.isInstance(again)).toBe(true)
+      expect(again).toMatchObject({ statusCode: 429, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      expect((again as APICallError).message).toContain("on-demand limit by $800 per month")
+      expect(requests).toHaveLength(2)
+      setSystemTime(new Date(Date.now() + 61_000))
+      await read().catch((caught: unknown) => caught)
+      expect(requests).toHaveLength(3)
+    } finally {
+      setSystemTime()
+      await cleanup()
+    }
+  }, 30_000)
 
   // Fork: the lost held Run's check applies #174's rule to the provider's own answers.
   for (const shape of ["held-new-file-write", "prior-missing-read", "prior-new-file-edit"] as const) {
