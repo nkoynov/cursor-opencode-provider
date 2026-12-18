@@ -195,6 +195,46 @@ describe("Cursor provider errors", () => {
     expect(sanitizeHostTerminalMessage("Request blocked by Anthropic")).toBe("Request blocked by Anthropic")
   })
 
+  it("carries the message in a response body, which OpenCode 2.6 shows for a failure before the stream", () => {
+    // OpenCode 2.6 turns an APICallError with a status into an HTTP response from `responseBody` and shows its
+    // `error.message`; with no body it shows only "Provider request failed with HTTP 429 (POST null/Run)".
+    const opencode1Retries = (text: string) => [
+      /429|500|502|503|504|524/i,
+      /rate increased too quickly|rate limit|rate-limit|rate_limit|too many requests/i,
+      /overloaded|service unavailable|internal error|server error|server_error|provider returned error/i,
+      /try your request again|retry your request|resource exhausted|resource_exhausted/i,
+      /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
+    ].some((pattern) => pattern.test(text))
+    const limit = connectFrameError(JSON.stringify({
+      error: {
+        code: "resource_exhausted",
+        message: "Error",
+        details: [{
+          type: "aiserver.v1.ErrorDetails",
+          value: "CDMS9wEKJVlvdXIgdGVhbSBoYXMgcmVhY2hlZCBpdHMgdXNhZ2UgbGltaXQSSUNsaWNrIENvbnRpbnVlIHRvIGluY3JlYXNlIHlvdXIgdGVhbSdzIG9uLWRlbWFuZCBsaW1pdCBieSAkODAwIHBlciBtb250aC4gACgAOhEKDWZhbGxiYWNrTW9kZWwSADoVCg1zcGVuZExpbWl0SGl0EgR0cnVlOg8KC2NoYXRNZXNzYWdlEgBCOQoIQ29udGludWU6LQoRdGVhbUxpbWl0SW5jcmVhc2USGAoRdGVhbUxpbWl0SW5jcmVhc2USAzgwMFIJCgd1cGdyYWRlGAE",
+        }],
+      },
+    }))
+    const refusal = connectFrameError(JSON.stringify({
+      error: { code: "unauthenticated", message: "The provider refused to serve this request based on the content" },
+    }))
+    const throttled = connectFrameError(JSON.stringify({ error: { code: "unavailable", message: "Error 503: try again later" } }))
+    const failures = [limit, refusal, new CursorAuthError(), new CursorRetryExhaustedError(3, throttled)]
+    for (const failure of failures) {
+      const host = hostFacingError(failure, { modelId: "claude-opus-5-5" }) as APICallError
+      expect(APICallError.isInstance(host)).toBe(true)
+      expect(host.statusCode).toBeDefined()
+      expect(JSON.parse(host.responseBody!).error.message).toBe(host.message)
+      expect(opencode1Retries(host.responseBody!)).toBe(false)
+    }
+    const limitHost = hostFacingError(limit) as APICallError
+    expect(limitHost.message).toBe("Cursor is throttling requests on your account: Your team has reached its usage limit " +
+      "Click Continue to increase your team's on-demand limit by $800 per month.")
+    expect(JSON.parse((hostFacingError(refusal) as APICallError).responseBody!).error.code).toBe("content_filter")
+    // Without a status OpenCode 2 keeps the error as it is, and OpenCode 1.x would append a body to the message.
+    expect((hostFacingError(hostRetryError(throttled)) as APICallError).responseBody).toBeUndefined()
+  })
+
   it("reports a resource_exhausted reason other than a limit as a final server error, not a 429", () => {
     // ErrorDetails{error #1, details #2{title #1, is_retryable #4}}
     const exhausted = (error: number, retryable?: boolean) => {

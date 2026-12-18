@@ -1,6 +1,6 @@
 import { hasHostHistoryRewrite, noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
 import { onCopyStateReplaced } from "../src/protocol/conversation-state.js"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -37,6 +37,11 @@ const POLICY_BLOCK = "CA0SlgEKHFJlcXVlc3QgYmxvY2tlZCBieSBBbnRocm9waWMSXVdlIGFyZS
 // ErrorDetails{error:ERROR_UNAUTHORIZED, details{title:"Unauthorized request.", detail:"The provider refused to serve
 // this request based on the content", is_retryable:false, analytics{action_required:"login"}}, is_expected:true}, as Cursor sent it.
 const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXIgcmVmdXNlZCB0byBzZXJ2ZSB0aGlzIHJlcXVlc3QgYmFzZWQgb24gdGhlIGNvbnRlbnQgAFIHCgVsb2dpbhgB"
+// ErrorDetails{error:ERROR_RATE_LIMITED_CHANGEABLE, details{title:"Your team has reached its usage limit", detail:"Click
+// Continue to increase your team's on-demand limit by $800 per month.", …}, is_expected:true}, as Cursor sent it on 2026-12-17.
+const TEAM_LIMIT = "CDMS9wEKJVlvdXIgdGVhbSBoYXMgcmVhY2hlZCBpdHMgdXNhZ2UgbGltaXQSSUNsaWNrIENvbnRpbnVlIHRvIGluY3JlYXNlIHlvdXIgdGVhbSdzIG9uLWRlbWFuZCBsaW1pdCBieSAkODAwIHBlciBtb250aC4gACgAOhEKDWZhbGxiYWNrTW9kZWwSADoVCg1zcGVuZExpbWl0SGl0EgR0cnVlOg8KC2NoYXRNZXNzYWdlEgBCOQoIQ29udGludWU6LQoRdGVhbUxpbWl0SW5jcmVhc2USGAoRdGVhbUxpbWl0SW5jcmVhc2USAzgwMFIJCgd1cGdyYWRlGAE"
+const TEAM_LIMIT_END = JSON.stringify({ error: { code: "resource_exhausted", message: "Error",
+  details: [{ type: "aiserver.v1.ErrorDetails", value: TEAM_LIMIT }] } })
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -1504,7 +1509,7 @@ describe("host calls still running when the Run dies", () => {
    */
   const setup = (step: "held" | "open" | "ordered",
     cut: "reset" | "clean-close" | "clean-end" | "trailers-end" | "null-error" | "reply-write" | "final" | "invalid-argument"
-      | "kv-final" | "none", key: string,
+      | "kv-final" | "limit" | "none", key: string,
     before?: "unknown-frame" | "cursor-run-call" | "catalog-lookup" | "catalog-started" | "provider-exec" | "terminal-poll"
       | "refusal" | "missing-read" | "soft-denied" | "handshake-without-write",
     queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "host-exec-abort" | "checkpoint"
@@ -1618,6 +1623,7 @@ describe("host calls still running when the Run dies", () => {
         else if (cut === "null-error") stream.end(frame(Buffer.from('{"error":null}'), 2))
         else if (cut === "final") stream.end(frame(Buffer.from('{"error":{"code":"permission_denied"}}'), 2))
         else if (cut === "invalid-argument") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
+        else if (cut === "limit") stream.end(frame(Buffer.from(TEAM_LIMIT_END), 2))
         else if (cut === "reply-write" || cut === "kv-final") {
           send({ kv_server_message: { id: 5, set_blob_args: { blob_id: Uint8Array.of(5, 1, 2, 3), blob_data: Uint8Array.of(4, 5) } } })
           // Cursor's final verdict right behind the KV request whose reply is still draining.
@@ -1801,6 +1807,46 @@ describe("host calls still running when the Run dies", () => {
         if (before && before in why) expect((error as APICallError).message).toContain(why[before as keyof typeof why])
         expect(requests).toHaveLength(1)
       } finally {
+        await cleanup()
+      }
+    }, 30_000)
+  }
+
+  // Fork: a limit verdict tells how the account stood when the Run closed; the host's result can come back hours later.
+  for (const [cut, queued, age, outcome] of [
+    ["limit", undefined, 0, "verdict"], ["limit", undefined, 59_000, "verdict"], ["limit", undefined, 61_000, "rebuild"],
+    ["limit", undefined, 120_000, "rebuild"], ["final", undefined, 120_000, "verdict"],
+    ["limit", "appended-user", 120_000, "continue"],
+  ] as const) {
+    it(`${outcome === "rebuild" ? "asks Cursor again past" : "keeps"} a lost Run's ${cut} verdict ${age / 1_000} s later${queued ? `, queued ${queued}` : ""}`, async () => {
+      const { requests, prompt, read, cleanup, waitForCut } = setup("held", cut, `ses_held_tool_verdict_${cut}_${age}_${queued}`, undefined, queued)
+      try {
+        const calls = hostCalls(await read())
+        expect(calls).toHaveLength(1)
+        await waitForCut()
+        setSystemTime(new Date(Date.now() + age))
+        pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+        if (outcome === "rebuild") {
+          const second = await read()
+          expect(second.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+          expect(requests).toHaveLength(2)
+          expect(requests[1]!.action.resume_action).toBeUndefined()
+          expect(seedText(requests[1]!.action.user_message_action).match(/ledger line written/g)).toHaveLength(1)
+          return
+        }
+        const error = await read().catch((caught: unknown) => caught)
+        expect(APICallError.isInstance(error)).toBe(true)
+        expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+        if (outcome === "continue") {
+          expect((error as APICallError).message).toContain("continue")
+          expect((error as APICallError).message).not.toContain("on-demand")
+        } else if (cut === "limit") {
+          expect(error).toMatchObject({ statusCode: 429 })
+          expect((error as APICallError).message).toContain("on-demand limit by $800 per month")
+        }
+        expect(requests).toHaveLength(1)
+      } finally {
+        setSystemTime()
         await cleanup()
       }
     }, 30_000)

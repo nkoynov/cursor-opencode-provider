@@ -351,7 +351,9 @@ import {
   CursorRetryExhaustedError,
   CursorServerError,
   CursorTransportError,
+  cursorFailureKind,
   failedAfterCursorAnswered,
+  hostErrorResponseBody,
   hostFacingError,
   hostRetryError,
   isCapacityFailure,
@@ -1193,6 +1195,14 @@ export function promptIdentityWouldRemint(
 function isFinalVerdict(failure: CursorProviderError): boolean {
   return failure.retryable === false
     || (failure.origin === "server" && !failure.transient && failure.retryable !== true)
+}
+
+/** Fork: a limit can be lifted while the host still runs the lost Run's calls, so an older verdict is asked again. */
+const LOST_RUN_LIMIT_VERDICT_STALE_MS = 60_000
+
+function staleLimitVerdict(run: LostRun, failure: CursorProviderError, now: number): boolean {
+  const kind = cursorFailureKind(failure)
+  return (kind === "usage-limit" || kind === "rate-limit") && now - run.closedAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
 }
 
 /** Cursor already ended the Run in a frame the held reader queued behind the one being handled. */
@@ -2729,8 +2739,17 @@ async function doStreamImpl(
       const lostRuns = [...new Set(trailingToolResults.map((result) => result.sessionId))]
         .flatMap((sessionId) => sessionManager.lostRun(sessionId) ?? [])
       for (const run of lostRuns) await settleLostRunFrames(run)
-      const finalVerdict = [...lostRuns.map((run) => run.closeError), ...lostRuns.map(queuedFinalVerdict)]
-        .find((failure) => !!failure && isFinalVerdict(failure))
+      const now = Date.now()
+      const finalVerdict = [
+        ...lostRuns.map((run) => ({ run, failure: run.closeError })),
+        ...lostRuns.map((run) => ({ run, failure: queuedFinalVerdict(run) })),
+      ].find(({ run, failure }) => {
+        if (!failure || !isFinalVerdict(failure)) return false
+        if (!staleLimitVerdict(run, failure, now)) return true
+        trace(`continuation: lost Run ${run.sessionId} ended on a ${cursorFailureKind(failure)} verdict ` +
+          `${Math.round((now - run.closedAt) / 1_000)}s ago — asking Cursor again`)
+        return false
+      })?.failure
       if (finalVerdict) throw hostFacingError(finalVerdict, { modelId })
       const ambiguous = lostRuns.some((run) => run.ambiguousDelivery)
       const completedToolResults = new Set(extractToolResults(prompt).map((result) => `${result.sessionId}:${result.execId}`))
@@ -11550,12 +11569,14 @@ export function assertMeasuredContextFits(input: {
   if (tokens <= budget) return
   trace(`seed over measured context: model=${input.cursorModelId} estimatedTokens=${tokens} budget=${budget} ` +
     "→ requesting host compaction")
+  const message = `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
+    `over the ${budget} its route reliably keeps`
   throw new APICallError({
-    message: `prompt is too long: rebuilding this session on ${input.cursorModelId} needs ~${tokens} tokens, ` +
-      `over the ${budget} its route reliably keeps`,
+    message,
     url: "cursor://agent.v1.AgentService/Run",
     requestBodyValues: {},
     statusCode: 413,
+    responseBody: hostErrorResponseBody(message),
     isRetryable: false,
   })
 }
