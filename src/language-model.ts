@@ -4576,6 +4576,7 @@ async function startSession(
     ...(isCompaction ? { historyImport: true } : {}),
     toolCatalog: sessionKey ? snapshotToolCatalog(sessionKey) : structuredClone(tools),
     knownMcpServers,
+    configuredPlugins: { plugin: mergedConfig.plugin, plugins: mergedConfig.plugins },
     stream,
     runId,
     frames: stream.frames()[Symbol.asyncIterator](),
@@ -11693,6 +11694,7 @@ export async function refreshHeldSessionToolCatalog(
   ) {
     const mergedConfig = {
       mcp: Object.fromEntries((session.knownMcpServers ?? []).map((id) => [id, {}])),
+      ...session.configuredPlugins,
     } as OpencodeJson
     await getOrBuildRequestContext(conversationId, {
       workspaceRoot,

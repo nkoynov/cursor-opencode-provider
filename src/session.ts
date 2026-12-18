@@ -389,6 +389,8 @@ export type CursorSession = {
   toolCatalog?: OpencodeToolDef[]
   /** Configured MCP server ids used to split flattened host tool names. */
   knownMcpServers?: string[]
+  /** The Run's configured plugin entries, so a held-Run context rebuild honours their opt-outs. */
+  configuredPlugins?: { plugin?: unknown[]; plugins?: unknown[] }
   stream: BidiStream
   frames: AsyncIterator<Frame>
   /**
