@@ -14,6 +14,7 @@ import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, CursorRunInterruptedError, frameArrival, lastFrameArrival } from "../src/transport/connect.js"
+import { resetAgentUrlCache } from "../src/agent-url.js"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager } from "../src/session.js"
 import {
@@ -42,6 +43,16 @@ const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXI
 const TEAM_LIMIT = "CDMS9wEKJVlvdXIgdGVhbSBoYXMgcmVhY2hlZCBpdHMgdXNhZ2UgbGltaXQSSUNsaWNrIENvbnRpbnVlIHRvIGluY3JlYXNlIHlvdXIgdGVhbSdzIG9uLWRlbWFuZCBsaW1pdCBieSAkODAwIHBlciBtb250aC4gACgAOhEKDWZhbGxiYWNrTW9kZWwSADoVCg1zcGVuZExpbWl0SGl0EgR0cnVlOg8KC2NoYXRNZXNzYWdlEgBCOQoIQ29udGludWU6LQoRdGVhbUxpbWl0SW5jcmVhc2USGAoRdGVhbUxpbWl0SW5jcmVhc2USAzgwMFIJCgd1cGdyYWRlGAE"
 const TEAM_LIMIT_END = JSON.stringify({ error: { code: "resource_exhausted", message: "Error",
   details: [{ type: "aiserver.v1.ErrorDetails", value: TEAM_LIMIT }] } })
+const TEAM_LIMIT_RAISED_END = TEAM_LIMIT_END.replace(TEAM_LIMIT, Buffer.from(
+  Buffer.from(TEAM_LIMIT, "base64").toString("latin1").replace("$800", "$900"), "latin1").toString("base64"))
+/** ErrorDetails{error, details{title, detail, is_retryable:false}} for a limit Cursor names by enum only. */
+const namedLimitEnd = (error: number, detail: string) => {
+  const title = Buffer.from("Rate limited")
+  const text = Buffer.from(detail)
+  const custom = Buffer.concat([Buffer.of(0x0a, title.length), title, Buffer.of(0x12, text.length), text, Buffer.of(0x20, 0)])
+  const value = Buffer.concat([Buffer.of(0x08, error, 0x12, custom.length), custom]).toString("base64")
+  return JSON.stringify({ error: { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails", value }] } })
+}
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -78,8 +89,8 @@ beforeAll(async () => {
   }
   server = http2.createServer()
   server.on("stream", (stream) => {
-    stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     stream.on("error", () => {})
+    stream.respond({ ":status": 200, "content-type": "application/connect+proto" })
     let pending = Buffer.alloc(0)
     stream.on("data", (chunk: Buffer) => {
       pending = Buffer.concat([pending, chunk])
@@ -1509,20 +1520,40 @@ describe("host calls still running when the Run dies", () => {
    */
   const setup = (step: "held" | "open" | "ordered",
     cut: "reset" | "clean-close" | "clean-end" | "trailers-end" | "null-error" | "reply-write" | "final" | "invalid-argument"
-      | "kv-final" | "limit" | "none", key: string,
+      | "kv-final" | "limit" | "openai-limit" | "vision-limit" | "none", key: string,
     before?: "unknown-frame" | "cursor-run-call" | "catalog-lookup" | "catalog-started" | "provider-exec" | "terminal-poll"
       | "refusal" | "missing-read" | "soft-denied" | "handshake-without-write",
     queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "host-exec-abort" | "checkpoint"
       | "catalog-lookup" | "catalog-started" | "catalog-invalid" | "own-completion",
-    laterRuns: "answer" | "limit" = "answer") => {
+    /** What each Run after the first does, the last one repeating. */
+    laterRuns: readonly ("answer" | "limit" | "raised-limit" | "denied" | "output-then-drop" | "hang")[] = ["answer"],
+    /** Each Run looks up its agent host through GetServerConfig, as without `agentBaseURL`. */
+    resolvedAgentUrl = false) => {
     const requests: RunRequest[] = []
     let firstRun: http2.ServerHttp2Stream | undefined
+    const hanging = new Set<http2.ServerHttp2Stream>()
     scripted = (stream, message) => {
+      // A Run that waits ends once the client sends it anything more, such as its cancel.
+      if (hanging.delete(stream)) stream.end(frame(Buffer.from("{}"), 2))
       if (!message.run_request) return
       requests.push(message.run_request as RunRequest)
       const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
-      if (requests.length > 1 && laterRuns === "limit") {
-        stream.end(frame(Buffer.from(TEAM_LIMIT_END), 2))
+      const later = requests.length > 1 ? laterRuns[Math.min(requests.length - 2, laterRuns.length - 1)] : undefined
+      if (later === "limit" || later === "raised-limit") {
+        stream.end(frame(Buffer.from(later === "limit" ? TEAM_LIMIT_END : TEAM_LIMIT_RAISED_END), 2))
+        return
+      }
+      if (later === "denied") {
+        stream.end(frame(Buffer.from('{"error":{"code":"permission_denied"}}'), 2))
+        return
+      }
+      if (later === "output-then-drop") {
+        send({ interaction_update: { text_delta: { text: "Starting on it." } } })
+        stream.end(frame(Buffer.from('{"error":{"code":"unavailable"}}'), 2))
+        return
+      }
+      if (later === "hang") {
+        hanging.add(stream)
         return
       }
       if (requests.length > 1) {
@@ -1629,6 +1660,9 @@ describe("host calls still running when the Run dies", () => {
         else if (cut === "final") stream.end(frame(Buffer.from('{"error":{"code":"permission_denied"}}'), 2))
         else if (cut === "invalid-argument") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
         else if (cut === "limit") stream.end(frame(Buffer.from(TEAM_LIMIT_END), 2))
+        // ERROR_OPENAI_RATE_LIMIT_EXCEEDED and ERROR_GPT_4_VISION_PREVIEW_RATE_LIMIT
+        else if (cut === "openai-limit") stream.end(frame(Buffer.from(namedLimitEnd(14, "OpenAI rate limit")), 2))
+        else if (cut === "vision-limit") stream.end(frame(Buffer.from(namedLimitEnd(28, "GPT-4 Vision rate limit")), 2))
         else if (cut === "reply-write" || cut === "kv-final") {
           send({ kv_server_message: { id: 5, set_blob_args: { blob_id: Uint8Array.of(5, 1, 2, 3), blob_data: Uint8Array.of(4, 5) } } })
           // Cursor's final verdict right behind the KV request whose reply is still draining.
@@ -1660,7 +1694,7 @@ describe("host calls still running when the Run dies", () => {
       connections.push(next)
       cacheHttp2SessionForTests(ORIGIN, next)
     }
-    const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN,
+    const model = createCursor({ name: "cursor", accessToken: "test-token", ...resolvedAgentUrl ? {} : { agentBaseURL: ORIGIN },
       workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
     const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Run the slow command" }] }]
     const write = { type: "function" as const, name: "write", inputSchema: { type: "object",
@@ -1716,7 +1750,12 @@ describe("host calls still running when the Run dies", () => {
       setHostCacheDirOverride(undefined)
       fs.rmSync(root, { recursive: true, force: true })
     }
-    return { requests, prompt, read, cleanup, waitForCut }
+    /** `doStream` alone: a refusal it throws reaches the host before any stream. */
+    const start = async () => {
+      await connect()
+      return model.doStream(options)
+    }
+    return { requests, prompt, read, start, cleanup, waitForCut }
   }
 
   const hostCalls = (parts: LanguageModelV3StreamPart[]) =>
@@ -1822,6 +1861,8 @@ describe("host calls still running when the Run dies", () => {
     ["limit", undefined, 0, "verdict"], ["limit", undefined, 59_000, "verdict"], ["limit", undefined, 61_000, "rebuild"],
     ["limit", undefined, 120_000, "rebuild"], ["final", undefined, 120_000, "verdict"],
     ["limit", "appended-user", 120_000, "continue"],
+    ["openai-limit", undefined, 0, "verdict"], ["openai-limit", undefined, 120_000, "rebuild"],
+    ["vision-limit", undefined, 120_000, "rebuild"],
   ] as const) {
     it(`${outcome === "rebuild" ? "asks Cursor again past" : "keeps"} a lost Run's ${cut} verdict ${age / 1_000} s later${queued ? `, queued ${queued}` : ""}`, async () => {
       const { requests, prompt, read, cleanup, waitForCut } = setup("held", cut, `ses_held_tool_verdict_${cut}_${age}_${queued}`, undefined, queued)
@@ -1857,24 +1898,115 @@ describe("host calls still running when the Run dies", () => {
     }, 30_000)
   }
 
-  it("asks Cursor again past a stale limit verdict at most once a minute while the limit holds", async () => {
-    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", "ses_held_tool_verdict_still_limited",
-      undefined, undefined, "limit")
+  // OpenCode 2.6 sends the same step again after an error it got mid-stream, about 2 s later.
+  for (const limit of ["limit", "raised-limit"] as const) {
+    it(`gives a retry within the minute the ${limit === "limit" ? "same" : "new"} refusal the Run that asked again got, before any Run`, async () => {
+      const { requests, prompt, read, start, cleanup, waitForCut } = setup("held", "limit", `ses_held_tool_verdict_still_${limit}`,
+        undefined, undefined, [limit])
+      const text = limit === "limit" ? "$800 per month" : "$900 per month"
+      try {
+        const calls = hostCalls(await read())
+        await waitForCut()
+        setSystemTime(new Date(Date.now() + 120_000))
+        pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+        const first = await read().catch((caught: unknown) => caught)
+        expect((first as Error).message).toContain(text)
+        expect(requests).toHaveLength(2)
+        setSystemTime(new Date(Date.now() + 2_000))
+        const again = await start().catch((caught: unknown) => caught)
+        expect(APICallError.isInstance(again)).toBe(true)
+        expect(again).toMatchObject({ statusCode: 429, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+        expect((again as APICallError).message).toContain(text)
+        expect(requests).toHaveLength(2)
+        setSystemTime(new Date(Date.now() + 61_000))
+        await read().catch((caught: unknown) => caught)
+        expect(requests).toHaveLength(3)
+      } finally {
+        setSystemTime()
+        await cleanup()
+      }
+    }, 30_000)
+  }
+
+  // Fork: only a limit refusal of the Run that asked again stands for the lost Run's calls.
+  for (const later of ["denied", "output-then-drop"] as const) {
+    it(`asks Cursor again on a retry after the Run that asked again ${later === "denied" ? "ended on another error" : "dropped after output"}`, async () => {
+      const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", `ses_held_tool_verdict_then_${later}`,
+        undefined, undefined, [later, "answer"])
+      try {
+        const calls = hostCalls(await read())
+        await waitForCut()
+        setSystemTime(new Date(Date.now() + 120_000))
+        pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+        const first = await read().catch((caught: unknown) => caught)
+        expect(APICallError.isInstance(first)).toBe(true)
+        expect((first as APICallError).message).not.toContain("on-demand")
+        if (later === "output-then-drop") expect(first).toMatchObject({ isRetryable: true })
+        expect(requests).toHaveLength(2)
+        setSystemTime(new Date(Date.now() + 2_000))
+        const again = await read()
+        expect(again.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+        expect(requests).toHaveLength(3)
+      } finally {
+        setSystemTime()
+        await cleanup()
+      }
+    }, 30_000)
+  }
+
+  it("asks Cursor again when the Run that asked again failed to open", async () => {
+    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit",
+      "ses_held_tool_verdict_then_setup", undefined, undefined, ["answer"], true)
+    const realFetch = globalThis.fetch
+    let refusedLookups = 0
+    let lookups = 0
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (!String(input).includes("GetServerConfig")) throw new Error(`unexpected fetch: ${String(input)}`)
+      lookups++
+      // Every attempt of the second Run's first lookup.
+      if (requests.length === 1 && lookups > 1 && refusedLookups < 3) {
+        refusedLookups++
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED 1.2.3.4:443"), { code: "ECONNREFUSED" }) })
+      }
+      return Response.json({ agentUrlConfig: { agentnUrl: ORIGIN, agentUrl: ORIGIN } })
+    }) as unknown as typeof fetch
+    resetAgentUrlCache()
     try {
       const calls = hostCalls(await read())
       await waitForCut()
       setSystemTime(new Date(Date.now() + 120_000))
       pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
-      await read().catch((caught: unknown) => caught)
+      // The Run that asks again cannot look up its agent host; the provider waits for the network and opens it again.
+      resetAgentUrlCache()
+      const parts = await read()
+      expect(refusedLookups).toBe(3)
+      expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
       expect(requests).toHaveLength(2)
-      // OpenCode 2.6 sends the same step again after an error it got mid-stream.
-      const again = await read().catch((caught: unknown) => caught)
-      expect(APICallError.isInstance(again)).toBe(true)
-      expect(again).toMatchObject({ statusCode: 429, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
-      expect((again as APICallError).message).toContain("on-demand limit by $800 per month")
+    } finally {
+      globalThis.fetch = realFetch
+      resetAgentUrlCache()
+      setSystemTime()
+      await cleanup()
+    }
+  }, 30_000)
+
+  it("asks Cursor again after the host stopped the Run that asked again", async () => {
+    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", "ses_held_tool_verdict_then_stop",
+      undefined, undefined, ["hang", "answer"])
+    try {
+      const calls = hostCalls(await read())
+      await waitForCut()
+      setSystemTime(new Date(Date.now() + 120_000))
+      pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+      const stop = new AbortController()
+      const stopped = read(stop.signal).catch((caught: unknown) => caught)
+      for (let i = 0; i < 500 && requests.length < 2; i++) await Bun.sleep(10)
       expect(requests).toHaveLength(2)
-      setSystemTime(new Date(Date.now() + 61_000))
-      await read().catch((caught: unknown) => caught)
+      stop.abort()
+      expect(await stopped).toBeInstanceOf(Error)
+      setSystemTime(new Date(Date.now() + 2_000))
+      const again = await read()
+      expect(again.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
       expect(requests).toHaveLength(3)
     } finally {
       setSystemTime()
