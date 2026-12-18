@@ -146,13 +146,37 @@ function harness(key: string) {
     firstRun = stream
     return true
   }
-  return { requests, hostCommands, pushResult, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
+  return { root, requests, hostCommands, pushResult, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
     session: () => sessionManager.findOpenByOpenCodeSessionId(key)! }
 }
 
 const commands = (calls: ToolCall[]) => calls.map((call) => JSON.parse(call.input).command)
 const execReply = (message: Record<string, unknown>) =>
   message.exec_client_message as { id: number; shell_stream?: { exit?: unknown } } | undefined
+
+describe("a Run held on a host call", () => {
+  it("keeps the Run's configured plugin entries for a held-Run context rebuild", async () => {
+    const h = harness("ses_held_configured_plugins")
+    const prevXdgConfig = process.env.XDG_CONFIG_HOME
+    process.env.XDG_CONFIG_HOME = path.join(h.root, "xdg")
+    fs.writeFileSync(path.join(h.root, "opencode.json"), JSON.stringify({ plugins: ["-zeta"] }))
+    scripted = (stream, message) => {
+      if (!message.run_request || !h.runRequest(stream, message)) return
+      const send = sender(stream)
+      send({ interaction_update: { tool_call_started: { call_id: "first", tool_call: shellCall("first") } } })
+      send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+      send({ exec_server_message: shellExec(1, "first") })
+    }
+    try {
+      expect(commands(await h.hostCommands())).toEqual(["run first"])
+      expect(h.session().configuredPlugins).toEqual({ plugin: [], plugins: ["-zeta"] })
+    } finally {
+      if (prevXdgConfig === undefined) delete process.env.XDG_CONFIG_HOME
+      else process.env.XDG_CONFIG_HOME = prevXdgConfig
+      await h.cleanup()
+    }
+  }, 30_000)
+})
 
 describe("exec aborts around a Run lost while the host runs its calls", () => {
   // Exec 1 is delivered and step order releases exec 2 to the host; Cursor then withdraws exec 1, which the held
