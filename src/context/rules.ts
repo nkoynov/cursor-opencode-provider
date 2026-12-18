@@ -5,8 +5,8 @@ import { opencodeConfigFileNames, opencodeGlobalConfigDirs, opencodeProjectConfi
 export type OpencodeJson = {
   instructions?: string[]
   permission?: unknown
-  plugin?: string[]
-  plugins?: string[]
+  plugin?: unknown[]
+  plugins?: unknown[]
   mcp?: Record<string, unknown>
 }
 
