@@ -351,7 +351,7 @@ import {
   CursorRetryExhaustedError,
   CursorServerError,
   CursorTransportError,
-  cursorFailureKind,
+  isHostLimitRefusal,
   failedAfterCursorAnswered,
   hostErrorResponseBody,
   hostFacingError,
@@ -1201,8 +1201,13 @@ function isFinalVerdict(failure: CursorProviderError): boolean {
 const LOST_RUN_LIMIT_VERDICT_STALE_MS = 60_000
 
 function staleLimitVerdict(run: LostRun, failure: CursorProviderError, now: number): boolean {
-  const kind = cursorFailureKind(failure)
-  return (kind === "usage-limit" || kind === "rate-limit") && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
+  return isHostLimitRefusal(failure) && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
+}
+
+/** Fork: the Run that asks again stands for the lost Run's calls; only its own limit refusal takes the verdict's place. */
+function forgetLostRunVerdict(run: LostRun): void {
+  run.closeError = null
+  run.heldFrames = run.heldFrames.filter((frame) => !(frame.flags & 0x02))
 }
 
 /** Cursor already ended the Run in a frame the held reader queued behind the one being handled. */
@@ -2545,6 +2550,7 @@ async function doStreamImpl(
   // opened with.
   const credential = callCredential(options)
   let prefetchedToken: string | undefined
+  let reaskedLostRuns: LostRun[] = []
   const recoveryStop = new AbortController()
   const runSignal = callOptions.abortSignal
     ? AbortSignal.any([callOptions.abortSignal, recoveryStop.signal])
@@ -2746,12 +2752,7 @@ async function doStreamImpl(
       ].flatMap(({ run, failure }) => failure && isFinalVerdict(failure) ? [{ run, failure }] : [])
       const finalVerdict = verdicts.find(({ run, failure }) => !staleLimitVerdict(run, failure, now))?.failure
       if (finalVerdict) throw hostFacingError(finalVerdict, { modelId })
-      for (const run of new Set(verdicts.map(({ run }) => run))) {
-        trace(`continuation: lost Run ${run.sessionId} ended on a limit verdict ` +
-          `${Math.round((now - run.verdictAt) / 1_000)}s ago — asking Cursor again`)
-        // A retry of this step within the minute gets the same refusal without another Run.
-        run.verdictAt = now
-      }
+      const staleLimits = [...new Set(verdicts.map(({ run }) => run))]
       const ambiguous = lostRuns.some((run) => run.ambiguousDelivery)
       const completedToolResults = new Set(extractToolResults(prompt).map((result) => `${result.sessionId}:${result.execId}`))
       const keepLostRunNotes = () => {
@@ -2779,6 +2780,12 @@ async function doStreamImpl(
           retryPolicy.maxAttempts ?? 14,
         ), { modelId })
       }
+      for (const run of staleLimits) {
+        trace(`continuation: lost Run ${run.sessionId} ended on a limit verdict ` +
+          `${Math.round((now - run.verdictAt) / 1_000)}s ago — asking Cursor again`)
+        forgetLostRunVerdict(run)
+      }
+      reaskedLostRuns = staleLimits
       keepLostRunNotes()
       session = await openSession({ recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) } })
     } else {
@@ -2969,6 +2976,13 @@ async function doStreamImpl(
               if (carried.length > 0 && !savedInProgress) void saveSessionSnapshot(failedSessionKey, activeSession.conversationId)
             }
             sessionManager.close(activeSession)
+          }
+          // OpenCode retries a mid-stream error; within the minute the retry gets this refusal before any Run.
+          if (e instanceof CursorProviderError && e.retryable === false && isHostLimitRefusal(e)) {
+            for (const run of reaskedLostRuns) {
+              run.closeError = e
+              run.verdictAt = Date.now()
+            }
           }
           try {
             controller.error(hostFacingError(e, { modelId }))

@@ -195,7 +195,7 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
   const refused = kind === "content-refusal"
   const status = auth
     ? (error.statusCode === 403 ? 403 : 401)
-    : refused ? 400 : (kind && FORK_STATUS_BY_KIND[kind]) ?? statusForConnectCode(error)
+    : refused ? 400 : finalStatus(error, kind)
   const message = sanitizeHostTerminalMessage(hostTerminalMessage(error, kind, context.modelId))
   return new APICallError({
     message,
@@ -209,6 +209,17 @@ export function hostFacingError(error: unknown, context: { modelId?: string } = 
     isRetryable: false,
     cause: error,
   })
+}
+
+function finalStatus(error: CursorProviderError, kind: CursorFailureKind | undefined): number {
+  return (kind && FORK_STATUS_BY_KIND[kind]) ?? statusForConnectCode(error)
+}
+
+/** A final failure `hostFacingError` shows the host as a usage or rate limit. */
+export function isHostLimitRefusal(error: CursorProviderError): boolean {
+  if (error instanceof CursorAuthError) return false
+  const kind = cursorFailureKind(error)
+  return kind !== "content-refusal" && finalStatus(error, kind) === 429
 }
 
 /** OpenCode 2.6 shows this body's message for a status raised before the stream, and with no body only "HTTP 429 (POST null/Run)". */
