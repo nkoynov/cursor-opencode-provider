@@ -1928,35 +1928,53 @@ describe("host calls still running when the Run dies", () => {
     }, 30_000)
   }
 
-  // Fork: only a limit refusal of the Run that asked again stands for the lost Run's calls.
-  for (const later of ["denied", "output-then-drop"] as const) {
-    it(`asks Cursor again on a retry after the Run that asked again ${later === "denied" ? "ended on another error" : "dropped after output"}`, async () => {
-      const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", `ses_held_tool_verdict_then_${later}`,
-        undefined, undefined, [later, "answer"])
-      try {
-        const calls = hostCalls(await read())
-        await waitForCut()
-        setSystemTime(new Date(Date.now() + 120_000))
-        pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
-        const first = await read().catch((caught: unknown) => caught)
-        expect(APICallError.isInstance(first)).toBe(true)
-        expect((first as APICallError).message).not.toContain("on-demand")
-        if (later === "output-then-drop") expect(first).toMatchObject({ isRetryable: true })
-        expect(requests).toHaveLength(2)
-        setSystemTime(new Date(Date.now() + 2_000))
-        const again = await read()
-        expect(again.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
-        expect(requests).toHaveLength(3)
-      } finally {
-        setSystemTime()
-        await cleanup()
-      }
-    }, 30_000)
+  const expectCachedLimit = async (start: () => Promise<unknown>, requests: RunRequest[]) => {
+    const runs = requests.length
+    setSystemTime(new Date(Date.now() + 2_000))
+    const again = await start().catch((caught: unknown) => caught)
+    expect(APICallError.isInstance(again)).toBe(true)
+    expect(again).toMatchObject({ statusCode: 429, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect((again as APICallError).message).toContain("$800 per month")
+    expect(requests).toHaveLength(runs)
   }
 
-  it("asks Cursor again when the Run that asked again failed to open", async () => {
-    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit",
-      "ses_held_tool_verdict_then_setup", undefined, undefined, ["answer"], true)
+  // Fork: only a limit refusal of the Run that asked again stands for the lost Run's calls.
+  for (const later of ["denied", "output-then-drop"] as const) {
+    for (const next of ["answer", "limit"] as const) {
+      it(`asks Cursor again on a retry after the Run that asked again ${later === "denied" ? "ended on another error" : "dropped after output"}${next === "limit" ? ", and caches the limit that Run gets" : ""}`, async () => {
+        const { requests, prompt, read, start, cleanup, waitForCut } = setup("held", "limit", `ses_held_tool_verdict_then_${later}_${next}`,
+          undefined, undefined, [later, next])
+        try {
+          const calls = hostCalls(await read())
+          await waitForCut()
+          setSystemTime(new Date(Date.now() + 120_000))
+          pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
+          const first = await read().catch((caught: unknown) => caught)
+          expect(APICallError.isInstance(first)).toBe(true)
+          expect((first as APICallError).message).not.toContain("on-demand")
+          if (later === "output-then-drop") expect(first).toMatchObject({ isRetryable: true })
+          expect(requests).toHaveLength(2)
+          setSystemTime(new Date(Date.now() + 2_000))
+          if (next === "limit") {
+            expect(((await read().catch((caught: unknown) => caught)) as Error).message).toContain("$800 per month")
+            expect(requests).toHaveLength(3)
+            await expectCachedLimit(start, requests)
+            return
+          }
+          const again = await read()
+          expect(again.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+          expect(requests).toHaveLength(3)
+        } finally {
+          setSystemTime()
+          await cleanup()
+        }
+      }, 30_000)
+    }
+  }
+
+  for (const next of ["answer", "limit"] as const) it(`asks Cursor again when the Run that asked again failed to open${next === "limit" ? ", and caches the limit it then gets" : ""}`, async () => {
+    const { requests, prompt, read, start, cleanup, waitForCut } = setup("held", "limit",
+      `ses_held_tool_verdict_then_setup_${next}`, undefined, undefined, [next], true)
     const realFetch = globalThis.fetch
     let refusedLookups = 0
     let lookups = 0
@@ -1978,6 +1996,13 @@ describe("host calls still running when the Run dies", () => {
       pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
       // The Run that asks again cannot look up its agent host; the provider waits for the network and opens it again.
       resetAgentUrlCache()
+      if (next === "limit") {
+        expect(((await read().catch((caught: unknown) => caught)) as Error).message).toContain("$800 per month")
+        expect(refusedLookups).toBe(3)
+        expect(requests).toHaveLength(2)
+        await expectCachedLimit(start, requests)
+        return
+      }
       const parts = await read()
       expect(refusedLookups).toBe(3)
       expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
@@ -1990,9 +2015,9 @@ describe("host calls still running when the Run dies", () => {
     }
   }, 30_000)
 
-  it("asks Cursor again after the host stopped the Run that asked again", async () => {
-    const { requests, prompt, read, cleanup, waitForCut } = setup("held", "limit", "ses_held_tool_verdict_then_stop",
-      undefined, undefined, ["hang", "answer"])
+  for (const next of ["answer", "limit"] as const) it(`asks Cursor again after the host stopped the Run that asked again${next === "limit" ? ", and caches the limit that Run gets" : ""}`, async () => {
+    const { requests, prompt, read, start, cleanup, waitForCut } = setup("held", "limit", `ses_held_tool_verdict_then_stop_${next}`,
+      undefined, undefined, ["hang", next])
     try {
       const calls = hostCalls(await read())
       await waitForCut()
@@ -2005,6 +2030,12 @@ describe("host calls still running when the Run dies", () => {
       stop.abort()
       expect(await stopped).toBeInstanceOf(Error)
       setSystemTime(new Date(Date.now() + 2_000))
+      if (next === "limit") {
+        expect(((await read().catch((caught: unknown) => caught)) as Error).message).toContain("$800 per month")
+        expect(requests).toHaveLength(3)
+        await expectCachedLimit(start, requests)
+        return
+      }
       const again = await read()
       expect(again.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
       expect(requests).toHaveLength(3)
