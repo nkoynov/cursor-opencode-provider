@@ -354,6 +354,37 @@ describe("extractTrailingToolResults", () => {
     expect(extractTrailingToolResults(unmarked).map((r) => r.media)).toEqual([undefined, undefined, [shot]])
   })
 
+  const readStep = (value: string, file: Record<string, unknown>) => [
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "cursor_live_6", toolName: "read", output: { type: "text", value } }] },
+    { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, file] },
+  ] as LanguageModelV3CallOptions["prompt"]
+  const png = { type: "file", mediaType: "image/png", data: "iVBORw0KGgo=", filename: "shot.png" }
+  const pdf = { type: "file", mediaType: "application/pdf", data: "JVBERi0=", filename: "doc.pdf" }
+
+  it.each([
+    ["Image read successfully", png],
+    ["PDF read successfully", pdf],
+    ["Image read successfully: /work/shots/shot one [v2].png [image/png]", png],
+    ["Image read successfully: shot.svg [image/svg+xml]", png],
+    ["PDF read successfully: /work/doc.pdf [application/pdf]", pdf],
+  ])("attributes a media read's file for read text %j", (value, file) => {
+    expect(extractTrailingToolResults(readStep(value, file))[0]?.media).toEqual([file])
+    const several = extractTrailingToolResults([toolMsg("live", 1), ...readStep(value, file)] as LanguageModelV3CallOptions["prompt"])
+    expect(several.map((r) => r.media)).toEqual([undefined, [file]])
+  })
+
+  it.each([
+    "Image read successfully: /work/shot.png",
+    "Image read successfully: /work/shot.png [image/png] and more",
+    "Image read successfully [image/png]",
+    "PDF read successfully: /work/doc.pdf [image/png]",
+    "Image read successfully: /work/doc.pdf [application/pdf]",
+    "Audio read successfully: /work/a.mp3 [audio/mpeg]",
+    "Image read successfully.\nIt shows a cat",
+  ])("leaves trailing media unattributed for read text %j", (value) => {
+    expect(extractTrailingToolResults(readStep(value, png))[0]?.media).toBeUndefined()
+  })
+
   it("keeps plan-mode reminders off the tool result while attributing trailing media", () => {
     const image = { type: "file", mediaType: "image/png", data: "iVBORw0KGgo=", filename: "shot.png" }
     const read = {

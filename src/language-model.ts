@@ -10629,8 +10629,9 @@ export function extractTrailingToolResults(
 
 // OpenCode 2 replaces a tool result that was only media with this text, and
 // its read tool answers an image or PDF with one of the others plus one file.
+// From 2.6.4 the read text also names the path and MIME type.
 const TOOL_MEDIA_PLACEHOLDER = "Media attached in the following user message."
-const MEDIA_READ_OUTPUTS = new Set(["Image read successfully", "PDF read successfully"])
+const MEDIA_READ_OUTPUT = /^(?:Image read successfully(?:: .+ \[image\/[\w.+-]+\])?|PDF read successfully(?:: .+ \[application\/pdf\])?)$/s
 
 /**
  * Detached media loses tool ids. Only attribute slices whose boundaries are
@@ -10641,14 +10642,14 @@ function attributeTrailingMedia(results: ToolResultContent[], media: unknown[]):
   if (results.length === 0) return
   if (results.length === 1) {
     if (results[0]!.error !== undefined) return
-    if (results[0]!.toolName === "read" && !MEDIA_READ_OUTPUTS.has(results[0]!.output)) return
+    if (results[0]!.toolName === "read" && !MEDIA_READ_OUTPUT.test(results[0]!.output)) return
     results[0]!.media = [...(results[0]!.media ?? []), ...media]
     return
   }
   const bounds = results.map(result => {
     if (result.error !== undefined) return { min: 0, max: 0 }
     if (result.toolName === "read") {
-      const count = MEDIA_READ_OUTPUTS.has(result.output) ? 1 : 0
+      const count = MEDIA_READ_OUTPUT.test(result.output) ? 1 : 0
       return { min: count, max: count }
     }
     if (result.output === TOOL_MEDIA_PLACEHOLDER) return { min: 1, max: media.length }
