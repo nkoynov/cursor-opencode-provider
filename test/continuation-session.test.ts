@@ -369,7 +369,7 @@ describe("extractTrailingToolResults", () => {
     ["Image read successfully", png],
     ["PDF read successfully", pdf],
     ["Image read successfully: /work/shots/shot one [v2].png [image/png]", png],
-    ["Image read successfully: shot.svg [image/svg+xml]", png],
+    ["Image read successfully: shot.webp [image/webp]", png],
     ["PDF read successfully: /work/doc.pdf [application/pdf]", pdf],
   ])("attributes a media read's file for read text %j", (value, file) => {
     expect(extractTrailingToolResults(readStep(value, file))[0]?.media).toEqual([file])
@@ -394,7 +394,7 @@ describe("extractTrailingToolResults", () => {
   it("splits one media message across OpenCode 2.6.4 image and PDF reads and a media-only result", () => {
     const badge = { type: "file", mediaType: "image/png", data: "YmFkZ2U=" }
     const step = [
-      contentResult(1, "parity_get_status_badge", "Media attached in the following user message."),
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "cursor_live_1", toolName: "parity_get_status_badge", output: { type: "text", value: "Media attached in the following user message." } }] },
       contentResult(2, "read", "Image read successfully: shot.png [image/png]"),
       contentResult(3, "read", "PDF read successfully: /work/doc.pdf [application/pdf]"),
       { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, badge, png, pdf] },
