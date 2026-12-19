@@ -354,8 +354,12 @@ describe("extractTrailingToolResults", () => {
     expect(extractTrailingToolResults(unmarked).map((r) => r.media)).toEqual([undefined, undefined, [shot]])
   })
 
+  const contentResult = (execId: number, toolName: string, text: string) => ({
+    role: "tool",
+    content: [{ type: "tool-result", toolCallId: `cursor_live_${execId}`, toolName, output: { type: "content", value: [{ type: "text", text }] } }],
+  })
   const readStep = (value: string, file: Record<string, unknown>) => [
-    { role: "tool", content: [{ type: "tool-result", toolCallId: "cursor_live_6", toolName: "read", output: { type: "text", value } }] },
+    contentResult(6, "read", value),
     { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, file] },
   ] as LanguageModelV3CallOptions["prompt"]
   const png = { type: "file", mediaType: "image/png", data: "iVBORw0KGgo=", filename: "shot.png" }
@@ -383,6 +387,19 @@ describe("extractTrailingToolResults", () => {
     "Image read successfully.\nIt shows a cat",
   ])("leaves trailing media unattributed for read text %j", (value) => {
     expect(extractTrailingToolResults(readStep(value, png))[0]?.media).toBeUndefined()
+    const several = extractTrailingToolResults([toolMsg("live", 1), ...readStep(value, png)] as LanguageModelV3CallOptions["prompt"])
+    expect(several.map((r) => r.media)).toEqual([undefined, undefined])
+  })
+
+  it("splits one media message across OpenCode 2.6.4 image and PDF reads and a media-only result", () => {
+    const badge = { type: "file", mediaType: "image/png", data: "YmFkZ2U=" }
+    const step = [
+      contentResult(1, "parity_get_status_badge", "Media attached in the following user message."),
+      contentResult(2, "read", "Image read successfully: shot.png [image/png]"),
+      contentResult(3, "read", "PDF read successfully: /work/doc.pdf [application/pdf]"),
+      { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, badge, png, pdf] },
+    ] as LanguageModelV3CallOptions["prompt"]
+    expect(extractTrailingToolResults(step).map((r) => r.media)).toEqual([[badge], [png], [pdf]])
   })
 
   it("keeps plan-mode reminders off the tool result while attributing trailing media", () => {

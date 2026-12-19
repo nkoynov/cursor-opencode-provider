@@ -10627,9 +10627,9 @@ export function extractTrailingToolResults(
   return results
 }
 
-// OpenCode 2 replaces a tool result that was only media with this text, and
-// its read tool answers an image or PDF with one of the others plus one file.
-// From 2.6.4 the read text also names the path and MIME type.
+// OpenCode 2 replaces a tool result that was only media with this text. Its
+// read tool answers an image or PDF with a text matching MEDIA_READ_OUTPUT
+// plus one file; from 2.6.4 that text also names the path and MIME type.
 const TOOL_MEDIA_PLACEHOLDER = "Media attached in the following user message."
 const MEDIA_READ_OUTPUT = /^(?:Image read successfully(?:: .+ \[image\/[\w.+-]+\])?|PDF read successfully(?:: .+ \[application\/pdf\])?)$/s
 
