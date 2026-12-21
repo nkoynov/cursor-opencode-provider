@@ -10,8 +10,6 @@ export type LostRequest = {
   latest: string
   /** No Run has sent it: the host compacted first, and the next Run sends it. */
   unsent?: true
-  /** An unsent request a checkpoint now holds: only a history rebuild still lacks it. */
-  held?: true
 }
 
 const MAX_RECORDS = 1_024
@@ -97,10 +95,8 @@ export function noteCheckpoint(sessionKey: string | undefined, bytes: Uint8Array
   if (!sessionKey) return
   const map = records()
   const record = map.get(sessionKey)
-  if (!record || checkpointKey(bytes) === record.checkpointKey) return
-  // In place: a compaction compares the record it started with.
-  if (record.unsent) record.held = true
-  else map.delete(sessionKey)
+  if (!record) return
+  if (checkpointKey(bytes) !== record.checkpointKey) map.delete(sessionKey)
 }
 
 export function peekLostRequest(sessionKey: string): Readonly<LostRequest> | undefined {
@@ -142,7 +138,6 @@ export function restoreLostRequest(sessionKey: string, raw: string | undefined):
     text: parsed.text,
     latest: parsed.latest ?? parsed.text,
     ...(parsed.unsent === true ? { unsent: true } : {}),
-    ...(parsed.unsent === true && parsed.held === true ? { held: true } : {}),
   })
 }
 

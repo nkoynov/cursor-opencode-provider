@@ -60,7 +60,6 @@
 
 ### Fixed
 
-- A Run rebuilt from OpenCode's history in the middle of a turn whose request OpenCode had compacted before sending (Cursor's Run lost while a tool ran, or a restart) still has that request after the summary, so the model goes on with it instead of only the summarized work.
 - A Run rebuilt from OpenCode's history (after a restart or a lost Run) keeps the outcome Cursor reported for an edit it finished itself, a failed one included. Rows that closed without an outcome stay out of that history.
 - A message OpenCode compacted before sending is sent again when the turn's first Run fails before Cursor stores a checkpoint, instead of the retry saying "Continue the interrupted turn" without it.
 - A request Cursor took before you stopped the turn is no longer sent again with the first message after a compaction when a host plugin (such as a `<system-reminder>` from claude-compat) added a reminder to it that the compaction's history lacks.
