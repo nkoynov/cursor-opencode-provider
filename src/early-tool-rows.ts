@@ -19,6 +19,11 @@ export function earlyRowHandoff(toolName: string): string {
  */
 export const EARLY_ROW_DEFERRED = "Cursor runs this call after the step's other tool calls."
 
+/** A row closed without an outcome of its own: what ran, if anything, has its own call. */
+export function isEarlyRowPlaceholder(result: string): boolean {
+  return result === EARLY_ROW_CLOSED || result === EARLY_ROW_DEFERRED || /^Cursor continued this call as `[^`]+`\.$/.test(result)
+}
+
 export type EarlyRowClose =
   | { kind: "abandoned" }
   | { kind: "deferred" }

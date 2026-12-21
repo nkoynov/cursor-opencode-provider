@@ -1137,6 +1137,38 @@ describe("early edit rows", () => {
 
     const assistant = history.find((message) => message.role === "assistant")
     expect(assistant?.content).toBe('Editing.\n[called edit] {"filePath":"a.txt"}')
+    expect(JSON.stringify(history)).not.toContain(EARLY_ROW_CLOSED)
+  })
+
+  it.each(["transcript", "all"] as const)("keeps the outcome Cursor reported for its own edit in a %s rebuild, but no placeholder", (toolResults) => {
+    const row = (id: string) => earlyRowToolCallId("sess", id)
+    const hosted = (id: string, output: { type: string; value: string }) => [
+      { type: "tool-call", toolCallId: row(id), toolName: "edit", input: {}, providerExecuted: true },
+      { type: "tool-result", toolCallId: row(id), toolName: "edit", output, providerExecuted: true },
+    ]
+    const history = extractPromptHistory([
+      { role: "user", content: [{ type: "text", text: "edit it" }] },
+      {
+        role: "assistant",
+        content: [
+          ...hosted("edit-1", { type: "error-text", value: "Cursor's edit of a.txt failed: old_string not found" }),
+          ...hosted("edit-2", { type: "text", value: "EDIT-2 APPLIED" }),
+          ...hosted("edit-3", { type: "error-text", value: EARLY_ROW_CLOSED }),
+          ...hosted("edit-4", { type: "text", value: earlyRowHandoff("write") }),
+          ...hosted("edit-5", { type: "text", value: EARLY_ROW_DEFERRED }),
+          { type: "text", text: "Done." },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+    ] as never, { toolResults })
+
+    const text = JSON.stringify(history)
+    expect(text.split("old_string not found")).toHaveLength(2)
+    expect(text.split("EDIT-2 APPLIED")).toHaveLength(2)
+    expect(text).toContain("Done.")
+    if (toolResults === "transcript") {
+      for (const placeholder of [EARLY_ROW_CLOSED, earlyRowHandoff("write"), EARLY_ROW_DEFERRED]) expect(text).not.toContain(placeholder)
+    }
   })
 
   it("still counts a turn answered only by a closed row as answered", () => {
@@ -1153,7 +1185,11 @@ describe("early edit rows", () => {
       { role: "user", content: [{ type: "text", text: "next" }] },
     ] as never, { toolResults: "transcript" })
 
-    expect(history[0]).toEqual({ role: "user", content: "edit it" })
+    // The row's own outcome follows the request as the edit's result.
+    expect(history).toHaveLength(1)
+    expect(history[0]!.role).toBe("user")
+    expect(history[0]!.content).toStartWith("edit it\n\nOpenCode host observation")
+    expect(history[0]!.content).toEndWith("done")
   })
 
   it("does not open a row a patch conversion would refuse, or on a tool-less turn", async () => {

@@ -230,6 +230,7 @@ import {
   cursorEditOutcome,
   earlyRowResult,
   earlyRowToolCallId,
+  isEarlyRowPlaceholder,
   parseEarlyRowToolCallId,
   shouldOpenEarlyRow,
   type EarlyRowClose,
@@ -11519,7 +11520,7 @@ export function extractPromptHistory(
       }
       // Provider-executed results live inside the assistant turn. They
       // belong in full history, never in the trailing host reply batch.
-      if (toolResults !== "all") continue
+      if (toolResults !== "all" && toolResults !== "transcript") continue
     }
     if ((m.role === "tool" || m.role === "assistant") && Array.isArray(m.content)) {
       if (toolResults === "omit") continue
@@ -11536,6 +11537,8 @@ export function extractPromptHistory(
         const result = failure
           ? { text: failure.text, isError: true }
           : toolResultOutputToText(p.output, toolName, hasNativeToolStatus(p.providerOptions, toolCallId))
+        // Fork: transcripts leave closed rows out.
+        if (toolResults === "transcript" && m.role === "assistant" && isEarlyRowPlaceholder(result.text)) continue
         results.push(formatSeedToolObservation({
           toolName,
           toolCallId,

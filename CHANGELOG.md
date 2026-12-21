@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- A Run rebuilt from OpenCode's history (after a restart or a lost Run) keeps the outcome Cursor reported for an edit it finished itself, a failed one included. Rows that closed without an outcome stay out of that history.
 - A message OpenCode compacted before sending is sent again when the turn's first Run fails before Cursor stores a checkpoint, instead of the retry saying "Continue the interrupted turn" without it.
 - A request Cursor took before you stopped the turn is no longer sent again with the first message after a compaction when a host plugin (such as a `<system-reminder>` from claude-compat) added a reminder to it that the compaction's history lacks.
 - An image or PDF read with OpenCode 2.6.4's read tool reaches Cursor again. 2.6.4 answers such a read with `Image read successfully: <path> [image/png]` (or `PDF read successfully: <path> [application/pdf]`) instead of the bare `Image read successfully`, and the provider recognised only the bare text, so the file OpenCode attaches after the result was dropped and the model saw no image. Both forms are recognised now; other read output still is not ([#304](https://github.com/oakimov/cursor-opencode-provider/issues/304), [#305](https://github.com/oakimov/cursor-opencode-provider/pull/305), [@nkoynov](https://github.com/nkoynov)).
