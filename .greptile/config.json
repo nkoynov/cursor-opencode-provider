@@ -1,6 +1,7 @@
 {
   "strictness": 2,
   "commentTypes": ["logic", "syntax"],
+  "fixWithAI": false,
   "rules": [
     {
       "id": "no-secrets",
@@ -17,7 +18,7 @@
       "id": "entrypoints",
       "severity": "high",
       "scope": ["src/index.ts", "src/plugin.ts", "src/plugin-v2.ts", "src/plugin-opencode2.ts", "package.json"],
-      "rule": "CursorPluginV2 must not be exported from the package root. The 1.18 plugin loads only through ./plugin/v2. OpenCode 2.0 loads only through ./plugin/opencode2."
+      "rule": "CursorPluginV2 must not be exported from the package root. The 1.18 plugin loads only through ./plugin/v2. OpenCode 2.x loads only src/plugin-opencode2.ts, through ./server for an npm install (package name without a subpath) or ./plugin/opencode2 for direct imports."
     },
     {
       "id": "provider-boundary",
@@ -70,6 +71,18 @@
       "id": "changelog",
       "severity": "medium",
       "rule": "A user-facing behavior change needs a CHANGELOG.md line under ## [Unreleased]. Pure docs, test, and CI corrections are exempt."
+    },
+    {
+      "id": "path-form",
+      "severity": "medium",
+      "scope": ["src/**", "test/**"],
+      "rule": "A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment, permission requests and the write itself use the resolved file; results, receipts, tool output, error text and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see."
+    },
+    {
+      "id": "host-forms",
+      "severity": "medium",
+      "scope": ["src/**", "test/**"],
+      "rule": "Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix."
     }
   ]
 }

@@ -7,6 +7,7 @@ import {
   settleConversationStateWrites,
 } from "../host-history-rewrite.js"
 import { processShared } from "../process-shared.js"
+import { resolveConversationCacheTtlMs } from "../shared.js"
 import { trace } from "../debug.js"
 import { restoreEarlySteers, serializeEarlySteers } from "../host-steer.js"
 import { restoreLostRequest, serializeLostRequest } from "../lost-request.js"
@@ -90,6 +91,26 @@ const snapshots: { next: number; bySession: Map<string, StoredRecord> } = proces
   "conversation-snapshot-generations.v1",
   () => ({ next: 0, bySession: new Map<string, StoredRecord>() }),
 )
+// Host history can omit request-only notes. If a hand-off or a later save
+// fails, a copy dropping its stale checkpoint still needs the latest notes.
+// Keep only those two fields, keyed by the exact process-wide generation.
+type SnapshotNotes = { conversationId: string; hostNote?: string; runHostNote?: string }
+const notesByGeneration = processShared("conversation-snapshot-notes.v1",
+  () => new Map<number, SnapshotNotes & { updatedAt: number }>())
+
+function advanceSnapshot(record: SnapshotRecord, unsaved: boolean, notes?: SnapshotNotes): void {
+  notesByGeneration.delete(record.generation)
+  record.generation = ++snapshots.next
+  record.unsaved = unsaved
+  record.held.set(copyId, record.generation)
+  if (!notes?.hostNote && !notes?.runHostNote) return
+  const { conversationId, hostNote, runHostNote } = notes
+  notesByGeneration.set(record.generation, { conversationId, hostNote, runHostNote, updatedAt: Date.now() })
+  if (notesByGeneration.size > MAX_ACTIVE_CONVERSATION_BINDINGS) {
+    notesByGeneration.delete(notesByGeneration.keys().next().value!)
+  }
+}
+
 const snapshotKey = (cacheDir: string, sessionKey: string) => JSON.stringify([path.resolve(cacheDir), sessionKey])
 
 function upgraded(key: string, record: StoredRecord): SnapshotRecord {
@@ -124,6 +145,7 @@ function pruneSnapshotRecords(keep?: string): void {
   for (const [key, record] of idle) {
     if (snapshots.bySession.size <= MAX_ACTIVE_CONVERSATION_BINDINGS) return
     if (record.unsaved && spareFailed-- <= 0) continue
+    notesByGeneration.delete(record.generation)
     snapshots.bySession.delete(key)
   }
 }
@@ -145,19 +167,17 @@ function queuedWrite(key: string, otherCopiesOnly: boolean): boolean {
 }
 
 /** Count a write from when it is requested; record whether it landed. A failed write leaves an older snapshot on disk. */
-async function trackedSnapshotWrite(cacheDir: string, sessionKey: string, write: () => Promise<boolean>): Promise<void> {
+async function trackedSnapshotWrite(
+  cacheDir: string, sessionKey: string, write: () => Promise<boolean>, notes?: SnapshotNotes,
+): Promise<void> {
   const record = snapshotRecord(snapshotKey(cacheDir, sessionKey), sessionKey)
   record.queued.set(copyId, (record.queued.get(copyId) ?? 0) + 1)
   try {
     if (!await write()) return
-    record.generation = ++snapshots.next
-    record.unsaved = false
-    record.held.set(copyId, record.generation)
+    advanceSnapshot(record, false, notes)
   } catch (error) {
     // The disk misses this state, but this copy's memory still holds it.
-    record.generation = ++snapshots.next
-    record.unsaved = true
-    record.held.set(copyId, record.generation)
+    advanceSnapshot(record, true, notes)
     throw error
   } finally {
     const left = (record.queued.get(copyId) ?? 1) - 1
@@ -168,10 +188,11 @@ async function trackedSnapshotWrite(cacheDir: string, sessionKey: string, write:
   }
 }
 
-const copyStateResets: Array<(sessionKey: string) => void> = []
+type CopyStateReset = (sessionKey: string, fallback?: SnapshotNotes) => void
+const copyStateResets: CopyStateReset[] = []
 
 /** Per-session state this module copy keeps elsewhere, dropped when it accepts a newer state from disk. */
-export function onCopyStateReplaced(reset: (sessionKey: string) => void): void {
+export function onCopyStateReplaced(reset: CopyStateReset): void {
   copyStateResets.push(reset)
 }
 
@@ -186,17 +207,24 @@ export function onCopyStateReplaced(reset: (sessionKey: string) => void): void {
  */
 function replaceCopyState(
   key: string, generation: number, sessionKey: string, conversationId: string, newerElsewhere = false,
+  loaded?: PersistedConversationLoad,
 ): void {
   const record = snapshotRecord(key, sessionKey)
   const servedBefore = record.held.has(copyId)
   const heldElsewhere = [...record.held].some(([copy, held]) => copy !== copyId && held === record.generation)
   record.held.set(copyId, generation)
   forgetTurnProvenance(sessionKey)
-  for (const reset of copyStateResets) reset(sessionKey)
+  // An outstanding writer can already have consumed these notes.
+  const notes = !record.queued.size && !loaded?.value && loaded?.status !== "expired"
+    ? notesByGeneration.get(generation) : undefined
+  const fallback = notes?.conversationId === conversationId && Date.now() - notes.updatedAt <= resolveConversationCacheTtlMs()
+    ? notes : undefined
+  for (const reset of copyStateResets) reset(sessionKey, fallback)
   if (servedBefore || newerElsewhere || heldElsewhere) clearCheckpoint(conversationId)
 }
 
 export function resetSnapshotGenerationsForTests(): void {
+  notesByGeneration.clear()
   snapshots.next = 0
   snapshots.bySession.clear()
   waitingSnapshotSaves.clear()
@@ -288,13 +316,13 @@ export async function hydrateConversationState(
   // once the binding, and maybe the record, were evicted but this copy's per-session state was not.
   const replacing = heldGeneration(key) !== generation
   if (replacing) {
-    if (bound !== undefined) replaceCopyState(key, generation, sessionKey, bound)
+    if (bound !== undefined) replaceCopyState(key, generation, sessionKey, bound, false, loaded)
     // No copy held a generation: state kept for a session this copy never ran (host notes before its first Run)
     // stays, but a checkpoint of the default conversation may lack turns another copy ran.
     else if (!loaded.value && snapshotRecord(key, sessionKey).held.size === 0) {
       clearCheckpoint(conversationId)
       snapshotRecord(key, sessionKey).held.set(copyId, generation)
-    } else replaceCopyState(key, generation, sessionKey, loaded.value?.conversationId ?? conversationId, true)
+    } else replaceCopyState(key, generation, sessionKey, loaded.value?.conversationId ?? conversationId, true, loaded)
   }
   const persisted = loaded.value
   if (!persisted) {
@@ -375,12 +403,13 @@ export async function hydrateTurnProvenance(cacheDir: string, sessionKey: string
 export async function persistConversationState(cacheDir: string, input: ConversationStateInput): Promise<void> {
   if (supersededTurnEnd(input)) return
   const key = snapshotKey(cacheDir, input.sessionKey)
+  const notes: SnapshotNotes = { conversationId: input.conversationId, hostNote: input.hostNote, runHostNote: input.runHostNote }
   const waiting = waitingSnapshotSaves.get(key)
   if (waiting?.queued && isLastConversationStateWrite(cacheDir, input.sessionKey, waiting.queued)) {
     // Held by the slot only: no local of a waiting call keeps a replaced capture alive.
     waiting.save = captureSnapshotSave(cacheDir, input)
     trace(`conversation persistence: replaced a waiting save sessionKey=${input.sessionKey} conversationId=${input.conversationId}`)
-    await trackedSnapshotWrite(cacheDir, input.sessionKey, () => waiting.queued!)
+    await trackedSnapshotWrite(cacheDir, input.sessionKey, () => waiting.queued!, notes)
     return
   }
   const slot: WaitingSnapshotSave = { save: captureSnapshotSave(cacheDir, input) }
@@ -389,7 +418,7 @@ export async function persistConversationState(cacheDir: string, input: Conversa
     cacheDir, input.sessionKey, () => {
       if (waitingSnapshotSaves.get(key) === slot) waitingSnapshotSaves.delete(key)
       return slot.save()
-    }))
+    }), notes)
 }
 
 type ConversationStateInput = {
@@ -563,6 +592,7 @@ export async function persistSettledToolReplay(
   applyReplay: () => { hostNote: string | undefined } | undefined,
 ): Promise<boolean> {
   let needsRestore = false
+  const notes: SnapshotNotes = { conversationId }
   await trackedSnapshotWrite(cacheDir, sessionKey, () => queueConversationStateWrite(cacheDir, sessionKey, async () => {
     if (supersededTurnEnd({ sessionKey, conversationId, requestContext: {} })) return false
     // A different package copy may have finished a newer turn since the
@@ -573,12 +603,14 @@ export async function persistSettledToolReplay(
     }
     const update = applyReplay()
     if (!update) return false
+    notes.hostNote = update.hostNote
     // A replay may refer to an older tool step. Keep the current snapshot's
     // checkpoint, context and other fields instead of saving from that Run.
     const snapshot = await getPersistedConversation(cacheDir, sessionKey)
     const provenance = getTurnProvenance(sessionKey)
     if (snapshot?.conversationId !== conversationId || provenance?.conversationId !== conversationId
       || !isActiveConversationBinding(sessionKey, conversationId)) return false
+    notes.runHostNote = snapshot.runHostNote
     try {
       await persistConversation(cacheDir, {
         ...snapshot,
@@ -598,7 +630,7 @@ export async function persistSettledToolReplay(
       throw error
     }
     return true
-  }))
+  }), notes)
   return !needsRestore
 }
 

@@ -17,9 +17,22 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   replays. The readiness change also made optional connection metadata fatal:
   preserve catalog publication when that lookup fails, while keeping required
   Run authentication independent (`test/plugin-opencode2.test.ts`, cold model readiness).
+- **Follow optional usage reads through the cache.** A malformed website URL
+  put a successful usage RPC into failure backoff, and a refused summary
+  left its body open after the deadline cleared. Exercise the next refresh
+  and check stream cancellation (`test/opencode2-usage.test.ts`,
+  `test/usage-limits.test.ts`). Base64url subject names also collided on
+  case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
+  the exact subject when deriving the filename, check distinct accounts after
+  restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
+- **A plugin spec is not a module specifier.** Docs told users to configure
+  `cursor-opencode-provider/plugin/opencode2`, which npm reads as a local
+  directory, so no install loaded (#282). Local wrappers never exercise the
+  npm path: test the documented entry against the published package.
+  `test/plugin-install-spec.test.ts` guards the entries and `./server`.
 - **Test a pre-populated SDK.** The generic loader ran first and bypassed our
   per-request credential resolver; empty-SDK fixtures missed it
   (`test/plugin-opencode2.test.ts`). The host also reuses cached language
@@ -65,7 +78,16 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   read or still owned by this copy. Tests need a copy
   that served the session before, and one whose record or binding was evicted
   since, not only one that never did (`hydrateConversationState`,
-  `test/host-history-rewrite.test.ts`).
+  `test/host-history-rewrite.test.ts`). The replacement reset
+  (`onCopyStateReplaced`) must cover every per-copy store the new state
+  supersedes: a hand-off left a closed Run's host-note injections behind, and
+  the session's next turn on that copy sent them again after the compaction
+  import had carried them (#269). A failed import can also reload the same
+  generation after binding eviction. Release closed injections before restoring
+  that save's deferred notes, even after shutdown. When the snapshot cannot
+  be written or read, only the latest generation's notes can fill gaps in host
+  history. Test the next turn on each copy and distinguish a shell completion
+  from an instruction a summary must reassert (`test/native-compaction.test.ts`).
 - **`isRetryable: false` does not stop a retry.** 2.x classifies an
   `APICallError` by status and retries 408/409/429/5xx; only `x-should-retry:
   false` overrides it. An unrecognized failure without a status also retries:
@@ -93,6 +115,17 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   verify a different build's manifest. Check conditional exports in their
   declared order so an earlier default cannot be mistaken for a later import
   (`resolveAiSdkPackageSpec`, `test/opencode2-aisdk-package.test.ts`).
+- **Scope Cursor request options to Cursor.** Unscoped `session.context`,
+  `compaction`, `generate` and `title` hooks run for every provider so
+  `preserveNativeToolResults` can replay Cursor edit history for other models.
+  Cursor's private request options are accepted by Cursor's language model but
+  rejected as unknown parameters by strict protocols such as Google AI plan.
+  Keep the activity refresh in `context` and `preserveNativeToolResults` in all
+  four hooks, then return before setting Cursor options for non-Cursor
+  providers. OpenCode also forwards tool-part `providerMetadata` as AI SDK
+  `providerOptions`. Only stamp result status for Cursor. Compare the entire
+  tool result on a provider switch, since a partial match missed the extra
+  metadata (`test/plugin-opencode2.test.ts`).
 
 ## Catalog and permissions
 
@@ -246,11 +279,36 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 
 ## Early steers, Stop and restart
 
+- **The compaction hook sees the summary model.** A global agent can change
+  it before the hook runs (#273). Observe the session selection first. Manual
+  compaction resolves it as `compaction` with the active agent, even without
+  a prior primary request. Test both resolution sequences and the saved model.
+  Do not clear the selection on an execution's end event: it is delivered
+  asynchronously and can land after the next turn resolved its model.
+  On the foreign path, OpenCode replays a hosted edit result inside the
+  assistant message. Preserve the pair as history for destinations that reject
+  that shape (`native compaction preference` and `hosted edit outcomes` in
+  `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
+  on that assistant part too: the host lowers its error to plain text
+  (`test/opencode2-tool-results.test.ts`).
+- **The message that triggers a compaction is sent by nobody.** The host accepts
+  it, compacts, and shows it only in `<recent-context>` of the summary copy the
+  next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
+  one too long for its kept tail the same way, when a switch to a model with a
+  lower limit makes it compact first. A live scenario that asked again
+  after a wrong answer hid it. Record the request on the summary's checkpoint
+  and let the next Run send it (`unsentRequest`, `LostRequest.unsent`,
+  `test/native-compaction.test.ts`). The host also keeps a stopped request
+  without an answer; sending that one again repeats work the user stopped. Save
+  which request the last turn began with, so a restart can tell the two apart,
+  and trust it only when a checkpoint exists.
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended
   event instead. Deleting the old snapshot alone lets a held Run's shutdown
-  save resurrect it. Persist the rebase requirement, serialize it with state
+  save resurrect it. The server can stop right after that event: stay
+  subscribed and await the receipt before disposal ends, or the next start
+  resumes the old conversation. Persist the rebase requirement, serialize it with state
   saves across module graphs, and consume it only when replacing the binding
   (`test/plugin-opencode2.test.ts`, committed foreign compaction outcomes;
   `test/host-history-rewrite.test.ts`, `test/run-error-host.test.ts`).

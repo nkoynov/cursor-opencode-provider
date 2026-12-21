@@ -11,7 +11,7 @@ import { setActiveCursorMode, resetActiveCursorModesForTests } from "../src/prot
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import { discardPendingCursorImage } from "../src/image-staging.js"
 import { IMAGE_PERMISSION_DENIED_PREFIX } from "../src/image-save.js"
-import { noteFrameArrivalForTests } from "../src/transport/connect.js"
+import { recordFrameArrivalForTests } from "../src/transport/connect.js"
 import { announcedCallsClaimed, historyCoverage, uncoveredExecs } from "../src/replay-safety.js"
 import { sessionFixture } from "./session-fixture.js"
 
@@ -58,7 +58,7 @@ function fixture(frames: Frame[], sessionId = "parallel-pump", arriveOnRead = fa
     next: async () => {
       reads++
       const value = frames.shift()
-      if (value && arriveOnRead) noteFrameArrivalForTests(value)
+      if (value && arriveOnRead) recordFrameArrivalForTests(value)
       return value ? { done: false, value } : { done: true, value: undefined }
     },
   }
@@ -907,7 +907,7 @@ describe("parallel tool-call pump", () => {
 
   describe("a Run cut right after a host result was written", () => {
     const stepCheckpoint = Uint8Array.of(10, 1, 9)
-    const arrived = (made: Frame) => { noteFrameArrivalForTests(made); return made }
+    const arrived = (made: Frame) => { recordFrameArrivalForTests(made); return made }
     const shellAgain = (command = "echo test", id = 7) => frame({
       exec_server_message: { id, exec_id: "resumed-exec", shell_stream_args: { command, tool_call_id: "call-1" } },
     })

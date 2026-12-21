@@ -38,7 +38,7 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   import `test/node-tmpdir.mjs` first for the TMPDIR guard.
 - Tests never read the operator's credentials or reach Cursor. `test/preload.ts`
   points the credential store (`XDG_DATA_HOME`) into the run's TMPDIR, clears
-  `OPENCODE_AUTH_CONTENT`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
+  `OPENCODE_AUTH_CONTENT` and `CURSOR_API_KEY`, fixes `CURSOR_CLIENT_VERSION`, and refuses every
   `fetch`, redirect and socket that leaves the machine (`test/network-guard.ts`);
   a test that tries one, or leaves the store pointing elsewhere, fails. Write a
   fake credential, stub `fetch` or serve from localhost, and set a fake `HOME`
@@ -108,6 +108,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Context, native paths, frozen epochs | `src/context/`, `src/context/epoch.ts` |
 | Wire schemas, tools, persistence | `src/protocol/` |
 | Auth, renewal, discovery, catalog | `src/auth.ts`, `src/auth-renewal.ts`, `src/agent-url.ts`, `src/models.ts`, `src/model-config.ts` |
+| Child processes (`git`, device id, `ps`): hidden, shell-free, own stdio | `src/subprocess.ts` |
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
@@ -123,7 +124,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - **1.x:** classic `/plugin` owns auth/tools. `/plugin/v2` uses
   `@opencode-ai/plugin/v2/promise`, `ctx.aisdk.sdk` and `ctx.aisdk.language`;
   load it alongside classic because it has no tool domain.
-- **2.x:** load only `/plugin/opencode2`. Export plain `{ id, setup }`, use
+- **2.x:** load only `src/plugin-opencode2.ts`. Config names the npm package without
+  a subpath and the host resolves `./server`; `/plugin/opencode2` is for direct
+  imports, and the host cannot install it as a spec. Export plain `{ id, setup }`, use
   local structural types, and import neither host plugin SDK. Inventory is
   in-memory through `ctx.provider.transform`, not written to config. Compile
   usages against `test/opencode2-host-contract.ts` and
@@ -472,10 +475,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   call id. Results without one can never be acknowledged: Cursor's copies of a
   Run's input images (matched by content hash) need no completion; a generated
   image's write takes its one open GenerateImage call id. Keep every other
-  uncorrelated result waiting. Input images still save through
-  `cursor_image_save`; a name taken by other bytes, on disk, staged or reserved
-  by a save still waiting for permission, moves to the first free
-  `<name>-<hash12>[-<n>]<ext>`, reported in the WriteResult; never overwrite.
+  uncorrelated result waiting. Any open generation protects an unnamed image
+  write from overwrite and early input-copy acknowledgement. Create exclusively,
+  compare file contents only after permission and reauthorize a changed target.
+  Report the path confirmed by the saver through that exec's own destination.
+  Input copies keep their existing staging and early-answer rules otherwise.
 - Cursor CLI fires an input image's copy and ignores its result. Answer it when
   staged; the save step stays `answered` (not owed, no heartbeat, writes
   nothing). A clean close while only answered steps remain, or after their
@@ -494,7 +498,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   The reopen is the reachability check; never probe a fixed host. One outage
   shares its 3 h window and growing backoff; a Run that opens ends it.
 - Carry an uncheckpointed request only on its unchanged checkpoint; persist it
-  on failure. Retry equality uses the previous attempt's own live text. New
+  on failure. A message the host compacts before sending waits the same way, on
+  the summary's checkpoint (`unsentRequest`), and the next Run sends it. Retry equality uses the previous attempt's own live text. New
   checkpoints, host Stop and history rebuild drop it; unseeded history must not
   duplicate it. Session caps close only idle Runs, never pumping or held-pending
   Runs.
@@ -598,7 +603,13 @@ for cache, token and billing claims.
 Plan usage limits (2.x) come from Cursor IDE's `DashboardService`
 (`GetCurrentPeriodUsage`, `GetPlanInfo`) on `apiBaseURL`; recent spend from its
 `GetFilteredUsageEvents`, paged over a fixed window and kept only when the
-pages add up to Cursor's count. One account-keyed snapshot (hash of the token's
+pages add up to Cursor's count. A usage answer without `planUsage` (Cursor
+CLI's Enterprise branch) is completed by the dashboard's `GET
+/api/usage-summary` on the website URL, as CodexBar reads it: the same token as
+Cursor's web session cookie, no redirects, `teamId` from `GetMe` (Cursor CLI's
+`/usage` team) when it names one; lanes from `individualUsage.plan`,
+else `overall`, else `teamUsage.pooled`; any failure keeps the RPC snapshot.
+An empty RPC billing cycle is no cycle. One account-keyed snapshot (hash of the token's
 `sub`, no token on disk) is shared by every session, Location and process: atomic newer-only writes, one leased fetcher,
 shared failure backoff, watched files re-read periodically. Refresh only while a
 client watches. The `./tui` entry imports only host-provided `@opentui/solid`

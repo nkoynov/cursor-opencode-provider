@@ -530,6 +530,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Planning and file mutations
 
+- **An open generation and a unique owner answer different questions.** Two
+  outstanding calls lost collision protection because neither could own the
+  write. A capped map also evicted the first actual path before delivery.
+  A retry can change the permission target after staging. Keep the latest
+  attempt separate from the confirmed destination on that exec, and assert
+  the decoded failure path as well as the reason.
+  Test both hosts with overlapping calls and delay one receipt past later
+  saves (`test/input-image-write.test.ts`). Report those paths in the staged
+  form Cursor's write named, never the resolved realpath used for containment:
+  under a symlinked root (macOS `/var`) the receipt otherwise names another
+  path, and Linux-only CI cannot see it. Run such tests on macOS too.
+
 - **Concurrent host execution reorders a step.** An edit and a `git commit`
   in one step committed before the edit landed: both hosts run a step's calls
   at once, and Cursor sends an edit's write only after its read, so the command
@@ -677,6 +689,10 @@ These are failure lessons shared by both hosts, not a replacement for
   Preserve correlation and edit intent, including edit-only turns and missing
   targets; all existing-file reads need exact host authorization first
   (`test/parallel-pump.test.ts`, `test/apply-patch.test.ts`).
+  Check uniqueness in the text the host matches. A BOM disappears before
+  native matching, and overlapping lines can become identical after newline
+  conversion. Classic fuzzy matching even added a blank line on a miss.
+  Exercise both matchers and a refusal after the read (`test/early-tool-rows.test.ts`).
 - **Test bytes after the actual patch parser.** Stripping an empty payload line
   lost blank lines; endings differed by major and by direct/native route.
   Explicit replacement writes must stay distinct from targeted edits
@@ -706,8 +722,10 @@ These are failure lessons shared by both hosts, not a replacement for
   The first refusal regression checked only WriteResult. Cursor ignores that
   result for input-image copies, so a refusal before staging also needs a host
   note; no save-tool result will arrive to create it. Retain it across a closed
-  Run or a failed write, and avoid claiming an existing target is absent
-  (`inputImageCopyNote`, staging-refusal cases in `test/input-image-write.test.ts`).
+  Run or a failed write, and avoid claiming an existing target is absent.
+  Cursor can end the response while either refusal message is being written.
+  Keep reading the queued finish and checkpoint when a closed response prevents
+  either send (`inputImageCopyNote`, `test/input-image-write.test.ts`).
 
 ## Context, caching and accounting
 
@@ -832,6 +850,18 @@ These are failure lessons shared by both hosts, not a replacement for
 
 ## Persistence and process lifetime
 
+- **A child process needs a console on Windows.** Under OpenCode 2.x's
+  background service, which has no console, every `git` of a turn's context and
+  the device-id `reg query` (through `cmd.exe`) opened a visible console window
+  (#271). Node and Bun create the child without one only when `windowsHide` is
+  set and no stdio handle is inherited; the `*Sync` calls also copy a child's
+  stderr into the host's unless stdio is given. `src/subprocess.ts` is the only
+  module that spawns, and `test/architecture.test.ts` (`only the subprocess
+  module starts child processes`) keeps it so; `test/subprocess.test.ts` pins
+  the options and the released Windows device-id derivation (`REG_SZ<guid>`).
+  Unit tests run on Linux only, so CI's `Windows child processes` job runs it
+  natively: a detached, console-less parent checks that its hidden children
+  get no console window while a plain control child does.
 - **A diagnostic cap must retain the incident.** Erasing the whole debug log
   at its cap, including on restart, lost the preceding failure (#160).
   Regression tests exercise retained line-aligned tails, startup/reload and
@@ -849,6 +879,16 @@ These are failure lessons shared by both hosts, not a replacement for
   The three-process regression forces replacement while a stale inspector waits.
   See the [log recycling design](../../docs/cache-log-runbook.md#log-recycling-design)
   for the upstream policy and concurrency tradeoffs.
+- **Equal words do not prove who answered.** Both models ended a turn with
+  "done", so the latest answer passed for Cursor's and the old checkpoint
+  resumed without the other model's edit. A text match also needs the turn's
+  tool calls to be ours and the request it answered to be the recorded one.
+  A host note is stored as a user message but is no request, nor is the 2.x
+  summary message. Requests can repeat too ("ok" twice), so count how often the
+  text occurs; a compaction takes requests away, so counts from before it say
+  nothing (`answeredElsewhere`, `test/turn-provenance.test.ts`). Unit fixtures
+  agreed with each wrong rule: only live switches with repeated words and a
+  compaction between them showed it (`scripts/live-switch.py`).
 - **A restart snapshot is more than a checkpoint.** Bindings, reachable blobs,
   context, provenance, deferred notes and steer receipts must agree. Preserve
   all blobs if reachability is uncertain (`test/conversation-persistence.test.ts`).
@@ -1177,7 +1217,10 @@ These are failure lessons shared by both hosts, not a replacement for
   subprocess fixtures
   cover long, short and invalid settings while preserving explicit test-owned
   overrides and child-writer inheritance (`test/test-isolation.test.ts`).
-- **Match CI environments.** Narrow PATH fixtures omitted mkdir. Queued
+- **Match CI environments.** Narrow PATH fixtures omitted mkdir. The model
+  switch test hid OpenCode by narrowing PATH and also lost the sandbox's
+  Python. The macOS launcher then failed before the script ran. Resolve the
+  interpreter first (`selectedPython` in `test/review-scripts.test.ts`). Queued
   publication tests once read Linux's `/proc/locks`, which macOS lacks;
   observe the test contender at the real `flock` call after its approval peek,
   while a separate holder owns the lock (`test/review-publish.test.ts`). Files of

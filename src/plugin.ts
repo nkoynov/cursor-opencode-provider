@@ -3,10 +3,12 @@ import type { Auth } from "@opencode-ai/sdk"
 import {
   CURSOR_API_HOST,
   CURSOR_COMPACTION_LATEST_ANSWER_OPTION,
+  CURSOR_COMPACTION_PENDING_OPTION,
   CURSOR_COMPACTION_TOOL_RESULTS_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_DROPPED_VARIANT_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_PROVIDER_ID,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -22,7 +24,7 @@ import {
 } from "./auth-renewal.js"
 import { CursorAuthError } from "./errors.js"
 import { errorMessage, trace } from "./debug.js"
-import { normalizeClassicInterruptedResults } from "./classic-tool-results.js"
+import { normalizeClassicInterruptedResults, replayClassicCursorRows } from "./classic-tool-results.js"
 import { readCache, discoverModels, isCacheFresh } from "./models.js"
 import { modelsToConfig } from "./model-config.js"
 import { loadClassicTools } from "./classic-tools.js"
@@ -42,6 +44,7 @@ import {
 } from "./shell-timeout.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { dispatchHostEventBridge } from "./host-event-bridge.js"
+import { noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
@@ -102,6 +105,36 @@ function stepToolResults(message: unknown): StepToolResult[] {
     }
     return []
   })
+}
+
+type ClassicMessage = { info?: Record<string, unknown>; parts?: unknown }
+
+/** Whether 1.19.6 `message-v2.ts` gives this assistant message to the model: not an empty one, nor a failed one unless aborted. */
+function isModelAnswer({ info, parts }: ClassicMessage): boolean {
+  return Array.isArray(parts) && parts.some((part) => part?.type !== "step-start" && part?.type !== "reasoning")
+    && (!info?.error || (info.error as { name?: unknown }).name === "MessageAbortedError")
+}
+
+/** The user messages after the latest answer or finished summary, with the text 1.19.6 gives the model. */
+function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string; attempted: boolean }> {
+  const pending: Array<{ text: string; attempted: boolean }> = []
+  const attempted = new Set<unknown>()
+  for (const message of [...messages].reverse() as Array<ClassicMessage | undefined>) {
+    const info = message?.info
+    if (info?.role === "assistant") {
+      if (info.summary === true || info.mode === "compaction") {
+        if (info.finish && !info.error) break
+        continue
+      }
+      if (isModelAnswer(message!)) break
+      attempted.add(info.parentID)
+    } else if (info?.role === "user" && Array.isArray(message!.parts)) {
+      const text = message!.parts.flatMap((part) =>
+        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : []).join("\n")
+      if (text) pending.unshift({ text, attempted: attempted.has(info.id) })
+    }
+  }
+  return pending
 }
 
 /**
@@ -226,13 +259,15 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
    * output) or `output-error`; the compaction prompt carries none of them.
    * Also the agent of the newest user message, the session's own agent:
    * approving `plan_exit` adds a `build` user message after its result.
+   * `pending`: the user messages no answer follows yet.
    */
   const compactionFacts = async (sessionID: string): Promise<{
     latestAnswer: "cursor" | "other" | "unknown"
     toolResults: StepToolResult[]
     agent?: string
+    pending: ReturnType<typeof pendingUserMessages>
   }> => {
-    const unknown = { latestAnswer: "unknown" as const, toolResults: [] }
+    const unknown = { latestAnswer: "unknown" as const, toolResults: [], pending: [] }
     if (typeof sessionMessages !== "function") return unknown
     try {
       const response = await sessionMessages.call(sessionClient, { path: { id: sessionID } }) as unknown
@@ -243,6 +278,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       const newestUser = (list as Array<{ info?: Record<string, unknown> } | undefined>)
         .filter((entry) => entry?.info?.role === "user").at(-1)?.info
       const agent = typeof newestUser?.agent === "string" && newestUser.agent ? newestUser.agent : undefined
+      const pending = pendingUserMessages(list)
       let sawCursor = false
       for (let index = list.length - 1; index >= 0; index--) {
         const entry = list[index] as { info?: Record<string, unknown>; parts?: unknown } | undefined
@@ -251,9 +287,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         if (info.summary === true || info.mode === "compaction") {
           // OpenCode creates the summary message before it calls this hook.
           if (!info.finish || info.error) continue
-          return { latestAnswer: info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other", toolResults: [], agent }
+          return { latestAnswer: info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other", toolResults: [], agent, pending }
         }
-        if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [], agent }
+        if (info.providerID !== CURSOR_PROVIDER_ID) return { latestAnswer: "other", toolResults: [], agent, pending }
         const toolResults = stepToolResults(entry)
         // A Cursor turn that failed without running tools may have left the checkpoint where it was.
         // Its older step's results already reached Cursor; replaying them would invent a call.
@@ -261,12 +297,50 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
           sawCursor = true
           continue
         }
-        return { latestAnswer: "cursor", toolResults: sawCursor ? [] : toolResults, agent }
+        return { latestAnswer: "cursor", toolResults: sawCursor ? [] : toolResults, agent, pending }
       }
-      return { latestAnswer: "cursor", toolResults: [], agent }
+      return { latestAnswer: "cursor", toolResults: [], agent, pending }
     } catch {
       return unknown
     }
+  }
+
+  /** Who wrote the last answer of each session's current prompt; its `chat.params` follows. */
+  const promptAnswers = new Map<string, "cursor" | "other">()
+  const recordPromptAnswer = (messages: readonly unknown[]): void => {
+    const entries = messages as ClassicMessage[]
+    const sessionID = entries.at(-1)?.info?.sessionID
+    if (typeof sessionID !== "string") return
+    promptAnswers.delete(sessionID)
+    for (const entry of [...entries].reverse()) {
+      if (entry.info?.role !== "assistant" || !isModelAnswer(entry)) continue
+      promptAnswers.set(sessionID, entry.info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other")
+      return
+    }
+  }
+
+  /** Who wrote each session's finished compaction summary, until `session.compacted` commits it. */
+  const summaryProviders = new Map<string, string>()
+  const recordSummaryProvider = (info: unknown): void => {
+    const message = info as Record<string, unknown>
+    if (message.role !== "assistant" || message.summary !== true || typeof message.sessionID !== "string") return
+    if (message.finish && !message.error && typeof message.providerID === "string") {
+      summaryProviders.set(message.sessionID, message.providerID)
+    } else summaryProviders.delete(message.sessionID)
+  }
+  /**
+   * Another model's summary replaced the history Cursor's conversation holds.
+   * The tail OpenCode 1.x keeps can still end on Cursor's own answer, so the
+   * next prompt cannot show it. The host publishes both events before the
+   * prompt that follows the summary.
+   */
+  const recordCompaction = (sessionID: string, eventID: unknown): void => {
+    const provider = summaryProviders.get(sessionID)
+    summaryProviders.delete(sessionID)
+    if (!provider || provider === CURSOR_PROVIDER_ID || typeof eventID !== "string") return
+    void noteHostHistoryRewrite(opencodeGlobalCacheDir(), sessionID, eventID).catch((error) => {
+      trace(`host compaction: persistence failed: ${errorMessage(error)}`)
+    })
   }
 
   let lastPersistAttempt: string | undefined
@@ -452,6 +526,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
     async dispose() {
       disposeShellCompletions?.()
+      await settleHostHistoryRewrites()
     },
 
     async event({ event }) {
@@ -468,9 +543,15 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
           break
         case "session.deleted":
           forgetShellCompletions(event.properties.info.id)
+          summaryProviders.delete(event.properties.info.id)
+          promptAnswers.delete(event.properties.info.id)
           sessionActivity.removeSession(event.properties.info.id)
           break
+        case "session.compacted":
+          recordCompaction(event.properties.sessionID, (event as { id?: unknown }).id)
+          break
         case "message.updated":
+          recordSummaryProvider(event.properties.info)
           sessionActivity.recordActivity(event.properties.info.sessionID)
           break
         case "message.part.updated":
@@ -491,9 +572,10 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
     },
 
     async "experimental.chat.messages.transform"(_hookInput, output) {
+      recordPromptAnswer(output.messages)
       // The classic host retains the original array and discards hook output.
       // Replace entries with request-only clones, preserving array identity.
-      const normalized = normalizeClassicInterruptedResults(output.messages)
+      const normalized = replayClassicCursorRows(normalizeClassicInterruptedResults(output.messages))
       for (let index = 0; index < output.messages.length; index++) output.messages[index] = normalized[index]
     },
 
@@ -545,6 +627,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       // Carry the canonical OpenCode id so an incompatible Cursor checkpoint
       // is rotated instead of resuming the prior agent's prompt.
       output.options[CURSOR_HOST_AGENT_OPTION] = hookInput.agent
+      const latestAnswer = promptAnswers.get(hookInput.sessionID)
+      if (latestAnswer === undefined || hookInput.agent === "compaction") delete output.options[CURSOR_LATEST_ANSWER_OPTION]
+      else output.options[CURSOR_LATEST_ANSWER_OPTION] = latestAnswer
       const dropped = droppedVariant(hookInput)
       if (dropped === undefined) delete output.options[CURSOR_DROPPED_VARIANT_OPTION]
       else output.options[CURSOR_DROPPED_VARIANT_OPTION] = dropped
@@ -585,6 +670,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
         if (facts.agent) output.options[CURSOR_HOST_AGENT_OPTION] = facts.agent
         else delete output.options[CURSOR_HOST_AGENT_OPTION]
         output.options[CURSOR_COMPACTION_LATEST_ANSWER_OPTION] = facts.latestAnswer
+        if (facts.pending.length > 0) output.options[CURSOR_COMPACTION_PENDING_OPTION] = facts.pending
         if (facts.toolResults.length > 0) output.options[CURSOR_COMPACTION_TOOL_RESULTS_OPTION] = facts.toolResults
       }
     },

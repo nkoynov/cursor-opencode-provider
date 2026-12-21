@@ -23,7 +23,7 @@ Flag these. The Greptile id is the rule id.
 
 `device-identity` (`src/**`, `test/**`). Do not change device-id or client-identity derivation.
 
-`entrypoints` (`src/index.ts`, `src/plugin.ts`, `src/plugin-v2.ts`, `src/plugin-opencode2.ts`, `package.json`). `CursorPluginV2` must not be exported from the package root. The 1.18 plugin loads only through `./plugin/v2`. OpenCode 2.0 loads only through `./plugin/opencode2`.
+`entrypoints` (`src/index.ts`, `src/plugin.ts`, `src/plugin-v2.ts`, `src/plugin-opencode2.ts`, `package.json`). `CursorPluginV2` must not be exported from the package root. The 1.18 plugin loads only through `./plugin/v2`. OpenCode 2.x loads only `src/plugin-opencode2.ts`, through `./server` for an npm install (package name without a subpath) or `./plugin/opencode2` for direct imports.
 
 `provider-boundary` (`src/**`, `test/**`, `package.json`; the review rubric also applies this to the lockfile and published `dist/`). Provider source, tests, package metadata, and published output must not import a compatibility package, detect another host, or alias another provider. Unknown advertised tool names may pass through. Recognizing another host's tool, schema, or result is a blocker.
 
@@ -44,6 +44,10 @@ Flag these. The Greptile id is the rule id.
 `cache-continuity` (`src/context/**`, `src/session.ts`, `src/language-model.ts`, `src/protocol/**`, `src/compaction-run.ts`, `src/host-history-rewrite.ts`, `src/host-steer.ts`, `src/lost-request.ts`, `src/shell-completion.ts`, `src/shell-native.ts`, `src/shell-timeout.ts`, `src/terminal-runner.ts`). A bug fix must not remint a sticky conversation or rewrite frozen RequestContext bytes without a stated reason. Read `docs/cache-log-runbook.md` before judging a cache result.
 
 `changelog` (all files). A user-facing behavior change needs a `CHANGELOG.md` line under `## [Unreleased]`. Pure docs, test, and CI corrections are exempt. Keep released changelog sections immutable.
+
+`path-form` (`src/**`, `test/**`). A file path reported to Cursor or the host keeps the form the request or the staged save named. Containment, permission requests and the write itself use the resolved file; results, receipts, tool output, error text and notes must not switch to the realpath. Compare the form across every reporter of the same file, and test under a symlinked root such as macOS /var, which Linux-only CI cannot see.
+
+`host-forms` (`src/**`, `test/**`). Code that matches text or structure an OpenCode host produces, such as tool output, result envelopes, detached attachments or error text, cites the current release's host source for each major and handles every form that release can deliver, including what the host appends, replaces or drops before the provider sees it. Test each delivered form with the host's exact text. A form the host never delivers to the provider is no requirement, and code for it is not a fix.
 
 ## Review rubric
 

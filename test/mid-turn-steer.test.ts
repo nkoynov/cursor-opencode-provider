@@ -12,7 +12,7 @@ import {
   type CursorRunRecovery,
 } from "../src/language-model.js"
 import { needsHostHistory, recordEarlySteer } from "../src/host-steer.js"
-import { CursorRunInterruptedError, lastFrameArrival, noteFrameArrivalForTests } from "../src/transport/connect.js"
+import { CursorRunInterruptedError, lastFrameArrival, recordFrameArrivalForTests } from "../src/transport/connect.js"
 import { createCursor } from "../src/index.js"
 import { billingLedger } from "../src/billing.js"
 import { getCheckpoint, setCheckpoint } from "../src/protocol/checkpoint.js"
@@ -841,7 +841,7 @@ describe("Run recovery around a mid-turn user message", () => {
     ]
     const queued = [completed("call_1"), completed("call_2"), checkpoint].map((make) => {
       const frame = make()
-      noteFrameArrivalForTests(frame)
+      recordFrameArrivalForTests(frame)
       return () => frame
     })
     cases.push(["queued-before-result", queued, false])

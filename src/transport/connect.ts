@@ -209,8 +209,11 @@ export async function unaryAvailableModels(
   )
 }
 
-/** Account usage reads Cursor IDE's usage view makes (`usageDataService`); both take an empty request. */
-export type DashboardUsageMethod = "GetCurrentPeriodUsage" | "GetPlanInfo" | "GetFilteredUsageEvents"
+/**
+ * Account usage reads: those Cursor IDE's usage view makes (`usageDataService`),
+ * and `GetMe`, whose team Cursor CLI's `/usage` reads for an Enterprise account.
+ */
+export type DashboardUsageMethod = "GetCurrentPeriodUsage" | "GetPlanInfo" | "GetFilteredUsageEvents" | "GetMe"
 
 export async function unaryDashboard(
   method: DashboardUsageMethod,
@@ -1292,8 +1295,10 @@ export function lastFrameArrival(): number {
   return lastArrival
 }
 
-export function noteFrameArrivalForTests(frame: object): void {
-  frameArrivals.set(frame, ++lastArrival)
+export function recordFrameArrivalForTests(frame: object): number {
+  const arrival = ++lastArrival
+  frameArrivals.set(frame, arrival)
+  return arrival
 }
 
 export async function bidiRunStream(

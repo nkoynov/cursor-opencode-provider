@@ -42,8 +42,38 @@ operator's store. Enable provider debug logs for each run.
 
 ## OpenCode 2.x foreign compaction
 
-Use stock OpenCode 2.1.4 with the rebuilt plugin and provider, isolated host
-state, and debug logs. Configure a compaction model from another provider.
+Use the latest stock OpenCode 2.x with the rebuilt plugin and provider, isolated
+host state and debug logs. Configure `agents.compaction.model` with an OpenAI
+Chat-compatible model from another provider.
+
+- With `CURSOR_OPENCODE2_NATIVE_COMPACTION` unset, compact a session with a
+  provider-executed Cursor edit row and a normal tool call. Inspect the Chat
+  request for the edit outcome once, plus the paired normal call and
+  result. Confirm the stored Cursor row is unchanged.
+- Have Cursor create three files in one parallel step, which stores deferred
+  rows, then switch to a Responses model. No message may come between a call
+  and its output. Repeat on OpenCode 1.x.
+- End a Cursor turn and the other model's turn with the same word, then return
+  to Cursor. It must know the other model's edits. Repeat with the same request
+  for both, after a restart, and after a Cursor compaction.
+- On OpenCode 1.x, compact with Cursor so that the host keeps recent turns. The
+  next turns must stay on Cursor's conversation.
+- Compact with the other model and stop OpenCode at once. After a restart
+  Cursor must rebuild from the host's history.
+- Let OpenCode compact a Cursor session by itself, with a Cursor and with the
+  other summary model. It must compact once, also when the turns it kept end on
+  Cursor's own answer. Repeat with a history too long for the Cursor model.
+
+`python3 -B scripts/live-switch.py` runs these checks and the parallel-file one
+on both majors against a scripted other model
+([scenarios](review-harness.md#model-switch-scenarios)).
+
+- Restart with `CURSOR_OPENCODE2_NATIVE_COMPACTION=1`. Run `/compact` before
+  another prompt, then exercise automatic compaction and overflow. Check the
+  saved summary model and variant, one Cursor summary per compaction, warm
+  continuation and no foreign summary request. Background preparation must
+  decline without a summary Run. Switch away from Cursor and check that the
+  configured agent handles compaction. Unset the flag for the remaining checks.
 
 1. Build a Cursor conversation, compact it, and retain recent Cursor messages
    after the summary. Confirm the next Run uses a new conversation id, the same
@@ -123,7 +153,7 @@ isolated host state, and provider debug logs. Use Cursor's own summary path
 
 Install and leftover-dump cleanup: [OpenCode 2.x setup](./opencode-2.md) ([safe transition](./opencode-2.md#safe-transition)).
 
-1. Load only `cursor-opencode-provider/plugin/opencode2` in stock 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`; use a `$OPENCODE_CONFIG_DIR/plugins/<name>/` package directory, not a bare `.js` path).
+1. Load only the 2.x plugin in stock 2.x: `cursor-opencode-provider` (no subpath) from npm, or a local build (prefer a dedicated `OPENCODE_CONFIG_DIR`; for a local build use a `$OPENCODE_CONFIG_DIR/plugins/<name>/` package directory, not a bare `.js` path).
 2. Confirm Cursor auth + models: `/connect` → Cursor, then Cursor models in the picker (in-memory `ctx.provider` inventory). There must be no leftover `providers.cursor` in `opencode.json`. Filter picker by provider Cursor if needed (`time.released` is `0`).
 3. Enter plan mode (Tab to Plan, or ask the model to switch). If the model uses SwitchMode from the build agent, that Run should end and a Plan-agent turn should start (`host-agent-mode: switched`); CreatePlan belongs in that Plan turn.
 4. Verify the plan is written to the Plan directory, the plan appears in the transcript before the advertised `question` approval prompt, and the session is the Plan agent.
@@ -225,6 +255,12 @@ Use `docs/cache-log-runbook.md` for exact fields and handoff evidence.
 3. Cover blank lines, substring changes, existing-file replacement, LF and CRLF.
    1.x targeted edits retain the existing newline convention; 2.x patch requests
    that would lose CRLF must return a typed refusal and leave the file unchanged.
+   With native `edit`, change one line in a large CRLF file through an LF-only
+   correlated write. Check that the host receives just the unique replacement
+   and the resulting file retains CRLF. Check an explicit EOL-only edit separately.
+   Repeat with a UTF-8 BOM and change the first line. Check repeated lines with
+   mixed endings for wrong-line edits, including a refusal when a 1.x match
+   would require a bare LF. Confirm that refusal never falls back to `write`.
 4. Switch to a model/turn that permits native edit/write, then back. Verify
    translation follows the current permitted catalog, including edit-only and
    restricted turns; a frozen advertisement must not authorize a forbidden tool.

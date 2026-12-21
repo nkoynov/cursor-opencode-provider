@@ -17,8 +17,9 @@ publication or an explicit discard instruction; routine cleanup and denial of
 publication do not authorize deletion. See [artifact retention](pr-review.md#artifact-retention).
 
 On re-review, read earlier threads and replies and verify them against the
-current head. Update this reviewer's existing summary post with the current
-verdict and reviewed head; do not add a duplicate summary post. Current-diff
+current head. On the same head, update this reviewer's existing summary post
+with the current verdict; on a new head, post a new summary on that head that
+supersedes it. Only one current summary may remain. Current-diff
 findings must remain native inline code threads, with their anchors verified
 on readback. The exact
 replacement and existing-post target need a new approved preview, as the
@@ -31,7 +32,7 @@ or outdated anchor is not evidence that a defect is fixed.
 
 - A new path logs, persists, fixtures, or sends a token, API key, refresh token, or device identifier.
 - Device-id or client-identity derivation changes.
-- The package entrypoint contract breaks. `CursorPluginV2` stays off the root export. The 1.18 plugin loads through `cursor-opencode-provider/plugin/v2`. OpenCode 2.x loads through `cursor-opencode-provider/plugin/opencode2`.
+- The package entrypoint contract breaks. `CursorPluginV2` stays off the root export. The 1.18 plugin loads through `cursor-opencode-provider/plugin/v2`. OpenCode 2.x loads `src/plugin-opencode2.ts`: an npm install through `./server`, by package name without a subpath, and direct imports through `./plugin/opencode2`.
 - `src/`, tests, package metadata, the lockfile, or published `dist/` import a compatibility package, detect another host, or alias another provider. Unknown advertised tool names may pass through. Recognizing another host's tool, schema, or result is a blocker.
 - Protocol encode or decode changes without an independent fixture or captured wire bytes. A test that only round-trips through the same schema is not evidence.
 - The change widens what the provider can execute or access without an explicit documented option.
@@ -49,6 +50,7 @@ or outdated anchor is not evidence that a defect is fixed.
 - A user-facing behavior change has no `CHANGELOG.md` line under `## [Unreleased]` (pure docs/test/CI corrections are exempt).
 - A version bump, tag, or publish is present without a successful pricing generation and changelog finalization in the same change.
 - A runtime fix leaves an unmet requirement in OpenCode 1.x or OpenCode 2.x. Verify both majors' consumed representations on base and head; a major that already satisfies the contract may correctly remain unchanged. Missing edits or an ignored shared field alone do not establish an incomplete fix. An inaccurate PR claim is a separate finding from a runtime defect.
+- Code matches text or structure an OpenCode host produces without citing that major's current host source, or misses a form that release delivers, including what the host appends, replaces or drops before the provider sees it. Each delivered form needs a test with the host's exact text; code for a form the host never delivers is not a fix.
 - A bug fix remints a sticky conversation or rewrites frozen RequestContext bytes without a stated reason. Read [docs/cache-log-runbook.md](cache-log-runbook.md) before calling a cache result.
 
 ## Nits

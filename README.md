@@ -17,7 +17,7 @@ One package. Other hosts adapt through [OCP](https://github.com/oakimov/opencode
 | Coding agent | How this package runs |
 |---|---|
 | **OpenCode 1.x** | Native plugin — [setup](docs/opencode-1.md) |
-| **OpenCode 2.x** | `cursor-opencode-provider/plugin/opencode2` — [setup](docs/opencode-2.md) |
+| **OpenCode 2.x** | Native plugin — [setup](docs/opencode-2.md) |
 | **Kilo / MiMo Code** | Unchanged via OCP's OpenCode-clone layer |
 | **pi / oh-my-pi** | Unchanged via `@opencode-compat/pi-bridge` |
 | **DeepSeek Harness** | Unchanged via `@opencode-compat/dsh-bridge` |
@@ -56,7 +56,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 | Host | Guide |
 |------|--------|
 | **OpenCode 1.x** | [docs/opencode-1.md](docs/opencode-1.md) — classic `plugin`, optional 1.18 `plugin/v2` |
-| **OpenCode 2.x** | [docs/opencode-2.md](docs/opencode-2.md) — `plugin/opencode2` only |
+| **OpenCode 2.x** | [docs/opencode-2.md](docs/opencode-2.md) — package name in `plugins`, no subpath |
 | **Other agents** | [Coding-agent compatibility](#coding-agent-compatibility) |
 
 Do not load the 1.x and 2.x entrypoints in the same host.
@@ -74,13 +74,13 @@ OpenCode 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`):
 
 ```json
 {
-  "plugins": ["cursor-opencode-provider/plugin/opencode2"]
+  "plugins": ["cursor-opencode-provider@latest"]
 }
 ```
 
 ```bash
 npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
-# pin if desired: cursor-opencode-provider@0.9.0
+# pin if desired: cursor-opencode-provider@0.10.0
 ```
 
 From source: `git clone … && bun install && bun run build`. Local clones, `plugin/v2`, and leftover `providers.cursor` cleanup are in the host guides.
@@ -138,11 +138,20 @@ Context limits prefer live `AvailableModels`, then the generated Cursor docs tab
 
 Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
 
+While one or more GenerateImage calls are open, an image write without a call id is protected even if its bytes match an attachment. For example, if two different images target `assets/sample.png`:
+
+| Second write | Result |
+| --- | --- |
+| Alternate path approved and saved | The first image stays at `assets/sample.png`. The second write reports `assets/sample-<hash12>.png` (with a numeric suffix if needed). |
+| Alternate path refused or save failed | The first image stays in place. The error names the last path attempted. |
+
+The saver requests permission for the alternate path. Only a unique generation can acknowledge the result for automatic recovery. Explicit writes with their own call id retain their overwrite behavior.
+
 Max mode follows Cursor's variant markers (including `*-1m` and other max tiers) or `providerOptions.cursor.maxMode`. There is no separate Max Mode chrome in OpenCode.
 
 #### Compaction
 
-On a Cursor model, OpenCode compaction uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. See the [OpenCode 2.x guide](docs/opencode-2.md#compaction-with-another-provider).
+When Cursor is the compaction model, OpenCode uses Cursor's own `summarize_action`. Mid-turn compaction ends the held turn first. It summarizes in place when Cursor's checkpoint covers the host history, and imports the transcript first when the checkpoint lacks it. OpenCode 2.x answers the `compaction` hook with that summary. Compaction on another provider rebases the next Cursor turn from the compacted host history. OpenCode 2.x honors `agents.compaction.model` by default. To keep Cursor sessions on native compaction while other sessions use the configured model, set [`CURSOR_OPENCODE2_NATIVE_COMPACTION=1`](docs/opencode-2.md#compaction-with-another-provider) before starting OpenCode.
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
@@ -159,6 +168,16 @@ or turn end. The second can still be a reasoning summary. Other unmarked
 styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
 never promote thinking. As with other text, a visible note can enter assistant
 history when a conversation is rebuilt.
+
+### apply_patch / patch on GPT models
+
+The current tool catalog determines whether a file change uses native `edit`
+or a patch. For a correlated native edit, an LF reply for a CRLF file no longer
+puts unchanged lines in history just because the line endings differ. Native
+edits match text without the file’s leading UTF-8 byte order mark. The provider
+checks for overlapping matches and refuses unsafe mixed-ending edits on 1.x.
+Direct writes and explicit line-ending changes keep their original handling.
+See [OpenCode 1.x](docs/opencode-1.md) and [OpenCode 2.x](docs/opencode-2.md).
 
 ## Programmatic usage
 
@@ -182,7 +201,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 
 | Variable | Description |
 |----------|-------------|
-| `CURSOR_WEBSITE_URL` | OAuth login base (default `https://cursor.com`) |
+| `CURSOR_WEBSITE_URL` | OAuth login base (default `https://cursor.com`). For accounts without plan usage, OpenCode 2.x also sends the session cookie to this origin for the [usage summary](docs/opencode-2.md#usage-limits). Use a trusted HTTPS origin. HTTP works only on loopback. |
 | `CURSOR_API_BASE_URL` | Auth / models / `GetServerConfig` (default `https://api2.cursor.sh`) |
 | `CURSOR_PROVIDER_RPC_TIMEOUT_MS` | Per-attempt budget of `AvailableModels` / `GetServerConfig` (default 5000, at most 600000); a failed attempt is tried once more, and the 2.x cold-start readiness budget grows with it |
 | `CURSOR_GET_SERVER_CONFIG_TELEMETRY` | `1` / `true` to opt GetServerConfig into telemetry |
@@ -202,6 +221,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `CURSOR_AGENT_TRANSCRIPTS_FOLDER` | Existing directory advertised as past-chat transcripts; frozen per conversation |
 | `CURSOR_OPENCODE2_DEV_ENTRY` | Absolute built entry for local 2.x (`aisdk:file://…`); set before `opencode2 service start` |
 | `CURSOR_OPENCODE2_USE_LOCAL_DIST` | Local 2.x build publishes its `dist/index.js` unless `0`; `DEV_ENTRY` wins |
+| `CURSOR_OPENCODE2_NATIVE_COMPACTION` | `1` / `true` keeps Cursor sessions on Cursor when the 2.x compaction agent uses another provider |
 | `CURSOR_OPENCODE2_TODOS` | `1` / `true` registers in-memory 2.x `todowrite` / `todoread` |
 | `XDG_CACHE_HOME` / `XDG_DATA_HOME` | Native OpenCode cache / auth roots when no bridge or `cacheDir` |
 
@@ -244,7 +264,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `.` | `createCursor`, classic plugin |
 | `./plugin` | Classic OpenCode 1.x plugin |
 | `./plugin/v2` | OpenCode 1.18 v2 (load beside classic) |
-| `./plugin/opencode2` / `./server` | OpenCode 2.x plugin (`server` also re-exports classic for the 1.18 loader) |
+| `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
 | `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
