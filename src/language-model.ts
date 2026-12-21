@@ -4294,13 +4294,26 @@ async function startSession(
           checkpoint: conversationState,
           text: userText,
           latest: liveText,
+          // What a compaction left waiting is still in no host message.
+          unsent: !!lost?.unsent && userText !== liveText,
         })
       }
     } else {
       trace(`lost request: kept out of a Run whose prompt does not hold it sessionKey=${sessionKey}`)
     }
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
-    dropLostRequest(sessionKey)
+    const lost = peekLostRequest(sessionKey)
+    if (continuesInterruptedTurn && liveTurn && lost?.unsent) {
+      // The host history this Run rebuilds from holds that request only inside its summary copy: send it again.
+      const notes = liveTurnHostNotes(prompt.slice(liveTurn.start))
+        .filter((note) => !backgroundNotes?.settled.has(note) && !lost.text.includes(note))
+      userText = [lost.text, ...notes].join("\n\n")
+        + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
+      carriedRequest = userText
+      trace(`lost request: the rebuilt Run sends the request a compaction left waiting sessionKey=${sessionKey}`)
+    } else {
+      dropLostRequest(sessionKey)
+    }
   }
   if (lifecycle) userText = textOnlyTurnText(baseSystemPrompt, userText)
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder

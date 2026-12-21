@@ -2600,6 +2600,30 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(3)).toContain("First\n\nSecond\n\nThird")
     })
 
+    it.each([
+      ["resource_exhausted", [summaryCopy()], "First\n\nSecond"],
+      ["unavailable", [summaryCopy()], "First\n\nSecond"],
+      ["internal", [summaryCopy(), user("Third")], "First\n\nSecond\n\nThird"],
+    ])("is sent again by the turn's own retry after a %s failure before Cursor checkpointed it", async (code, prompt, expected) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, code)
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      expect(textOf(await read({ prompt, tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 })))).toBe("Cursor answer")
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) {
+        expect(times(sentText(index), expected)).toBe(1)
+        expect(sentText(index)).not.toContain(COMPACTION_CONTINUE_TEXT)
+        expect(sentText(index)).not.toContain("Continue the interrupted turn")
+      }
+      // Cursor has it now.
+      await read({ prompt: [...prompt, assistant("Cursor answer"), user("Next")], tools })
+      expect(sentText(4)).toStartWith("Next")
+      expect(sentText(4)).not.toContain("First")
+    })
+
     it("is sent after a restart", async () => {
       script = (run, message) => answer(run, message)
       await read({ prompt: [user("Hello")], tools })
