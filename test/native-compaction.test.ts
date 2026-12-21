@@ -2624,6 +2624,43 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(4)).not.toContain("First")
     })
 
+    it.each(["lost", "restart"] as const)("stays the task of a Run rebuilt while its tool runs (%s)", async (how) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2) {
+          if (message.run_request) {
+            run.send({ conversation_checkpoint_update: checkpoint(61) })
+            run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+          } else if (message.exec_client_message) {
+            // Cursor ends the Run without its turn.
+            run.end()
+          }
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const call = (await read({ prompt: [summaryCopy()], tools })).find((part) => part.type === "tool-call")
+      expect(times(sentText(2), "What is the code?")).toBe(1)
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      if (how === "restart") {
+        await restart()
+        resetTurnProvenanceForTests()
+      }
+      await read({ prompt: [
+        summaryCopy(),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      ], tools })
+      const rebuilt = runs.at(-1)!.request
+      expect(rebuilt.conversation_id).not.toBe(runs[2]!.request.conversation_id)
+      const seed = seedText(rebuilt.action.user_message_action)
+      expect(times(seed, "What is the code?")).toBe(1)
+      // The request comes after the summary and before the call it led to.
+      expect(seed.indexOf("CURSOR SUMMARY")).toBeLessThan(seed.indexOf("What is the code?"))
+      expect(seed.indexOf("What is the code?")).toBeLessThan(seed.indexOf("built"))
+    })
+
     it("is resent with the notes that rode along when Cursor's model switch stops that Run", async () => {
       const answerText = "OPUS 4.8 ANSWER"
       const stored = new Uint8Array(Buffer.from(JSON.stringify({

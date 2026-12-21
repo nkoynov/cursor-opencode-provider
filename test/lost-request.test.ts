@@ -61,6 +61,21 @@ describe("lost requests", () => {
     expect(hasLostRequest("ses")).toBe(true)
   })
 
+  it("keeps a waiting request a checkpoint took, across a restart, until a turn on that checkpoint", () => {
+    const summary = Uint8Array.from([1])
+    const taken = Uint8Array.from([2])
+    rememberLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint: summary, text: "waiting", unsent: true })
+    noteCheckpoint("ses", taken)
+    expect(peekLostRequest("ses")).toMatchObject({ text: "waiting", unsent: true, held: true })
+    const saved = serializeLostRequest("ses")
+    resetLostRequestsForTests()
+    restoreLostRequest("ses", saved)
+    expect(peekLostRequest("ses")?.held).toBe(true)
+    expect(carryLostRequest({ sessionKey: "ses", conversationId: "conv", checkpoint: taken, text: "Next", rebuildFromHistory: false }))
+      .toBe("Next")
+    expect(hasLostRequest("ses")).toBe(false)
+  })
+
   it("prepends text Cursor never checkpointed, and drops it on a newer checkpoint, stop, or history rebuild", () => {
     const checkpoint = Uint8Array.from([1, 2, 3])
     remember("ses", "conv", checkpoint, "first request")

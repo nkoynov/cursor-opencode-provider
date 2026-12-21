@@ -4248,6 +4248,10 @@ async function startSession(
     )
   }
   let carriedRequest: string | undefined
+  // A request a compaction left waiting that a Run took up: Cursor's checkpoint holds it, or the host shows a reply after the copy.
+  const compactionRequest = sessionKey ? peekLostRequest(sessionKey) : undefined
+  const takenUp = compactionRequest?.unsent && (compactionRequest.held || answeredAfterSummaryCopy(prompt))
+    ? compactionRequest : undefined
   // A resumed Run continues the turn its checkpoint already holds, so it neither carries nor re-keys the record.
   if (sessionKey && liveTurn && !recovery) {
     // A Run without a checkpoint seeds the host history, which already holds
@@ -4304,7 +4308,7 @@ async function startSession(
     }
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
     const lost = peekLostRequest(sessionKey)
-    if (continuesInterruptedTurn && liveTurn && lost?.unsent) {
+    if (continuesInterruptedTurn && liveTurn && lost?.unsent && !takenUp) {
       // The host history this Run rebuilds from holds that request only inside its summary copy: send it again.
       const notes = liveTurnHostNotes(prompt.slice(liveTurn.start))
         .filter((note) => !backgroundNotes?.settled.has(note) && !lost.text.includes(note))
@@ -4312,7 +4316,7 @@ async function startSession(
         + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
       carriedRequest = userText
       trace(`lost request: the rebuilt Run sends the request a compaction left waiting sessionKey=${sessionKey}`)
-    } else {
+    } else if (!takenUp) {
       dropLostRequest(sessionKey)
     }
   }
@@ -4352,6 +4356,7 @@ async function startSession(
     ...(fallbackReply ? { omit: { start: fallbackReply.turnStart, end: fallbackReply.stopIndex } } : {}),
     seeds,
   })
+  if (takenUp && !conversationState && !isCompaction) placeAfterSummaryCopy(history, prompt, takenUp.text)
   const userTurnHostNotes = prepareUserTurnHostNotes({
     sessionKey,
     prompt,
@@ -11666,6 +11671,22 @@ function extractAssistantHistoryText(
     }
   }
   return texts.join("\n")
+}
+
+function answeredAfterSummaryCopy(prompt: LanguageModelV3CallOptions["prompt"]): boolean {
+  const copy = prompt.map(isHostSummary).lastIndexOf(true)
+  return copy >= 0 && prompt.slice(copy + 1).some((message) => message.role === "assistant")
+}
+
+/** A request a compaction left waiting is in no host message: a history rebuild puts it after the summary copy. */
+function placeAfterSummaryCopy(
+  history: SeedHistoryMessage[], prompt: LanguageModelV3CallOptions["prompt"], request: string,
+): void {
+  const copy = [...prompt].reverse().find(isHostSummary)
+  const copyText = copy && extractUserText(copy as unknown as Record<string, unknown>)
+  if (!copyText || history.some((message) => message.content.includes(request))) return
+  const seed = history.find((message) => message.role === "user" && message.content.includes(copyText))
+  if (seed) seed.content = seed.content.replace(copyText, () => `${copyText}\n\n${request}`)
 }
 
 function appendSeedHistory(
