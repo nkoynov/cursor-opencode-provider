@@ -2697,6 +2697,55 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sent).not.toContain("ABANDONED TASK")
     })
 
+    it("stays dropped after a restart when the first Run on the rewritten history fails before it opens", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "internal")
+        answer(run, message)
+      }
+      const mini = { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } }
+      await read({ prompt: [user("Hello")], tools, providerOptions: mini })
+      await compaction([...turn, user("ABANDONED TASK")], { ...HOOK, ...mini.cursor })
+      await read({ prompt: [realCopy()], tools, providerOptions: mini }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await settleRunSavesForTests()
+      await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+      // Its seed is over the model's cutoff, so that Run never opens.
+      const longCopy = user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n\n<recent-context>\n[Assistant]: "
+        + "lorem ipsum dolor sit amet ".repeat(8_000) + "\n</recent-context>\n</conversation-checkpoint>")
+      const failed = await read({ prompt: [longCopy, user("Brand new task")], tools, providerOptions: mini })
+        .then(() => undefined, (error: unknown) => error)
+      expect(failed).toBeInstanceOf(Error)
+      expect(runs).toHaveLength(3)
+      await settleRunSavesForTests()
+      await restart()
+      const otherCopy = user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>")
+      await read({ prompt: [otherCopy, user("Brand new task")], tools })
+      expect(sentText(runs.length - 1)).not.toContain("ABANDONED TASK")
+    })
+
+    it("survives a restart after its rebuilt Run fails before it opens", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return blobMiss(run)
+        answer(run, message)
+      }
+      const mini = { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } }
+      // OpenCode 2.6 keeps the newest messages verbatim in its copy: a long one makes a seed over the model's cutoff.
+      const longCopy = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+        + "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[Assistant]: " + "lorem ipsum dolor sit amet ".repeat(8_000)
+        + "\n</recent-context>\n</conversation-checkpoint>")
+      await read({ prompt: [user("Hello")], tools, providerOptions: mini })
+      await compaction([...turn, user("What is the code?")], { ...HOOK, ...mini.cursor })
+      const failed = await read({ prompt: [longCopy], tools, providerOptions: mini }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 }))
+        .then(() => undefined, (error: unknown) => error)
+      expect(failed).toBeInstanceOf(Error)
+      expect(runs).toHaveLength(3)
+      await settleRunSavesForTests()
+      await restart()
+      await read({ prompt: [summaryCopy(), user("Go on")], tools })
+      const sent = sentText(runs.length - 1)
+      expect(sent).toStartWith("What is the code?")
+      expect(times(sent, "Go on")).toBe(1)
+    })
+
     it.each([
       ["bare", "internal", summaryCopy], ["2.6", "internal", realCopy], ["bare", "blob miss", summaryCopy], ["2.6", "blob miss", realCopy],
     ])("sends the summary once after a restart when the first Run fails (%s copy, %s)", async (_shape, how, copy) => {

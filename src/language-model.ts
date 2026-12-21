@@ -3957,7 +3957,8 @@ type UnsentRunUndo = { restoreContextEpoch?: () => void }
 
 /**
  * A reset replaces the saved conversation too. Steer receipts, waiting host
- * notes and shell watches belong to the session, not to the replaced checkpoint,
+ * notes, shell watches and a request a compaction left waiting belong to the
+ * session, not to the replaced checkpoint,
  * and this turn can still fail before its Run opens: save them with the new
  * conversation, which a restart then seeds from host history. With none of them,
  * nothing is kept.
@@ -3970,7 +3971,7 @@ async function replaceSavedConversation(
   deferCheckpointHostNotes(sessionKey)
   try {
     if (!serializeEarlySteers(sessionKey) && undeliveredHostNotes(sessionKey).length === 0
-      && !encodeShellCompletions(sessionKey)) {
+      && !encodeShellCompletions(sessionKey) && !peekLostRequest(sessionKey)?.unsent) {
       await clearPersistedConversationState(cacheDir, sessionKey, bound.previousId)
       return
     }
@@ -4173,6 +4174,8 @@ async function startSession(
   if (bound.reset) {
     if (sessionKey && !isCompaction) {
       forgetHeldHistoryImages(sessionKey)
+      // A history the host rewrote, or another model's turns, replace a request a compaction left waiting.
+      if (resetState.reset || foreignHistory) dropLostRequest(sessionKey)
       await replaceSavedConversation(cacheDir, sessionKey, bound, workspaceRoot, mergedConfig)
     }
     trace(
