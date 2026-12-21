@@ -4266,8 +4266,8 @@ async function startSession(
         ? carryLostRequest({ sessionKey, conversationId, checkpoint: conversationState, text: ".", rebuildFromHistory })
         : "."
       if (waiting !== ".") {
-        carriedRequest = waiting
         userText = [waiting, liveTurn.text].filter((text) => text && text !== ".").join("\n\n")
+        carriedRequest = userText
         trace(`lost request: sent the request a compaction left waiting sessionKey=${sessionKey} conversationId=${conversationId}`)
       } else {
         // No host message holds the continue text, so a record of it would keep every later request out.

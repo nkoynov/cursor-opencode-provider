@@ -2624,6 +2624,46 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(4)).not.toContain("First")
     })
 
+    it("is resent with the notes that rode along when Cursor's model switch stops that Run", async () => {
+      const answerText = "OPUS 4.8 ANSWER"
+      const stored = new Uint8Array(Buffer.from(JSON.stringify({
+        role: "assistant", id: "1", content: [{ type: "text", text: answerText }],
+        providerOptions: { cursor: { anthropicNativeContent: JSON.stringify([
+          { type: "fallback", from: { model: "claude-opus-5-5" }, to: { model: "claude-opus-4-8" } },
+          { type: "text", text: answerText },
+        ]) } },
+      })))
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) {
+          run.send({ interaction_update: { text_delta: { text: answerText } } })
+          run.send({ kv_server_message: { id: 1, set_blob_args: {
+            blob_id: crypto.createHash("sha256").update(stored).digest(), blob_data: stored,
+          } } })
+          run.send({ conversation_checkpoint_update: checkpoint(2) })
+          run.send({ interaction_update: { step_completed: { step_id: 1, step_duration_ms: 5 } } })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return
+        }
+        if (runs.indexOf(run) === 2) {
+          if (message.conversation_action?.cancel_action) run.end()
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const opus = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root })
+        .languageModel("claude-opus-5-5")
+      const note = user("<system-update>\nNOTE-77\n</system-update>")
+      const stopped = textOf(await read({ prompt: [summaryCopy(), note], tools }, SESSION, opus))
+      expect(stopped).toContain("**Stopped:**")
+      await read({ prompt: [summaryCopy(), note, assistant(stopped), user("continue with opus 4.8")], tools }, SESSION, opus)
+      // The reply resends the stopped turn's request as that Run sent it.
+      expect(sentText(runs.length - 1)).toBe(sentText(2))
+      expect(times(sentText(2), "What is the code?")).toBe(1)
+      expect(sentText(2)).toContain("NOTE-77")
+    })
+
     it("is sent after a restart", async () => {
       script = (run, message) => answer(run, message)
       await read({ prompt: [user("Hello")], tools })
