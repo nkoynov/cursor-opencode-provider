@@ -4249,7 +4249,9 @@ async function startSession(
   }
   let carriedRequest: string | undefined
   // A request the host compacted before sending sits only inside the summary copy, until a checkpoint holds it.
-  const waiting = sessionKey && liveTurn && !isCompaction && !fallbackReply?.override ? peekLostRequest(sessionKey) : undefined
+  // A history the host rewrote, or another model's turns, replace that request: the record is dropped below.
+  const waiting = sessionKey && liveTurn && !isCompaction && !fallbackReply?.override && !resetState.reset && !foreignHistory
+    ? peekLostRequest(sessionKey) : undefined
   const copyIndex = waiting?.unsent ? prompt.map(isHostSummary).lastIndexOf(true) : -1
   const sendsWaiting = !!waiting && copyIndex >= liveTurn!.start && (conversationState?.length
     ? !recovery && waiting.conversationId === conversationId && waiting.checkpointKey === checkpointKey(conversationState)

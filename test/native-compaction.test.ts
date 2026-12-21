@@ -2674,6 +2674,30 @@ describe("compaction when the checkpoint is missing host history", () => {
     })
 
     it.each([
+      ["another provider's compaction", false], ["another provider's compaction", true], ["the host's rewrite option", false],
+    ])("is dropped when %s replaces the history before Cursor got it (restart: %p)", async (how, restarted) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "internal")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("ABANDONED TASK")], HOOK)
+      await read({ prompt: [realCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      expect(sentText(2)).toStartWith("ABANDONED TASK")
+      await settleRunSavesForTests()
+      const option = how === "the host's rewrite option"
+      if (!option) await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+      if (restarted) await restart()
+      const otherCopy = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+        + "<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n\n<recent-context>\n[User]: Hello\n</recent-context>\n</conversation-checkpoint>")
+      await read({ prompt: [otherCopy, user("Brand new task")], tools,
+        ...(option ? { providerOptions: { cursor: { [CURSOR_HISTORY_REWRITE_OPTION]: true } } } : {}) })
+      const sent = sentText(runs.length - 1)
+      expect(times(sent, "Brand new task")).toBe(1)
+      expect(sent).not.toContain("ABANDONED TASK")
+    })
+
+    it.each([
       ["bare", "internal", summaryCopy], ["2.6", "internal", realCopy], ["bare", "blob miss", summaryCopy], ["2.6", "blob miss", realCopy],
     ])("sends the summary once after a restart when the first Run fails (%s copy, %s)", async (_shape, how, copy) => {
       script = (run, message) => {
