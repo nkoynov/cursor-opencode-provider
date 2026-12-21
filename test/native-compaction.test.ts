@@ -2600,13 +2600,23 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(3)).toContain("First\n\nSecond\n\nThird")
     })
 
+    const note = user("<system-update>\nNOTE-88\n</system-update>")
+    // Cursor asks for a blob of the summary's checkpoint this client does not hold, then fails.
+    const blobMiss = (run: Run) => {
+      run.send({ kv_server_message: { id: 0, get_blob_args: { blob_id: Uint8Array.from({ length: 32 }, (_, i) => 200 + (i % 50)) } } })
+      rejectRun(run, "internal")
+    }
+
     it.each([
       ["resource_exhausted", [summaryCopy()], "First\n\nSecond"],
       ["unavailable", [summaryCopy()], "First\n\nSecond"],
       ["internal", [summaryCopy(), user("Third")], "First\n\nSecond\n\nThird"],
+      ["internal", [summaryCopy(), note], "First\n\nSecond\n\n<system-update>\nNOTE-88\n</system-update>"],
+      ["blob miss", [summaryCopy()], "First\n\nSecond"],
+      ["blob miss", [summaryCopy(), user("Third")], "First\n\nSecond\n\nThird"],
     ])("is sent again by the turn's own retry after a %s failure before Cursor checkpointed it", async (code, prompt, expected) => {
       script = (run, message) => {
-        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, code)
+        if (runs.indexOf(run) === 2 && message.run_request) return code === "blob miss" ? blobMiss(run) : rejectRun(run, code)
         answer(run, message)
       }
       await read({ prompt: [user("Hello")], tools })
@@ -2617,7 +2627,13 @@ describe("compaction when the checkpoint is missing host history", () => {
         expect(times(sentText(index), expected)).toBe(1)
         expect(sentText(index)).not.toContain(COMPACTION_CONTINUE_TEXT)
         expect(sentText(index)).not.toContain("Continue the interrupted turn")
+        expect(sentText(index)).not.toContain("CURSOR SUMMARY")
       }
+      // The retry rebuilds from the summary copy and sends the rest once, as the request.
+      const seed = (runs[3]!.request.action.user_message_action.prepend_user_messages as Array<{ text: string }>)
+        .map((part) => part.text).join("\n\n")
+      expect(seed).toContain("CURSOR SUMMARY")
+      for (const part of ["First", "Third", "NOTE-88"]) expect(seed).not.toContain(part)
       // Cursor has it now.
       await read({ prompt: [...prompt, assistant("Cursor answer"), user("Next")], tools })
       expect(sentText(4)).toStartWith("Next")

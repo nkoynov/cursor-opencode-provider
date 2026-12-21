@@ -4248,6 +4248,8 @@ async function startSession(
     )
   }
   let carriedRequest: string | undefined
+  // Where the seed of a rebuilt Run that resends a compaction's waiting request ends: after the summary copy.
+  let waitingSeedEnd: number | undefined
   // A resumed Run continues the turn its checkpoint already holds, so it neither carries nor re-keys the record.
   if (sessionKey && liveTurn && !recovery) {
     // A Run without a checkpoint seeds the host history, which already holds
@@ -4304,9 +4306,12 @@ async function startSession(
     }
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
     const lost = peekLostRequest(sessionKey)
-    if (continuesInterruptedTurn && liveTurn && lost?.unsent) {
-      // The host history this Run rebuilds from holds that request only inside its summary copy: send it again.
-      const notes = liveTurnHostNotes(prompt.slice(liveTurn.start))
+    const copy = liveTurn ? prompt.map(isHostSummary).lastIndexOf(true) : -1
+    if ((continuesInterruptedTurn || checkpointUnusable) && liveTurn && lost?.unsent && copy >= liveTurn.start) {
+      // The host history this Run rebuilds from holds that request only inside its summary copy: the Run seeds the
+      // copy and sends what the first attempt sent, the request and what followed the copy.
+      waitingSeedEnd = copy + 1
+      const notes = liveTurnHostNotes(prompt.slice(copy + 1))
         .filter((note) => !backgroundNotes?.settled.has(note) && !lost.text.includes(note))
       userText = [lost.text, ...notes].join("\n\n")
         + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
@@ -4340,7 +4345,7 @@ async function startSession(
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   let history = extractPromptHistory(prompt, {
-    preserveTrailingUser: continuesInterruptedTurn,
+    preserveTrailingUser: continuesInterruptedTurn && waitingSeedEnd === undefined,
     // A Run without a checkpoint replays every call and result whole, as a
     // resumed Claude Code session does, so the model keeps what it read and does
     // not take its earlier work for undone. A Run with a checkpoint sends no
@@ -4348,7 +4353,7 @@ async function startSession(
     toolResults: conversationState ? "omit" : isCompaction ? "all" : "transcript",
     trailingSteer: recovery?.kind === "rebase" && recovery.steer === true,
     ...(recovery?.kind === "rebase" && recovery.toolCallIds ? { keepToolCallIds: recovery.toolCallIds } : {}),
-    ...(liveTurn ? { liveTurnStart: liveTurn.start } : {}),
+    ...(waitingSeedEnd !== undefined ? { liveTurnStart: waitingSeedEnd } : liveTurn ? { liveTurnStart: liveTurn.start } : {}),
     ...(fallbackReply ? { omit: { start: fallbackReply.turnStart, end: fallbackReply.stopIndex } } : {}),
     seeds,
   })
@@ -4360,7 +4365,7 @@ async function startSession(
     ephemeralRun,
     resuming,
     ...(startedWithCheckpoint || isCompaction || ephemeralRun || resuming ? {} : { seedHistory: history }),
-    ...(continuesInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
+    ...(continuesInterruptedTurn && waitingSeedEnd === undefined ? { seededStepNotes: liveTail(prompt).notes } : {}),
     turnText: userText,
     ...(liveTurn ? { liveTurnStart: liveTurn.start } : {}),
     ...(backgroundNotes ? { reportedCompletions: backgroundNotes.reported, settledNotes: backgroundNotes.settled } : {}),
