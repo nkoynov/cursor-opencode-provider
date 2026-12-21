@@ -4248,10 +4248,32 @@ async function startSession(
     )
   }
   let carriedRequest: string | undefined
-  // Where the seed of a rebuilt Run that resends a compaction's waiting request ends: after the summary copy.
+  // A request the host compacted before sending sits only inside the summary copy, until a checkpoint holds it.
+  const waiting = sessionKey && liveTurn && !isCompaction && !fallbackReply?.override ? peekLostRequest(sessionKey) : undefined
+  const copyIndex = waiting?.unsent ? prompt.map(isHostSummary).lastIndexOf(true) : -1
+  const sendsWaiting = !!waiting && copyIndex >= liveTurn!.start && (conversationState?.length
+    ? !recovery && waiting.conversationId === conversationId && waiting.checkpointKey === checkpointKey(conversationState)
+    : true)
+  // Where the seed of a Run that sends it without a checkpoint ends: after the summary copy.
   let waitingSeedEnd: number | undefined
-  // A resumed Run continues the turn its checkpoint already holds, so it neither carries nor re-keys the record.
-  if (sessionKey && liveTurn && !recovery) {
+  if (sendsWaiting) {
+    // Every attempt sends the same: the request, then the rest of the turn; the record stays until a checkpoint.
+    // A Run with a checkpoint sends the turn as usual (the copy too, unless the checkpoint holds that summary);
+    // one without seeds the history up to the copy.
+    const after = conversationState?.length
+      ? liveTurn!.text
+      : liveUserTurn(prompt.slice(copyIndex + 1), { omit: (text) => !!backgroundNotes?.settled.has(text.trim()) })?.text
+    const parts = `\n\n${waiting!.text}\n\n`
+    userText = after && after !== "." && !parts.includes(`\n\n${after}\n\n`) ? `${waiting!.text}\n\n${after}` : waiting!.text
+    if (continuesInterruptedTurn && recovery?.kind === "rebase" && recovery.shownText) {
+      userText += interruptedReplyNote(recovery.shownText, recovery.callAnnounced)
+    }
+    carriedRequest = userText
+    if (!conversationState?.length) waitingSeedEnd = copyIndex + 1
+    trace(`lost request: sent the request a compaction left waiting sessionKey=${sessionKey} conversationId=${conversationId} ` +
+      `checkpoint=${conversationState?.length ?? 0}B`)
+  } else if (sessionKey && liveTurn && !recovery) {
+    // A resumed Run continues the turn its checkpoint already holds, so it neither carries nor re-keys the record.
     // A Run without a checkpoint seeds the host history, which already holds
     // the earlier request; only a checkpoint can be missing it.
     const rebuildFromHistory = !conversationState?.length
@@ -4264,18 +4286,8 @@ async function startSession(
         dropLostRequest(sessionKey)
       }
     } else if (continuesSummary) {
-      // A request the host compacted before sending sits only inside the summary copy: it replaces the continue text.
-      const waiting = lost?.unsent && !rebuildFromHistory
-        ? carryLostRequest({ sessionKey, conversationId, checkpoint: conversationState, text: ".", rebuildFromHistory })
-        : "."
-      if (waiting !== ".") {
-        userText = [waiting, liveTurn.text].filter((text) => text && text !== ".").join("\n\n")
-        carriedRequest = userText
-        trace(`lost request: sent the request a compaction left waiting sessionKey=${sessionKey} conversationId=${conversationId}`)
-      } else {
-        // No host message holds the continue text, so a record of it would keep every later request out.
-        dropLostRequest(sessionKey)
-      }
+      // No host message holds the continue text, so a record of it would keep every later request out.
+      dropLostRequest(sessionKey)
     } else if (!lost || lost.unsent || rebuildFromHistory || promptHoldsRequest(prompt, lost.latest)) {
       const liveText = userText
       userText = carryLostRequest({
@@ -4305,21 +4317,7 @@ async function startSession(
       trace(`lost request: kept out of a Run whose prompt does not hold it sessionKey=${sessionKey}`)
     }
   } else if (sessionKey && !isCompaction && recovery?.kind === "rebase") {
-    const lost = peekLostRequest(sessionKey)
-    const copy = liveTurn ? prompt.map(isHostSummary).lastIndexOf(true) : -1
-    if ((continuesInterruptedTurn || checkpointUnusable) && liveTurn && lost?.unsent && copy >= liveTurn.start) {
-      // The host history this Run rebuilds from holds that request only inside its summary copy: the Run seeds the
-      // copy and sends what the first attempt sent, the request and what followed the copy.
-      waitingSeedEnd = copy + 1
-      const notes = liveTurnHostNotes(prompt.slice(copy + 1))
-        .filter((note) => !backgroundNotes?.settled.has(note) && !lost.text.includes(note))
-      userText = [lost.text, ...notes].join("\n\n")
-        + (recovery.shownText ? interruptedReplyNote(recovery.shownText, recovery.callAnnounced) : "")
-      carriedRequest = userText
-      trace(`lost request: the rebuilt Run sends the request a compaction left waiting sessionKey=${sessionKey}`)
-    } else {
-      dropLostRequest(sessionKey)
-    }
+    dropLostRequest(sessionKey)
   }
   if (lifecycle) userText = textOnlyTurnText(baseSystemPrompt, userText)
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder

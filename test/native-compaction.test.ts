@@ -2640,6 +2640,56 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(4)).not.toContain("First")
     })
 
+    // OpenCode 2.6 keeps the newest messages verbatim in the copy, as history.
+    const realCopy = () => user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+      + "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: First\n[User]: Second\n</recent-context>\n</conversation-checkpoint>")
+    const wholeRun = (index: number) => seedText(runs[index]!.request.action.user_message_action)
+
+    it.each([
+      ["bare", "refused twice", summaryCopy], ["2.6", "refused twice", realCopy],
+      ["bare", "cut after output", summaryCopy], ["2.6", "cut after output", realCopy],
+    ])("is still sent by a later Run after its rebuilt Run failed too (%s copy, %s)", async (_shape, how, copy) => {
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) return how === "refused twice" ? rejectRun(run, "unavailable") : blobMiss(run)
+        if (index === 3 && message.run_request) {
+          if (how === "cut after output") run.send({ interaction_update: { text_delta: { text: "Partial" } } })
+          return rejectRun(run, "unavailable")
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await read({ prompt: [copy()], tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1, maxAttempts: 2 })).catch(() => undefined)
+      expect(runs).toHaveLength(4)
+      expect(sentText(3)).toStartWith("First\n\nSecond")
+      // OpenCode retries the turn, or the user sends a new message.
+      const next = how === "refused twice" ? [copy(), user("continue")] : [copy()]
+      expect(textOf(await read({ prompt: next, tools }))).toBe("Cursor answer")
+      const sent = sentText(4)
+      expect(sent).toStartWith("First\n\nSecond")
+      expect(times(sent, "First\n\nSecond")).toBe(1)
+      if (how === "refused twice") expect(times(sent, "continue")).toBe(1)
+      expect(times(wholeRun(4), "CURSOR SUMMARY")).toBe(1)
+    })
+
+    it.each([
+      ["bare", "internal", summaryCopy], ["2.6", "internal", realCopy], ["bare", "blob miss", summaryCopy], ["2.6", "blob miss", realCopy],
+    ])("sends the summary once after a restart when the first Run fails (%s copy, %s)", async (_shape, how, copy) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return how === "blob miss" ? blobMiss(run) : rejectRun(run, "internal")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      await restart()
+      expect(textOf(await read({ prompt: [copy()], tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 })))).toBe("Cursor answer")
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) expect(sentText(index)).toStartWith("What is the code?")
+      // Without the record of the summary it holds, the first Run sends the copy; the rebuilt Run seeds it, once.
+      expect(times(wholeRun(3), "CURSOR SUMMARY")).toBe(1)
+    })
+
     it("is resent with the notes that rode along when Cursor's model switch stops that Run", async () => {
       const answerText = "OPUS 4.8 ANSWER"
       const stored = new Uint8Array(Buffer.from(JSON.stringify({
