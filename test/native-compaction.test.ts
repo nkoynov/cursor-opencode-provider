@@ -1339,6 +1339,206 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(3)).toContain("First\n\nSecond\n\nThird")
     })
 
+    const note = user("<system-update>\nNOTE-88\n</system-update>")
+    // Cursor asks for a blob of the summary's checkpoint this client does not hold, then fails.
+    const blobMiss = (run: Run) => {
+      run.send({ kv_server_message: { id: 0, get_blob_args: { blob_id: Uint8Array.from({ length: 32 }, (_, i) => 200 + (i % 50)) } } })
+      rejectRun(run, "internal")
+    }
+
+    it.each([
+      ["resource_exhausted", [summaryCopy()], "First\n\nSecond"],
+      ["unavailable", [summaryCopy()], "First\n\nSecond"],
+      ["internal", [summaryCopy(), user("Third")], "First\n\nSecond\n\nThird"],
+      ["internal", [summaryCopy(), note], "First\n\nSecond"],
+      ["blob miss", [summaryCopy()], "First\n\nSecond"],
+      ["blob miss", [summaryCopy(), user("Third")], "First\n\nSecond\n\nThird"],
+    ])("is sent again by the turn's own retry after a %s failure before Cursor checkpointed it", async (code, prompt, expected) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return code === "blob miss" ? blobMiss(run) : rejectRun(run, code)
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      expect(textOf(await read({ prompt, tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 })))).toBe("Cursor answer")
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) {
+        expect(times(sentText(index), expected)).toBe(1)
+        expect(sentText(index)).not.toContain(COMPACTION_CONTINUE_TEXT)
+        expect(sentText(index)).not.toContain("Continue the interrupted turn")
+        expect(sentText(index)).not.toContain("CURSOR SUMMARY")
+      }
+      // The retry rebuilds from the summary copy and sends the rest once, as the request.
+      const seed = (runs[3]!.request.action.user_message_action.prepend_user_messages as Array<{ text: string }>)
+        .map((part) => part.text).join("\n\n")
+      expect(seed).toContain("CURSOR SUMMARY")
+      for (const part of ["First", "Third", "NOTE-88"]) expect(seed).not.toContain(part)
+      // Cursor has it now.
+      await read({ prompt: [...prompt, assistant("Cursor answer"), user("Next")], tools })
+      expect(sentText(4)).toStartWith("Next")
+      expect(sentText(4)).not.toContain("First")
+    })
+
+    // OpenCode 2.6 keeps the newest messages verbatim in the copy, as history.
+    const realCopy = () => user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+      + "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: First\n[User]: Second\n</recent-context>\n</conversation-checkpoint>")
+    const wholeRun = (index: number) => seedText(runs[index]!.request.action.user_message_action)
+
+    it.each([
+      ["bare", "refused twice", summaryCopy], ["2.6", "refused twice", realCopy],
+      ["bare", "cut after output", summaryCopy], ["2.6", "cut after output", realCopy],
+    ])("is still sent by a later Run after its rebuilt Run failed too (%s copy, %s)", async (_shape, how, copy) => {
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) return how === "refused twice" ? rejectRun(run, "unavailable") : blobMiss(run)
+        if (index === 3 && message.run_request) {
+          if (how === "cut after output") run.send({ interaction_update: { text_delta: { text: "Partial" } } })
+          return rejectRun(run, "unavailable")
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await read({ prompt: [copy()], tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1, maxAttempts: 2 })).catch(() => undefined)
+      expect(runs).toHaveLength(4)
+      expect(sentText(3)).toStartWith("First\n\nSecond")
+      // OpenCode retries the turn, or the user sends a new message.
+      const next = how === "refused twice" ? [copy(), user("continue")] : [copy()]
+      expect(textOf(await read({ prompt: next, tools }))).toBe("Cursor answer")
+      const sent = sentText(4)
+      expect(sent).toStartWith("First\n\nSecond")
+      expect(times(sent, "First\n\nSecond")).toBe(1)
+      if (how === "refused twice") expect(times(sent, "continue")).toBe(1)
+      expect(times(wholeRun(4), "CURSOR SUMMARY")).toBe(1)
+    })
+
+    it.each([
+      ["another provider's compaction", false], ["another provider's compaction", true], ["the host's rewrite option", false],
+    ])("is dropped when %s replaces the history before Cursor got it (restart: %p)", async (how, restarted) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "internal")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("ABANDONED TASK")], HOOK)
+      await read({ prompt: [realCopy()], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      expect(sentText(2)).toStartWith("ABANDONED TASK")
+      await settleRunSavesForTests()
+      const option = how === "the host's rewrite option"
+      if (!option) await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+      if (restarted) await restart()
+      const otherCopy = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+        + "<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n\n<recent-context>\n[User]: Hello\n</recent-context>\n</conversation-checkpoint>")
+      await read({ prompt: [otherCopy, user("Brand new task")], tools,
+        ...(option ? { providerOptions: { cursor: { [CURSOR_HISTORY_REWRITE_OPTION]: true } } } : {}) })
+      const sent = sentText(runs.length - 1)
+      expect(times(sent, "Brand new task")).toBe(1)
+      expect(sent).not.toContain("ABANDONED TASK")
+    })
+
+    it("stays dropped after a restart when the first Run on the rewritten history fails before it opens", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "internal")
+        answer(run, message)
+      }
+      const mini = { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } }
+      await read({ prompt: [user("Hello")], tools, providerOptions: mini })
+      await compaction([...turn, user("ABANDONED TASK")], { ...HOOK, ...mini.cursor })
+      await read({ prompt: [realCopy()], tools, providerOptions: mini }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      await settleRunSavesForTests()
+      await noteHostHistoryRewrite(root, SESSION, "evt_other_provider_compacted")
+      // Its seed is over the model's cutoff, so that Run never opens.
+      const longCopy = user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n\n<recent-context>\n[Assistant]: "
+        + "lorem ipsum dolor sit amet ".repeat(8_000) + "\n</recent-context>\n</conversation-checkpoint>")
+      const failed = await read({ prompt: [longCopy, user("Brand new task")], tools, providerOptions: mini })
+        .then(() => undefined, (error: unknown) => error)
+      expect(failed).toBeInstanceOf(Error)
+      expect(runs).toHaveLength(3)
+      await settleRunSavesForTests()
+      await restart()
+      const otherCopy = user("<conversation-checkpoint>\n<summary>\nOTHER PROVIDER SUMMARY\n</summary>\n</conversation-checkpoint>")
+      await read({ prompt: [otherCopy, user("Brand new task")], tools })
+      expect(sentText(runs.length - 1)).not.toContain("ABANDONED TASK")
+    })
+
+    it("survives a restart after its rebuilt Run fails before it opens", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return blobMiss(run)
+        answer(run, message)
+      }
+      const mini = { cursor: { [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" } }
+      // OpenCode 2.6 keeps the newest messages verbatim in its copy: a long one makes a seed over the model's cutoff.
+      const longCopy = user("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+        + "<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[Assistant]: " + "lorem ipsum dolor sit amet ".repeat(8_000)
+        + "\n</recent-context>\n</conversation-checkpoint>")
+      await read({ prompt: [user("Hello")], tools, providerOptions: mini })
+      await compaction([...turn, user("What is the code?")], { ...HOOK, ...mini.cursor })
+      const failed = await read({ prompt: [longCopy], tools, providerOptions: mini }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 }))
+        .then(() => undefined, (error: unknown) => error)
+      expect(failed).toBeInstanceOf(Error)
+      expect(runs).toHaveLength(3)
+      await settleRunSavesForTests()
+      await restart()
+      await read({ prompt: [summaryCopy(), user("Go on")], tools })
+      const sent = sentText(runs.length - 1)
+      expect(sent).toStartWith("What is the code?")
+      expect(times(sent, "Go on")).toBe(1)
+    })
+
+    it.each([
+      ["bare", "internal", summaryCopy], ["2.6", "internal", realCopy], ["bare", "blob miss", summaryCopy], ["2.6", "blob miss", realCopy],
+    ])("sends the summary once after a restart when the first Run fails (%s copy, %s)", async (_shape, how, copy) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return how === "blob miss" ? blobMiss(run) : rejectRun(run, "internal")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      await restart()
+      expect(textOf(await read({ prompt: [copy()], tools }, SESSION, model({ baseDelayMs: 1, maxDelayMs: 1 })))).toBe("Cursor answer")
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) expect(sentText(index)).toStartWith("What is the code?")
+      // Without the record of the summary it holds, the first Run sends the copy; the rebuilt Run seeds it, once.
+      expect(times(wholeRun(3), "CURSOR SUMMARY")).toBe(1)
+    })
+
+    it.each(["lost", "restart"] as const)("stays the task of a Run rebuilt while its tool runs (%s)", async (how) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2) {
+          if (message.run_request) {
+            run.send({ conversation_checkpoint_update: checkpoint(61) })
+            run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+          } else if (message.exec_client_message) {
+            // Cursor ends the Run without its turn.
+            run.end()
+          }
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const call = (await read({ prompt: [summaryCopy()], tools })).find((part) => part.type === "tool-call")
+      expect(times(sentText(2), "What is the code?")).toBe(1)
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      if (how === "restart") {
+        await restart()
+        resetTurnProvenanceForTests()
+      }
+      await read({ prompt: [
+        summaryCopy(),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+      ], tools })
+      const rebuilt = runs.at(-1)!.request
+      expect(rebuilt.conversation_id).not.toBe(runs[2]!.request.conversation_id)
+      const seed = seedText(rebuilt.action.user_message_action)
+      expect(times(seed, "What is the code?")).toBe(1)
+      // The request comes after the summary and before the call it led to.
+      expect(seed.indexOf("CURSOR SUMMARY")).toBeLessThan(seed.indexOf("What is the code?"))
+      expect(seed.indexOf("What is the code?")).toBeLessThan(seed.indexOf("built"))
+    })
+
     it("is sent after a restart", async () => {
       script = (run, message) => answer(run, message)
       await read({ prompt: [user("Hello")], tools })
