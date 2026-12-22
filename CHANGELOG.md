@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- Claude Opus 5.6 and Sonnet 5.6 accept images on both OpenCode versions, as upstream #324 records them; before, both were listed as text-only.
 - A Run rebuilt from OpenCode's history (after a restart or a lost Run) keeps the outcome Cursor reported for an edit it finished itself, a failed one included. Rows that closed without an outcome stay out of that history.
 - A message OpenCode compacted before sending is sent again, once, by every Run until Cursor stores a checkpoint after it, also after a restart: the provider's retry when the first Run fails or Cursor no longer holds the summary's checkpoint, OpenCode's own retry and the next message, instead of "Continue the interrupted turn" or the summary alone. A retry without a checkpoint sends OpenCode's summary once, as history. A history the host rewrote in between (another provider's compaction) drops that message.
 - A request Cursor took before you stopped the turn is no longer sent again with the first message after a compaction when a host plugin (such as a `<system-reminder>` from claude-compat) added a reminder to it that the compaction's history lacks.
