@@ -135,6 +135,7 @@ CHECK_SWITCH_PATHS=(
   src/plugin.ts
   src/protocol/conversation-state.ts
   src/protocol/host-tail-note.ts
+  src/protocol/quiet-turn.ts
   src/protocol/turn-provenance.ts
 )
 
@@ -174,6 +175,7 @@ CHECK_READ_PATHS=(
   src/image-save.ts
   src/language-model.ts
   src/protocol/host-tail-note.ts
+  src/protocol/quiet-turn.ts
   src/protocol/request.ts
   src/protocol/tools.ts
   src/protocol/turn-provenance.ts

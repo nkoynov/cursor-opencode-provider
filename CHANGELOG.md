@@ -4,6 +4,7 @@
 
 ### Added
 
+- With `CURSOR_QUIET_TURN_PROMPT_PREFIX` set (OpenCode 2.x), a turn that a prompt with that start began may end without a reply when its instructions ask for silence. Before, Cursor and OpenCode each asked the model for text again, and OpenCode failed the turn when it stayed silent
 - OpenCode 2.x can keep native compaction for Cursor sessions while other sessions use `agents.compaction.model`. Set `CURSOR_OPENCODE2_NATIVE_COMPACTION=1` before startup ([#273](https://github.com/oakimov/cursor-opencode-provider/issues/273), [@clouddra](https://github.com/clouddra)).
 
 ### Changed

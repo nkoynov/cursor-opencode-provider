@@ -80,6 +80,7 @@ delete process.env.CURSOR_PROVIDER_CACHE_TTL_MS
  * must not turn it off for them.
  */
 delete process.env.CURSOR_PROGRESS_CONTINUATION
+delete process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX
 
 /** Nothing a test does reaches Cursor or any other host (`test/network-guard.ts`). */
 installNetworkGuard()

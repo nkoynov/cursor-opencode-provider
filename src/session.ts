@@ -461,6 +461,10 @@ export type CursorSession = {
    * stream instead of emitting tool-call parts OpenCode will reject.
    */
   allowTools: boolean
+  /** This turn may end without a reply (`mayEndQuietly`). Once false, it stays false for the Run. */
+  mayEndQuietly?: boolean
+  /** Context after each of the Run's tool steps, summed; `awaiting` until the step's checkpoint. */
+  toolStepTokens?: { sum: number; awaiting: boolean }
   /**
    * Host-enabled tool names for *this* Run (what actually arrived). May be a
    * subset of the epoch advertisement when plan denies edit — advertise fully

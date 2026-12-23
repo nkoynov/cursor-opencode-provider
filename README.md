@@ -210,6 +210,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `NO_PROXY` / `no_proxy` | Hosts that bypass the proxy |
 | `CURSOR_ENDLESS_RETRIES` | `1` / `true` bypasses retry count limits; safety cutoffs remain |
 | `CURSOR_PROGRESS_CONTINUATION` | `0` / `false` / `off` / `no` turns off the progress-fragment follow-up Run |
+| `CURSOR_QUIET_TURN_PROMPT_PREFIX` | OpenCode 2.x only, off by default: how the host's scheduled prompts start. A turn one of them started may then end without a reply |
 | `CURSOR_PROVIDER_DEBUG` | `1` wire debug; `2` / `verbose` per-frame |
 | `CURSOR_PROVIDER_RECOVERY_DEBUG` | Recovery metadata only (same log path) |
 | `CURSOR_PROVIDER_DEBUG_FILE` | Log path (default under `$TMPDIR/cursor-provider-logs-<uid>/`) |

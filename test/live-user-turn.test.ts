@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, afterEach } from "bun:test"
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from "bun:test"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
 import http2 from "node:http2"
@@ -33,7 +33,12 @@ const SYSTEM = "You are a coding agent."
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
-const checkpoint = () => encodeMessage("ConversationStateStructure", { token_details: { used_tokens: 1_000, max_tokens: 200_000 } })
+const checkpoint = (used_tokens = 1_000) => encodeMessage("ConversationStateStructure", { token_details: { used_tokens, max_tokens: 200_000 } })
+
+/** Tokens the next Runs report in total: about twice the checkpoint's context when Cursor asked again. */
+let runTokens = 1
+/** The parts the last step streamed. */
+let streamed: any[] = []
 
 /** Stands in for Cursor's Run endpoint: records each Run request and ends its turn. */
 function fakeCursorRuns(): { runs: any[]; restore: () => void } {
@@ -62,8 +67,11 @@ function fakeCursorRuns(): { runs: any[]; restore: () => void } {
               runs.push(message.run_request)
               setImmediate(() => {
                 stream.emit("response", { ":status": 200 })
+                if (runTokens > 1) {
+                  stream.emit("data", encodeFrame(0, encodeMessage("AgentServerMessage", { conversation_checkpoint_update: checkpoint(1_000 + runs.length) })))
+                }
                 stream.emit("data", encodeFrame(0, encodeMessage("AgentServerMessage", {
-                  interaction_update: { turn_ended: { input_tokens: 1, output_tokens: 1 } },
+                  interaction_update: { turn_ended: { input_tokens: runTokens, output_tokens: 1 } },
                 })))
                 stream.emit("end")
                 stream.closed = true
@@ -149,12 +157,13 @@ describe("the user turn of a fresh Run", () => {
       const before = cursor.runs.length
       const result = await model.doStream({
         prompt,
-        headers: { "x-opencode-session-id": sessionKey },
+        headers: { "x-opencode-session-id": sessionKey, "x-opencode-session": sessionKey },
         tools: options.tools ?? [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
         ...(options.toolsAllowed === false ? { toolChoice: { type: "none" } } : {}),
       } as LanguageModelV3CallOptions)
       const reader = result.stream.getReader()
-      while (!(await reader.read()).done) { /* drain */ }
+      streamed = []
+      for (let next = await reader.read(); !next.done; next = await reader.read()) streamed.push(next.value)
       expect(cursor.runs.length - before).toBeLessThanOrEqual(1)
       return cursor.runs.length > before ? cursor.runs.at(-1) : undefined
     } finally {
@@ -430,5 +439,50 @@ describe("the user turn of a fresh Run", () => {
     ] as Prompt)
 
     expect(userText(run)).toStartWith(`${STEER}\n\n${TASK_NOTE}`)
+  })
+
+  describe("a turn that ends without a reply", () => {
+    const PREFIX = "[Host: scheduled task"
+    const check = (n: number) => user(`${PREFIX} "a"]\n\nPayload ${n}`)
+    const history = [{ role: "system", content: SYSTEM }, user("Hello"), assistant("Hi.")]
+    beforeEach(() => {
+      process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX = PREFIX
+      runTokens = 1_999
+    })
+    afterEach(() => {
+      delete process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX
+      runTokens = 1
+    })
+    const finish = () => streamed.at(-1).finishReason.unified
+
+    it("leaves something in the history, so the next turn does not send its prompt again", async () => {
+      const sessionKey = newSession({ checkpointed: true })
+      const first = await step(sessionKey, [...history, check(1)] as Prompt)
+      expect(JSON.stringify(first)).toContain("end with no text at all")
+      expect(finish()).toBe("tool-calls")
+      const reasoning = streamed.filter((part) => part.type === "reasoning-delta").map((part) => part.delta).join("")
+      expect(reasoning).not.toBe("")
+      expect(streamed.some((part) => part.type === "text-delta")).toBe(false)
+
+      const quiet = { role: "assistant", content: [{ type: "reasoning", text: reasoning }] }
+      const run = await step(sessionKey, [...history, check(1), quiet, check(2)] as Prompt)
+      expect(userText(run)).toContain("Payload 2")
+      expect(userText(run)).not.toContain("Payload 1")
+      expect(finish()).toBe("tool-calls")
+    })
+
+    it("needs a reply when the user wrote, or when the Run replaces a lost one", async () => {
+      await step(newSession({ checkpointed: true }), [...history, check(1), user("What broke?")] as Prompt)
+      expect(finish()).toBe("stop")
+
+      const toolCallId = "cursor_00000000-0000-4000-8000-000000000001_1"
+      await step(newSession({ checkpointed: true }), [
+        ...history,
+        check(1),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "read", input: { path: "a" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "read", output: { type: "text", value: "ok" } }] },
+      ] as Prompt)
+      expect(finish()).toBe("stop")
+    })
   })
 })

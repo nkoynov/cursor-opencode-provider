@@ -124,6 +124,7 @@ import {
   progressOnlyContinuationPrompt,
   shouldContinueProgressOnlyTurn,
 } from "./protocol/progress-continuation.js"
+import { mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
 import {
   advertisedToolNamesFromDescriptors,
   displayNativeDiscoveryError,
@@ -2662,6 +2663,7 @@ async function doStreamImpl(
         unsent,
       })
       cancelIfHostStoppedSince(opened)
+      if (startOptions?.recovery) opened.mayEndQuietly = false
       return opened
     } catch (error) {
       // No Run took this request, so whatever sends the turn next carries the same one-shot guidance
@@ -2987,6 +2989,7 @@ async function doStreamImpl(
             beginEmittedStep(activeSession.openCodeSessionId, activeSession.conversationId, hostPrompt)
           }
           pumpingThisStream = true
+          if (activeSession.mayEndQuietly !== false) activeSession.mayEndQuietly = mayEndQuietly(callOptions)
           try {
             activeSession = await pumpWithRecovery({
               initialSession: activeSession,
@@ -4091,6 +4094,7 @@ async function startSession(
   const interactionGuidance = buildOpenCodeInteractionGuidance(cursorTools, false, workspaceRoot, {
     knownMcpServers,
     allowTools: allowTools || isCompaction,
+    quietTurns: !!quietTurnPromptPrefix(callOptions.headers),
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
   // (baseline hash is the epoch baseline, not a per-turn host hash).
@@ -8372,7 +8376,7 @@ export async function pump(
     reason: LanguageModelV3FinishReason,
     settledUsage?: LanguageModelV3Usage,
     settledSource?: string,
-    options?: { unbilled?: boolean },
+    options?: { unbilled?: boolean; quiet?: boolean },
   ) => {
     settleOpenEarlyRows(reason.unified === "tool-calls" && emittedHostTools > 0)
     flushToollessText()
@@ -8551,7 +8555,8 @@ export async function pump(
     const delivered = safeEnqueue({
       type: "finish",
       usage,
-      finishReason: reason,
+      // OpenCode 2 asks again after an empty "stop", then fails the turn. A tool step without calls just ends it.
+      finishReason: options?.quiet ? { unified: "tool-calls", raw: "quiet" } : reason,
       ...(providerMetadata ? { providerMetadata } : {}),
     } as V3Part)
     if (delivered && session.openCodeSessionId) {
@@ -9052,6 +9057,9 @@ export async function pump(
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
         if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
+        if (session.toolStepTokens?.awaiting && rawTokenDetails) {
+          session.toolStepTokens = { sum: session.toolStepTokens.sum + (rawTokenDetails.usedTokens || Infinity), awaiting: false }
+        }
         const tokenDetails = rawTokenDetails?.usedTokens === 0 ? rawTokenDetails : checkpointTokenDetails(session.conversationId, bytes)
         if (tokenDetails && !(isPlanTurnEnding() && tokenDetails.usedTokens === 0
           && (session.tokenDetails?.usedTokens ?? 0) > 0)) {
@@ -9141,6 +9149,7 @@ export async function pump(
       }
       const turnEnded = iu.turn_ended as Record<string, unknown>
       recordTurnEndedCost(session, turnEnded)
+      if (steers.answered || steers.undelivered.length || steers.leftToHost) session.mayEndQuietly = false
       // TurnEnded counts what this Run streamed; a reopened Run estimates only its own output.
       stepOutputChars = 0
       stepReasoningChars = 0
@@ -9219,6 +9228,7 @@ export async function pump(
            })
       ) {
         progressContinuationAttempts += 1
+        session.mayEndQuietly = false
         trace("progress-only: continuing attempt=1")
         if (session.openCodeSessionId) resumeEmittedStep(session.openCodeSessionId, session.conversationId)
         try {
@@ -9272,10 +9282,18 @@ export async function pump(
           startTerminalCheckpointSave(session)
         })
       }
-      emitFinish(
-        turnEnded,
-        { unified: "stop", raw: undefined },
-      )
+      const run = cursorUsageCountersFromTurnEnded(turnEnded)
+      const context = session.tokenDetailsFresh && (session.tokenDetails?.rawUsedTokens ?? session.tokenDetails?.usedTokens) || Infinity
+      // Cursor asks once more after an empty reply; the Run's total then counts its last context twice.
+      const quiet = session.mayEndQuietly && !(assistantText + toollessText).trim() && !session.pending.size && !hasHeldExecs(order)
+        && !session.displayToolCalls.size && !session.toolStepTokens?.awaiting
+        && run.inputTokens + run.outputTokens - (session.toolStepTokens?.sum ?? 0) > 1.5 * context
+      if (quiet) {
+        trace("quiet turn: ended without a reply")
+        // OpenCode drops an empty step from its history, and the next turn would send this prompt again.
+        if (!reasoningStarted) emitReasoning("Ended without a reply.")
+      }
+      emitFinish(turnEnded, { unified: "stop", raw: undefined }, undefined, undefined, { quiet })
       sessionManager.close(session)
       return
     } else if (iu?.user_message_appended) {
@@ -9319,6 +9337,7 @@ export async function pump(
       cursorListsToolRequests = true
       const listed = iu.tool_requests_listed as Record<string, unknown>
       toolStep.listed = Number(listed.call_count ?? 0)
+      session.toolStepTokens = { sum: session.toolStepTokens?.awaiting ? Infinity : session.toolStepTokens?.sum ?? 0, awaiting: true }
       noteOrderedCallCount(order, toolStep.listed)
       trace(
         `tool_requests_listed: count=${toolStep.listed} resolved=${toolStep.resolved.size} ` +
@@ -11155,7 +11174,7 @@ export function buildOpenCodeInteractionGuidance(
   tools: OpencodeToolDef[],
   isCompaction: boolean,
   workspaceRoot: string,
-  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean } = {},
+  options: { knownMcpServers?: Iterable<string>; allowTools?: boolean; quietTurns?: boolean } = {},
 ): string | undefined {
   if (options.allowTools === false) {
     return "This request permits text output only. All tools, including native tools and "
@@ -11353,6 +11372,7 @@ export function buildOpenCodeInteractionGuidance(
       ? "After an approved SwitchMode into plan, report that the switch was accepted and the next host turn will plan, then end this turn without tools. This completed handoff takes precedence over progress/tool instructions. In all other cases, after progress narration call a listed tool or provide the complete answer before finishing."
       : "After progress narration, call a listed tool in the same turn; if no tool is needed, provide the complete user-facing answer before finishing.",
     "Never end a turn with progress narration alone; a completed mode handoff is a valid end of turn.",
+    ...(options.quietTurns ? [QUIET_TURN_GUIDANCE] : []),
   ].join("\n")
 }
 
