@@ -73,6 +73,15 @@ describe("pricing", () => {
     expect(getCursorModelCost("gpt-5.4-mini")).toEqual({ input: 0.75, output: 4.5, cache_read: 0.075 })
   })
 
+  it("prices Claude Opus 5.6 and Sonnet 5.6 at one rate in both context windows", () => {
+    for (const id of ["claude-opus-5-6", "claude-opus-5-6-1m"]) {
+      expect(getCursorModelCost(id)).toEqual({ input: 4, output: 20, cache_read: 0.2, cache_write: 5 })
+    }
+    for (const id of ["claude-sonnet-5-6", "claude-sonnet-5-6-1m"]) {
+      expect(getCursorModelCost(id)).toEqual({ input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 })
+    }
+  })
+
   it("prices a real wire id with a context-like suffix before stripping it", () => {
     const costs = CURSOR_MODEL_COSTS as Record<string, unknown>
     costs["grok-4.7-32k"] = { input: 9, output: 9 }

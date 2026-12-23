@@ -491,6 +491,11 @@ Opus 4.8 supports a thinking variant for deeper reasoning. Grok Build recommends
 
 #### Models
 
+# Claude Opus 5.6
+* Context window: 300k
+* Max context: 1M
+
+
 # Claude Opus 5.5
 
 * Model ID: claude-opus-5-5
@@ -645,6 +650,11 @@ Opus 5 supports a thinking variant for deeper reasoning. Grok Build recommends u
 
 
 #### Models
+
+# Claude Sonnet 5.6
+* Context window: 300k
+* Max context: 1M
+
 
 # Claude Sonnet 5.5
 
