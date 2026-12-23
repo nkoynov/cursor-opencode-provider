@@ -301,6 +301,24 @@ describe("the user turn of a fresh Run", () => {
     expect(userText(run)).not.toContain(STEER)
   })
 
+  it("ends an already answered step without a request for text, except in a subagent, which owes its parent a report", async () => {
+    const opencode2 = { "x-opencode-session": "ses_1" }
+    const subagent = { ...opencode2, "x-opencode-parent-session-id": "ses_0" }
+    for (const [headers, finish] of [[opencode2, "tool-calls"], [subagent, "stop"], [{}, "stop"]] as const) {
+      const sessionKey = newSession({ checkpointed: true })
+      answeredEarly(sessionKey, STEER)
+      const before = cursor.runs.length
+      const { stream } = await createCursor({ name: "cursor", accessToken: "token", workspaceRoot: root }).languageModel("cursor-test").doStream({
+        prompt: [user("Read the docs"), assistant("Read them, and the README too."), user(STEER)],
+        headers: { "x-opencode-session-id": sessionKey, ...headers },
+      } as LanguageModelV3CallOptions)
+      const parts = await Array.fromAsync(stream as unknown as AsyncIterable<{ type: string }>)
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: finish } })
+      expect(parts.some((part) => part.type === "text-delta")).toBe(false)
+      expect(cursor.runs.length).toBe(before)
+    }
+  })
+
   it("leaves an answered steer out of the replay and the request of a Run without a checkpoint", async () => {
     const sessionKey = newSession({ bound: true })
     answeredEarly(sessionKey, STEER)

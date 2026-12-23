@@ -2634,7 +2634,7 @@ async function doStreamImpl(
   const withoutAnswered = await leaveOutAnsweredEarlySteers(
     hostPrompt, opencodeSessionKey(callOptions), callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
   )
-  if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
+  if (withoutAnswered === "all") return { stream: finishedHostStepStream(callOptions) }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
   // Every Run this call opens resolves its own token, recovery Runs after a
@@ -2697,7 +2697,7 @@ async function doStreamImpl(
   }
   if (trailingToolResults.length > 0 && trailingToolResults.every((r) => toolCallsOfStoppedTurns.has(r.toolCallId))) {
     trace(`model switch: ${trailingToolResults.length} result(s) of the stopped turn — not continuing it`)
-    return { stream: finishedHostStepStream() }
+    return { stream: finishedHostStepStream(callOptions) }
   }
   let session = steeredSession ?? findContinuationSession(trailingToolResults)
   if (!session && trailingToolResults.length > 0) {
@@ -2733,12 +2733,12 @@ async function doStreamImpl(
         return undefined
       })
       trace("continuation: host repeated settled tool results — ending without opening a Run")
-      return { stream: finishedHostStepStream(last.notice) }
+      return { stream: finishedHostStepStream(callOptions, last.notice) }
     }
   }
   if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
     trace("fresh turn: every background notice is already settled — ending without opening a Run")
-    return { stream: finishedHostStepStream() }
+    return { stream: finishedHostStepStream(callOptions) }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
@@ -2748,7 +2748,7 @@ async function doStreamImpl(
   const lostRunHolds = trailingToolResults.some((result) => !!sessionManager.lostRun(result.sessionId))
   if (!session && !lostRunHolds
     && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
-    return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+    return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
   }
   // A call that must open a Run gets its credential before it changes any
   // session state (plan mode, finishing the prior held Run), so a login that
@@ -2816,7 +2816,7 @@ async function doStreamImpl(
   if (!session) {
     const sessionKey = opencodeSessionKey(callOptions)
     if (trailingToolResults.length === 0 && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
-      return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+      return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
     }
     if (!session && trailingToolResults.length > 0) {
       // True continuation (prompt ends with tool results) but the held-open Run
@@ -2855,7 +2855,7 @@ async function doStreamImpl(
       // Cursor may already hold an ambiguously delivered review answer, so that error wins.
       if (!ambiguous && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
         keepLostRunNotes()
-        return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+        return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
       }
       const why = ambiguous
         ? "a tool result it may already hold"
@@ -7373,7 +7373,12 @@ function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"
   return priorCall >= 0 || extractToolResults(prompt).some(result => calls.has(result.toolCallId))
 }
 
-function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
+function finishedHostStepStream(callOptions: LanguageModelV3CallOptions, notice?: string): ReadableStream<V3Part> {
+  // OpenCode 2 asks the model for text after an empty "stop"; a tool step without calls just ends the turn there. In 1.x,
+  // which sends this header to its own providers only, it would start another step. A subagent's last message is the
+  // report its parent gets, so there the model must write it again.
+  const { headers } = callOptions
+  const unified = !notice && headers?.["x-opencode-session"] && !headers["x-opencode-parent-session-id"] ? "tool-calls" : "stop"
   return new ReadableStream<V3Part>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] } as V3Part)
@@ -7384,7 +7389,7 @@ function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
       }
       controller.enqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw: undefined },
+        finishReason: { unified, raw: undefined },
         usage: emptyLanguageModelV3Usage(),
         providerMetadata: { copilot: { totalNanoAiu: 0 }, cursor: { usageVersion: 3, occupancyOnly: true } },
       } as V3Part)

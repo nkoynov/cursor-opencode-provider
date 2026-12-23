@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- OpenCode 2.6.5+ no longer asks the model for text again after a step that needed no Run, because its message or background notice was already answered. Such a step now ends as a tool step without calls there; subagents, whose last message is their report, and OpenCode 1.x still get `stop`
 - A Run Cursor cuts before a usable checkpoint is rebuilt from OpenCode's history again. Since 2026-12-22 Cursor puts a message id on every text delta, which the provider took for an unknown frame, so any Run that had written text could no longer be rebuilt.
 - Claude Opus 5.6 and Sonnet 5.6 have token prices and context windows from Cursor's model docs; before, OpenCode recorded $0.00 for every step on them.
 - Claude Opus 5.6 and Sonnet 5.6 accept images on both OpenCode versions, as upstream #324 records them; before, both were listed as text-only.
