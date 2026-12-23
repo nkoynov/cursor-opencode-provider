@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A Run Cursor cuts before a usable checkpoint is rebuilt from OpenCode's history again. Since 2026-12-22 Cursor puts a message id on every text delta, which counted as an unknown frame, so a Run that had written text could no longer be rebuilt.
 - OpenCode 2.x `session.generate` calls (`warming` keep-alive pings and `/btw`) no longer overwrite the session's Cursor checkpoint, blobs, or turn provenance, so subsequent pings and real turns resume warmly without `foreign-history` / `unfinished-prior-run` resets or repeated `cursor_image_save` calls. When no matching checkpoint is usable or a Run is held open, `generate` runs isolated without touching session state. `/btw` answers keep all their text when Cursor also tries a tool or copies an attached image, and take a message Cursor has not answered yet into account ([#290](https://github.com/oakimov/cursor-opencode-provider/issues/290), [@adonm](https://github.com/adonm)).
 - Escaped control characters in a terminal error can no longer trigger a retry on OpenCode 1.x or a false rate limit on 2.x.
 - A failed Cursor exec reply or an interrupted buffered reply now ends the step with a non-retryable error on both OpenCode majors.
