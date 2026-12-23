@@ -683,6 +683,11 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27])
 /** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
 const INTERACTION_UPDATE_STARTED_AT = 25
+/**
+ * `TextDeltaUpdate` #3, unnamed in Cursor CLI 2026.12.15: a UUID shared by the deltas of one
+ * text block, which Cursor also stores as #4 of that block's `AssistantMessage`.
+ */
+const TEXT_DELTA_MESSAGE_ID = 3
 const INTERACTION_QUERY_FIELDS = new Set([2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14])
 const TOP_LEVEL_FIELDS = new Set([1, 2, 3, 4, 5, 7])
 /** `AgentServerMessage.ttft_breakdown` #8: timing metrics beside the oneof member. */
@@ -770,9 +775,11 @@ function validInteractionUpdateWire(
   // #2 is `TextDeltaUpdate.is_server_notice` (bool) or
   // `ThinkingDeltaUpdate.thinking_style` (enum); both varints.
   const flag = delta.filter((field) => field.fn === 2)
+  const messageId = update.fn === 1 ? delta.filter((field) => field.fn === TEXT_DELTA_MESSAGE_ID) : []
   return text.length === 1 && text[0]!.wt === 2
     && optionalField(delta, 2, 0)
-    && delta.length === text.length + flag.length
+    && optionalField(messageId, TEXT_DELTA_MESSAGE_ID, 2)
+    && delta.length === text.length + flag.length + messageId.length
 }
 
 function validInteractionQueryWire(

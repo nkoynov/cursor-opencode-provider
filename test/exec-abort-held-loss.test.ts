@@ -176,6 +176,47 @@ describe("a Run held on a host call", () => {
       await h.cleanup()
     }
   }, 30_000)
+
+  it("is rebuilt from history when Cursor cuts it after text deltas that carry a message id", async () => {
+    const h = harness("ses_held_loss_message_id")
+    const field = (fn: number, bytes: Uint8Array) => Buffer.concat([Buffer.from([(fn << 3) | 2, bytes.length]), bytes])
+    const textDelta = (text: string, messageId: string) =>
+      frame(field(1, field(1, Buffer.concat([field(1, Buffer.from(text)), field(3, Buffer.from(messageId))]))))
+    const step = (stream: http2.ServerHttp2Stream, id: number, callId: string, text: string, messageId: string) => {
+      const send = sender(stream)
+      stream.write(textDelta(text, messageId))
+      send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: shellCall(callId) } } })
+      send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+      send({ exec_server_message: shellExec(id, callId) })
+    }
+    scripted = (stream, message) => {
+      if (message.run_request) {
+        if (h.runRequest(stream, message)) step(stream, 1, "first", "Running first.", "0b9c1f7e-3d52-4c1a-9e64-5a7d20c8f913")
+        return
+      }
+      const reply = execReply(message)
+      if (reply?.id === 1 && reply.shell_stream?.exit) {
+        setTimeout(() => step(stream, 2, "second", "Now the second.", "7e21d0a4-95bb-4f3e-8c06-1d4f6b8e2a57"), 10)
+      }
+    }
+    try {
+      const calls1 = await h.hostCommands()
+      expect(commands(calls1)).toEqual(["run first"])
+      h.pushResult(calls1[0]!, "first result", "Running first.")
+      const calls2 = await h.hostCommands()
+      expect(commands(calls2)).toEqual(["run second"])
+      h.first().end()
+      await h.waitClosed()
+      expect(h.requests).toHaveLength(1)
+      h.pushResult(calls2[0]!, "second result", "Now the second.")
+      const result = await h.outcome()
+      expect(result.message).toBe("")
+      expect(result.seed).toContain("first result")
+      expect(result.seed).toContain("second result")
+    } finally {
+      await h.cleanup()
+    }
+  }, 30_000)
 })
 
 describe("exec aborts around a Run lost while the host runs its calls", () => {

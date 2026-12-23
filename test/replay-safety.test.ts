@@ -377,6 +377,39 @@ describe("interaction update analysis", () => {
     expect(analyzeReplayFrame(updateFrame(11, []), { interactionUpdate: { summary_completed: {} } }).barrier).toBeUndefined()
   })
 
+  describe("message id of a text delta", () => {
+    const messageId = lengthDelimited(3, new TextEncoder().encode("0b9c1f7e-3d52-4c1a-9e64-5a7d20c8f913"))
+    const startedAt = [...varint(25 << 3), ...varint(1_798_005_601_097)]
+    const ttft = lengthDelimited(8, Uint8Array.from([1, 2, 3, 4, 8].flatMap((field) => [...varint((field << 3) | 1), ...new Array(8).fill(0)])))
+    const deltaFrame = (field: number, body: number[], beside: number[] = []) => Uint8Array.from([
+      ...lengthDelimited(1, Uint8Array.from([...lengthDelimited(field, Uint8Array.from(body)), ...startedAt])), ...beside,
+    ])
+    const barrier = (frame: Uint8Array) => analyzeReplayFrame(frame, {
+      interactionUpdate: decodeMessage<{ interaction_update: Record<string, unknown> }>("AgentServerMessage", frame).interaction_update,
+    }).barrier
+
+    it("is no barrier, with or without Cursor's timing metrics", () => {
+      const plain = deltaFrame(1, [...text, ...messageId])
+      const timed = deltaFrame(1, [...text, ...messageId], ttft)
+      expect(describeFrameLayout(plain)).toBe("1:2{1:2{1:2,3:2},25:0}")
+      expect(describeFrameLayout(timed)).toBe("1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}")
+      expect(barrier(plain)).toBeUndefined()
+      expect(barrier(timed)).toBeUndefined()
+      expect(barrier(deltaFrame(1, [...text, ...varint(2 << 3), 1, ...messageId]))).toBeUndefined()
+    })
+
+    it("stays a barrier when repeated, mistyped, without text, beside another field or on a thinking delta", () => {
+      for (const frame of [
+        deltaFrame(1, [...text, ...messageId, ...messageId]),
+        deltaFrame(1, [...text, ...varint(3 << 3), 1]),
+        deltaFrame(1, [...text, ...messageId, ...varint(3 << 3), 1]),
+        deltaFrame(1, messageId),
+        deltaFrame(1, [...text, ...messageId, ...lengthDelimited(4, Uint8Array.of(0x68))]),
+        deltaFrame(4, [...text, ...messageId]),
+      ]) expect(barrier(frame)).toBe("unknown-or-malformed-frame")
+    })
+  })
+
   it("keeps the barrier for undeclared updates and unknown delta fields", () => {
     // shell_output_delta #12 is not a member this client declares.
     expect(analyzeReplayFrame(updateFrame(12, text), { interactionUpdate: {} }).barrier).toBe("unknown-or-malformed-frame")
