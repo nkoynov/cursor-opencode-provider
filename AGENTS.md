@@ -400,6 +400,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Drain a held Run before a fresh user turn. A result's delivery records
   `unsavedResults` in turn provenance until a checkpoint holds it; once its Run
   is gone, the next turn rebuilds from host history and a compaction imports it.
+  Fork: so does the next turn after a lost held Run, also one the provider refused
+  to rebuild, when history has a finished result the Run never got
+  (`lostRunResultsMissing`); history then lacks less than the old checkpoint does.
   A turn that ended keeps its conversation (`checkpointIncomplete`), and only a
   compaction imports. Rebuild late tool results from host history; checkpoint
   resume would request the tool again. Never replay side effects after the

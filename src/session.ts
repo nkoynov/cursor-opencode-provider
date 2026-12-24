@@ -572,12 +572,15 @@ type SettledToolTurn = {
 
 export type LostRun = {
   sessionId: string
+  conversationId: string
   replaySafety?: ReplaySafetyState
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
   heldFrames: Frame[]
   /** Fork: the exec ids the host still owed a result for when the Run closed. */
   owedExecIds: ReadonlySet<number>
+  /** Fork: those and the interactions (a question, a plan) it still waited on: Cursor has none of their results. */
+  undeliveredExecIds: ReadonlySet<number>
   /**
    * What the Run received that nothing read before it closed, in order after `heldFrames`: the held reader's read
    * still in flight, then the frames the stream still buffered. Cursor's end-of-stream verdict is often among them.
@@ -1214,10 +1217,12 @@ export class SessionManager {
       this.lostRuns.delete(session.sessionId)
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
+        conversationId: session.conversationId,
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
         owedExecIds: new Set([...session.pending].flatMap(([id, pending]) => isOwedCursorExec(pending) ? [id] : [])),
+        undeliveredExecIds: new Set([...session.pending].flatMap(([id, pending]) => pending.bridged || pending.answered ? [] : [id])),
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },
         ...(reason === "ambiguous-partial-write" ? { ambiguousDelivery: true as const } : {}),
         verdictAt: Date.now(),

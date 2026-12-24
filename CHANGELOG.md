@@ -61,6 +61,7 @@
 
 ### Fixed
 
+- A message sent after Cursor cut a Run while OpenCode ran its tool, or "continue" after such a turn failed, reaches the model with that tool's result. Before, Cursor went on from its last checkpoint, which had neither the call's result nor, often, the call, so the model could do the work again.
 - A message sent mid-turn is recognised in OpenCode's history when a plugin added a `<system-reminder>` to it, so a cut Run that holds it can be rebuilt. A later message with the same words as one still in the Run, or as one Cursor answered before a compaction, is no longer taken for its copy and dropped.
 - A Run Cursor cuts is rebuilt from OpenCode's history also after Cursor had the provider save a large tool output to a file. Before, that file write counted as a tool call without a result, and the turn could fail.
 - A Run Cursor cuts while OpenCode runs a tool is rebuilt from OpenCode's history also when a background shell's or subagent's note, or a message sent mid-turn, had just gone into it, as long as that history holds it. Before, such a turn failed with "after appended-injection".

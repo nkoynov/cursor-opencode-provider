@@ -1486,6 +1486,18 @@ function hasUnsavedResults(sessionKey: string): boolean {
   return !!step?.unsavedResults && step.conversationId === peekConversationId(sessionKey)
 }
 
+/**
+ * Fork: whether `results`, the host's, hold a finished result of a lost Run that the session's conversation still lacks.
+ * Any rebuild from history binds another conversation, so this holds until the first one.
+ */
+function lostRunResultsMissing(sessionKey: string, results: readonly ExtractedToolResult[]): boolean {
+  const conversationId = peekConversationId(sessionKey)
+  return results.some((result) => {
+    const run = sessionManager.lostRun(result.sessionId)
+    return run?.conversationId === conversationId && run.undeliveredExecIds.has(result.execId) && !isInterruptedToolResult(result)
+  })
+}
+
 /** Both the normal pump and terminal drain consume result acknowledgements. */
 function acknowledgeHostResults(session: CursorSession, lifecycle: ReplayToolLifecycle | undefined, frame: Frame): void {
   if (lifecycle?.kind !== "completed" || !session.unacknowledgedHostResults?.length) return
@@ -2959,6 +2971,10 @@ async function doStreamImpl(
         if (!unfinishedPrior && !lifecycleCall && sessionKey && hasUnsavedResults(sessionKey)) {
           unfinishedPrior = true
           trace("fresh turn: the checkpoint lacks tool results of an unfinished turn — rebasing from host history")
+        }
+        if (!unfinishedPrior && !lifecycleCall && sessionKey && lostRunResultsMissing(sessionKey, historicalResults)) {
+          unfinishedPrior = true
+          trace("fresh turn: the checkpoint lacks tool results of a lost Run — rebasing from host history")
         }
         // Without TurnEnded, the checkpoint may predate completed side effects.
         // Include their host results instead of resuming that model step.

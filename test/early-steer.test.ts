@@ -973,6 +973,29 @@ describe("a steer sent while Cursor waits inside a step", () => {
     }, 30_000)
   }
 
+  it("rebuilds a lost Run's step when OpenCode promotes an early steer right after it", async () => {
+    await withModel("promoted-after-loss", async (model, cacheDir) => {
+      const file = probeFile(cacheDir)
+      const sessionKey = "ses_early_promoted_after_loss"
+      const { first, session, announce } = await waitingRun(model, sessionKey, {
+        inject: readOnSteer(file),
+        next: (run, message) => { if (message.run_request) endTurn(run, "Answered once.") },
+      })
+      const message = announce("Then read probe.txt and say STEERED.")
+      const step = readStep(readCall(await first), file, message.text)
+      runs[0]!.end()
+      await waitFor(() => session.closed, "the lost Run")
+      expect(textOf(await collect(model, step, sessionKey))).toBe("Answered once.")
+      expect(runs).toHaveLength(2)
+      expect(runs[1]!.received[0]!.run_request.conversation_id).not.toBe(runs[0]!.received[0]!.run_request.conversation_id)
+      expect(userText(runs[1]!).split(message.text)).toHaveLength(2)
+      expect(userText(runs[1]!).split("1: alpha")).toHaveLength(2)
+      expect(injectionsOf(runs[1]!)).toEqual([])
+      await collect(model, [...step, assistant("Answered once."), user("Next?")], sessionKey)
+      expect(runs[2]!.received[0]!.run_request.conversation_id).toBe(runs[1]!.received[0]!.run_request.conversation_id)
+    })
+  }, 30_000)
+
   // A message sent while the host ran the first read goes into the held Run after its result. The host's reminder is on
   // the newest message only, so the stored copy lacks it.
   for (const reminder of [false, true]) {

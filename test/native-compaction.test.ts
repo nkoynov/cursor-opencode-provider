@@ -1928,6 +1928,22 @@ describe("native compaction", () => {
     expect(runs[2]!.request.action.summarize_action).toEqual({})
   })
 
+  it("imports a lost Run's result, and the turn after the compaction resumes the summarized conversation", async () => {
+    script = heldFirst()
+    const call = (await read({ prompt: [user("Run make")], tools })).find((part) => part.type === "tool-call")
+    const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+    sessionManager.close(sessionManager.findOpenByOpenCodeSessionId(SESSION)!, "remote-error")
+    const step = [
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "built" } }] },
+    ] as LanguageModelV3CallOptions["prompt"]
+    await compaction([user("Run make"), ...step], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    expect(seedText(runs[1]!.request.action.user_message_action)).toContain("built")
+    // OpenCode 1.x keeps the newest messages after its summary, the lost step among them.
+    await read({ prompt: [summaryCopy(), ...step, user("Next")], tools })
+    expect(runs.at(-1)!.request.conversation_id).toBe(runs[2]!.request.conversation_id)
+  })
+
   it("closes a held Run with pending execs when a host history rewrite makes the compaction import", async () => {
     script = heldFirst()
     const first = await read({ prompt: [user("Run make")], tools })

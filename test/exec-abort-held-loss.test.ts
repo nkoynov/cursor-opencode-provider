@@ -90,8 +90,10 @@ function harness(key: string) {
     connections.push(next)
     cacheHttp2SessionForTests(ORIGIN, next)
   }
-  const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN,
-    workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+  const provider = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN,
+    workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } })
+  let model = provider.languageModel("composer-2.5")
+  const switchModel = (id: string) => { model = provider.languageModel(id) }
   const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Do the work" }] }]
   const tools = [{ type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
   const read = async () => {
@@ -150,8 +152,8 @@ function harness(key: string) {
     firstRun = stream
     return true
   }
-  return { root, requests, hostCommands, pushResult, pushNote, dropNote, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
-    session: () => sessionManager.findOpenByOpenCodeSessionId(key)! }
+  return { root, prompt, switchModel, requests, hostCommands, pushResult, pushNote, dropNote, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
+    session: () => sessionManager.findOpenByOpenCodeSessionId(key)!, streams: [] as http2.ServerHttp2Stream[] }
 }
 
 const commands = (calls: ToolCall[]) => calls.map((call) => JSON.parse(call.input).command)
@@ -507,6 +509,136 @@ describe("a runtime file Cursor uses in a Run lost while the host runs its calls
         if (use === "read") expect(result.message).toContain("provider-answered-exec id=51")
         else if (use === "queued write") expect(result.message).toContain("a call Cursor ran itself")
         else for (const step of ["first", "second"]) expect(result.seed.split(`${step} result`)).toHaveLength(2)
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+})
+
+describe("a message sent after a Run was lost while the host ran its call", () => {
+  const NOTE = `<system-update>\n<background-result kind="shell" id="sh_1" state="completed" command="make assets">\nassets are built\n</background-result>\n</system-update>`
+  const CHECKPOINTS = [Uint8Array.of(10, 1, 7), Uint8Array.of(10, 1, 8), Uint8Array.of(10, 1, 9)] as const
+  const times = (text: string, part: string) => text.split(part).length - 1
+  const stateOf = (request: RunRequest) => Buffer.from((request as { conversation_state?: Uint8Array }).conversation_state ?? [])
+
+  /**
+   * Each Run asks for `perRun` commands, a checkpoint holding every result but the last one's, then ends its turn.
+   * `refuse`: the last pass also has a frame history can't account for.
+   */
+  function serve(h: ReturnType<typeof harness>, perRun: number[], refuse = false) {
+    scripted = (stream, message) => {
+      const send = sender(stream)
+      const total = (run: number) => perRun.slice(0, run + 1).reduce((sum, count) => sum + count, 0)
+      const run = h.streams.includes(stream) ? h.streams.indexOf(stream) : h.streams.push(stream) - 1
+      const next = (id: number) => {
+        if (id > total(run)) {
+          send({ interaction_update: { text_delta: { text: "All done." } } })
+          send({ conversation_checkpoint_update: CHECKPOINTS[2] })
+          send({ interaction_update: { turn_ended: {} } })
+          stream.end()
+          return
+        }
+        if (refuse && id === total(run)) stream.write(frame(Uint8Array.of(0xa2, 0x06, 0)))
+        send({ interaction_update: { tool_call_started: { call_id: `c${id}`, tool_call: shellCall(`c${id}`) } } })
+        send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+        send({ exec_server_message: shellExec(id, `c${id}`) })
+      }
+      if (message.run_request) {
+        h.requests.push(message.run_request as RunRequest)
+        send({ conversation_checkpoint_update: CHECKPOINTS[0] })
+        next(run === 0 ? 1 : total(run - 1) + 1)
+        return
+      }
+      const reply = execReply(message)
+      if (!reply?.shell_stream?.exit) return
+      const callId = `c${reply.id}`
+      send({ interaction_update: { tool_call_completed: { call_id: callId, tool_call: shellCall(callId) } } })
+      send({ conversation_checkpoint_update: CHECKPOINTS[1] })
+      next(reply.id + 1)
+    }
+  }
+  const step = async (h: ReturnType<typeof harness>, id: number, lose: boolean) => {
+    const calls = await h.hostCommands()
+    expect(commands(calls)).toEqual([`run c${id}`])
+    if (lose) {
+      h.streams.at(-1)!.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+      await h.waitClosed()
+    }
+    h.pushResult(calls[0]!, `result ${id};`)
+  }
+  const finish = async (h: ReturnType<typeof harness>) => {
+    expect(await h.hostCommands()).toEqual([])
+    h.prompt.push({ role: "assistant", content: [{ type: "text", text: "All done." }] })
+  }
+
+  for (const variant of ["message", "refused, then continue", "note and message", "another model"] as const) {
+    it(`goes with the finished result to a rebuilt Run, and the turn after resumes that one (${variant})`, async () => {
+      const h = harness(`ses_lost_then_${variant.replaceAll(/\W+/g, "_")}`)
+      const refused = variant.startsWith("refused")
+      serve(h, [2, 0, 0], refused)
+      try {
+        await step(h, 1, false)
+        await step(h, 2, true)
+        if (refused) {
+          expect((await h.hostCommands().then(() => undefined, (error: Error) => error))?.message).toContain("unknown-or-malformed-frame")
+          expect(h.requests).toHaveLength(1)
+        }
+        if (variant === "note and message") h.pushNote(NOTE)
+        if (variant === "another model") h.switchModel("gpt-5.4-mini")
+        h.pushNote("Also check the logs.")
+        await finish(h)
+        expect(h.requests).toHaveLength(2)
+        const [lost, rebuilt] = h.requests as [RunRequest, RunRequest]
+        expect(rebuilt.conversation_id).not.toBe(lost.conversation_id)
+        expect(stateOf(rebuilt)).toHaveLength(0)
+        const text = seedText(rebuilt.action.user_message_action)
+        for (const part of ["result 1;", "result 2;", "Also check the logs."]) expect(times(text, part)).toBe(1)
+        expect(times(text, "assets are built")).toBe(variant === "note and message" ? 1 : 0)
+        h.pushNote("Thanks. Next?")
+        await finish(h)
+        expect(h.requests[2]!.conversation_id).toBe(rebuilt.conversation_id)
+        expect(stateOf(h.requests[2]!)).toEqual(Buffer.from(CHECKPOINTS[2]))
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+
+  it("goes with the results of every lost Run", async () => {
+    const h = harness("ses_lost_twice_then_message")
+    serve(h, [1, 1, 0])
+    try {
+      await step(h, 1, true)
+      h.pushNote("Go on.")
+      await step(h, 2, true)
+      h.pushNote("Also check the logs.")
+      await finish(h)
+      expect(new Set(h.requests.map((request) => request.conversation_id)).size).toBe(3)
+      const text = seedText(h.requests[2]!.action.user_message_action)
+      for (const part of ["result 1;", "result 2;", "Go on.", "Also check the logs."]) expect(times(text, part)).toBe(1)
+    } finally {
+      await h.cleanup()
+    }
+  }, 30_000)
+
+  for (const variant of ["no loss", "interrupted call"] as const) {
+    it(`resumes the checkpoint when no finished result is missing (${variant})`, async () => {
+      const h = harness(`ses_not_lost_${variant.replace(" ", "_")}`)
+      serve(h, [2, 0])
+      try {
+        await step(h, 1, false)
+        await step(h, 2, variant !== "no loss")
+        if (variant === "no loss") await finish(h)
+        if (variant === "interrupted call") {
+          const part = (h.prompt.at(-1)!.content as Array<{ output: unknown }>)[0]!
+          part.output = { type: "error-text", value: "Tool execution aborted" }
+        }
+        h.pushNote("Also check the logs.")
+        await finish(h)
+        expect(h.requests).toHaveLength(2)
+        expect(h.requests[1]!.conversation_id).toBe(h.requests[0]!.conversation_id)
+        expect(stateOf(h.requests[1]!)).toEqual(Buffer.from(CHECKPOINTS[variant === "no loss" ? 2 : 1]))
       } finally {
         await h.cleanup()
       }

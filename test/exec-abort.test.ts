@@ -304,6 +304,7 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
 describe("a lost held Run's queued exec aborts", () => {
   const lostRun = (heldFrames: Frame[]): LostRun => ({
     sessionId: "run-1",
+    conversationId: "conversation-1",
     replaySafety: {
       execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1", id: 2, callId: "second", host: true }],
       announcedCalls: ["first", "second"],
@@ -311,6 +312,7 @@ describe("a lost held Run's queued exec aborts", () => {
     closeError: null,
     heldFrames,
     owedExecIds: new Set([2]),
+    undeliveredExecIds: new Set([2]),
     verdictAt: 0,
     expiresAt: Number.MAX_SAFE_INTEGER,
   })
