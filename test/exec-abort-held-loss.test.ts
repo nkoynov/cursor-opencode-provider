@@ -467,6 +467,7 @@ describe("a runtime file Cursor uses in a Run lost while the host runs its calls
     const rebuilds = use === "write" || use === "failed write"
     it(`${rebuilds ? "rebuilds" : "refuses"} the Run after a ${use}`, async () => {
       const h = harness(`ses_held_loss_spill_${use.replace(" ", "_")}`)
+      let file = ""
       scripted = (stream, message) => {
         const send = sender(stream)
         if (message.run_request) {
@@ -478,27 +479,28 @@ describe("a runtime file Cursor uses in a Run lost while the host runs its calls
         const reply = execReply(message)
         if (reply?.id !== 1 || !reply.shell_stream?.exit) return
         const env = h.session().requestContext.env as { project_folder: string }
-        const file = path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
+        file = path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
         if (use !== "queued write") {
           send({ exec_server_message: { id: 50, write_args: { path: file, file_text: use === "failed write" ? "not text\0" : "a large output" } } })
         }
         if (use === "read") send({ exec_server_message: { id: 51, read_args: { path: file } } })
         send({ exec_server_message: shellExec(2, "second") })
-        if (use === "queued write") {
-          const fetch = { web_fetch_tool_call: { args: { url: "https://example.com/status" } } }
-          setTimeout(() => {
-            send({ interaction_update: { tool_call_started: { call_id: "fetch", tool_call: fetch } } })
-            send({ exec_server_message: { id: 50, write_args: { path: file, file_text: "a page", tool_call_id: "fetch" } } })
-            send({ interaction_update: { tool_call_completed: { call_id: "fetch", tool_call: fetch } } })
-          }, 30)
-        }
+      }
+      const queueWrite = async () => {
+        const send = sender(h.first())
+        const fetch = { web_fetch_tool_call: { args: { url: "https://example.com/status" } } }
+        send({ interaction_update: { tool_call_started: { call_id: "fetch", tool_call: fetch } } })
+        send({ exec_server_message: { id: 50, write_args: { path: file, file_text: "a page", tool_call_id: "fetch" } } })
+        send({ interaction_update: { tool_call_completed: { call_id: "fetch", tool_call: fetch } } })
+        for (let i = 0; i < 500 && (h.session().heldFrames?.length ?? 0) < 3; i++) await Bun.sleep(10)
+        expect(h.session().heldFrames).toHaveLength(3)
       }
       try {
         for (const step of ["first", "second"]) {
           const calls = await h.hostCommands()
           expect(commands(calls)).toEqual([`run ${step}`])
           if (step === "second") {
-            if (use === "queued write") await Bun.sleep(80)
+            if (use === "queued write") await queueWrite()
             h.first().close(http2.constants.NGHTTP2_INTERNAL_ERROR)
             await h.waitClosed()
           }
