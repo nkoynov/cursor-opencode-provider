@@ -61,6 +61,7 @@
 
 ### Fixed
 
+- A Run Cursor cuts while OpenCode runs a tool is rebuilt from OpenCode's history also when a background shell's or subagent's note, or a message sent mid-turn, had just gone into it, as long as that history holds it. Before, such a turn failed with "after appended-injection".
 - A Run Cursor cuts before a usable checkpoint is rebuilt from OpenCode's history again. Since 2026-12-22 Cursor puts a message id on every text delta, which the provider took for an unknown frame, so any Run that had written text could no longer be rebuilt.
 - Claude Opus 5.6 and Sonnet 5.6 have token prices and context windows from Cursor's model docs; before, OpenCode recorded $0.00 for every step on them.
 - Claude Opus 5.6 and Sonnet 5.6 accept images on both OpenCode versions, as upstream #324 records them; before, both were listed as text-only.

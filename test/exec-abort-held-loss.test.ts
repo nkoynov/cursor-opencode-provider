@@ -107,6 +107,10 @@ function harness(key: string) {
   }
   const hostCommands = async () => (await read())
     .filter((part): part is ToolCall => part.type === "tool-call" && !part.providerExecuted)
+  const pushNote = (text: string) => { prompt.push({ role: "user", content: [{ type: "text", text }] }) }
+  const dropNote = (text: string) => {
+    prompt.splice(prompt.findIndex((message) => message.role === "user" && message.content.some((part) => part.type === "text" && part.text === text)), 1)
+  }
   const pushResult = (call: ToolCall, value: string, text?: string) => {
     prompt.push({ role: "assistant", content: [...text ? [{ type: "text" as const, text }] : [],
       { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] })
@@ -146,7 +150,7 @@ function harness(key: string) {
     firstRun = stream
     return true
   }
-  return { root, requests, hostCommands, pushResult, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
+  return { root, requests, hostCommands, pushResult, pushNote, dropNote, waitClosed, outcome, cleanup, runRequest, first: () => firstRun!,
     session: () => sessionManager.findOpenByOpenCodeSessionId(key)! }
 }
 
@@ -377,6 +381,77 @@ describe("exec aborts around a Run lost while the host runs its calls", () => {
           expect(result.seed).toContain(lastResult)
           expect(result.seed.includes("second result")).toBe(variant === "none")
         }
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+})
+
+describe("a host note Cursor appended to a Run lost while the host runs its calls", () => {
+  const NOTE = `<background-result kind="shell" id="sh_1" state="completed" command="make assets">\nassets are built\n</background-result>`
+  const NOTICE = `<system-update>\n${NOTE}\n</system-update>`
+
+  // `missing`: Cursor's checkpoint holds the note, so the provider tracks it no longer, and host history lost it.
+  // `carried`: host history lost it, but the Run still tracks it.
+  for (const variant of ["held", "checkpointed", "carried", "missing", "earlier-pass", "earlier-pass-missing"] as const) {
+    const refused = variant === "missing"
+    it(`${refused ? "refuses" : "rebuilds"} the Run (${variant})`, async () => {
+      const h = harness(`ses_held_loss_note_${variant}`)
+      const earlier = variant.startsWith("earlier-pass")
+      const injected: string[] = []
+      const call = (send: ReturnType<typeof sender>, id: number, callId: string) => {
+        send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: shellCall(callId) } } })
+        send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+        send({ exec_server_message: shellExec(id, callId) })
+      }
+      scripted = (stream, message) => {
+        const send = sender(stream)
+        if (message.run_request) {
+          if (!h.runRequest(stream, message)) return
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+          call(send, 1, "first")
+          return
+        }
+        const injection = (message.conversation_action as { inject_context_action?: {
+          injection_id: string; user_context: { user_message: { text: string; message_id: string } } } } | undefined)?.inject_context_action
+        if (injection) {
+          const { text, message_id } = injection.user_context.user_message
+          injected.push(text)
+          send({ interaction_update: { context_injection_state: { injection_id: injection.injection_id, state: { delivered: {} } } } })
+          send({ interaction_update: { user_message_appended: { user_message: { text, message_id } } } })
+          if (["checkpointed", "missing", "earlier-pass-missing"].includes(variant)) {
+            send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 8) })
+          }
+          call(send, 2, "second")
+          return
+        }
+        const reply = execReply(message)
+        if (earlier && reply?.id === 2 && reply.shell_stream?.exit) call(send, 3, "third")
+      }
+      try {
+        const steps = earlier ? ["first", "second", "third"] : ["first", "second"]
+        for (const step of steps) {
+          const calls = await h.hostCommands()
+          expect(commands(calls)).toEqual([`run ${step}`])
+          if (step === steps.at(-1)) {
+            h.first().close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+            await h.waitClosed()
+          }
+          h.pushResult(calls[0]!, `${step} result`)
+          if (step === "first") h.pushNote(NOTICE)
+        }
+        expect(injected).toEqual([NOTE])
+        if (variant === "carried" || variant.endsWith("missing")) h.dropNote(NOTICE)
+        const result = await h.outcome()
+        expect(result.rebuilt).toBe(!refused)
+        if (refused) {
+          expect(result.message).toContain("appended-injection")
+          expect(h.requests).toHaveLength(1)
+          return
+        }
+        if (variant !== "earlier-pass-missing") expect(result.seed.split("assets are built")).toHaveLength(2)
+        for (const step of steps) expect(result.seed.split(`${step} result`)).toHaveLength(2)
       } finally {
         await h.cleanup()
       }

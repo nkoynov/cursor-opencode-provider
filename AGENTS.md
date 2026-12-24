@@ -429,8 +429,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   note the Run still tracks and carries over). Fork: every injection site
   (`injectHostNotes`, `injectHostSteer`, `injectPromotedSteers`) tracks its
   fresh `message_id` in `session.injections`; a matched echo does not make the
-  interrupted pass unrepresentable, but a Run lost while the host runs tools
-  (no rebuild-time check there) stays closed after one.
+  interrupted pass unrepresentable. For a Run lost while the host runs tools the
+  same check covers only the interrupted pass's echoes (`attempt.appendedInjections`);
+  its steer records are handed over once the rebuilt Run opened, not before.
 - Every recorded exec, and the host calls the provider makes up
   (`recordHostCall`: mirrored display calls, AskQuestion, SwitchMode,
   CreatePlan), needs a result in history by its exec id (`historyCoverage`),

@@ -524,11 +524,10 @@ describe("echoes of the Run's own injections", () => {
     const safety = new AttemptReplaySafety("run-1", state)
     safety.recordAppendedMessage({ kind: "steer", injectionId: "i-1" })
     expect(safety.applyTo(failure())).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierEchoesOnly: true })
-    // Fork: the pass stays rebuildable from history, not from a lost held Run.
     expect(state).toEqual({
       statefulBarrier: "stateful-interaction",
       appendedInjections: [{ kind: "steer", injectionId: "i-1" }],
-      attempt: { unrebuildable: "appended-injection" },
+      attempt: { appendedInjections: [{ kind: "steer", injectionId: "i-1" }] },
     })
 
     safety.recordAppendedMessage(undefined)

@@ -17,6 +17,7 @@ import { buildHeartbeat } from "../src/protocol/request.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, lastFrameArrival } from "../src/transport/connect.js"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager, type CursorSession } from "../src/session.js"
+import { CursorTransportError } from "../src/errors.js"
 import { markRunInjectionDelivered, takeAppendedInjection } from "../src/replay-safety.js"
 import { parseTurnProvenance, resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
@@ -897,6 +898,68 @@ describe("a steer sent while Cursor waits inside a step", () => {
         expect(injectionsOf(runs[1]!)).toEqual([])
         // The rebuild took the steer from history; no receipt is left to send or match it again.
         expect(matchEarlySteers(sessionKey, [message.text], () => true)).toEqual([])
+      })
+    }, 30_000)
+  }
+
+  // Cursor takes the steer after the step's result, asks for a second read and drops the Run while the host does it.
+  // `onDelivery`: the Run drops only as the provider starts to deliver the second read's result.
+  for (const [promoted, onDelivery] of [[true, false], [true, true], [false, false]] as const) {
+    it(`${promoted ? "rebuilds" : "refuses"} a Run lost during the call after the steer's echo (promoted: ${promoted}, on delivery: ${onDelivery})`, async () => {
+      await withModel(`echo-held-loss-${promoted}`, async (model, cacheDir) => {
+        const file = probeFile(cacheDir)
+        const sessionKey = `ses_early_echo_held_loss_${promoted}_${onDelivery}`
+        let ready = false
+        onRun = (run, message) => {
+          const injection = message.conversation_action?.inject_context_action
+          if (message.run_request && runs.indexOf(run) === 0) {
+            run.send({ conversation_checkpoint_update: CHECKPOINT })
+            ready = true
+          } else if (injection) {
+            readOnSteer(file)(run, injection.injection_id)
+          } else if (message.exec_client_message?.read_result && message.exec_client_message.id === 1) {
+            const { injection_id, user_context } = injectionsOf(run)[0]
+            injectionState(run, injection_id, "delivered")
+            run.sendRaw(appendedEcho(user_context.user_message.text, user_context.user_message.message_id))
+            run.send({ exec_server_message: { id: 2, exec_id: "exec-2", read_args: { path: file, tool_call_id: "tc-2" } } })
+          } else if (message.run_request && runs.indexOf(run) === 1) {
+            // A drop after text alone: the host sends the step again.
+            run.send({ interaction_update: { text_delta: { text: "Answered" } } })
+            run.end()
+          } else if (message.run_request) {
+            endTurn(run, "Answered once.")
+          }
+        }
+        const first = collect(model, [ask], sessionKey)
+        await waitFor(() => ready && !!pumping(sessionKey), "the working Run")
+        const session = pumping(sessionKey)!
+        const message = steer(sessionKey, "Then read probe.txt twice and say STEERED.")
+        expect(announceHostSteer(message)).toBe(true)
+        const step = readStep(readCall(await first), file, message.text)
+        const taken = promoted ? step : step.slice(0, -1)
+        const second = readCall(await collect(model, taken, sessionKey))
+        const drop = () => sessionManager.close(session, "remote-error", new CursorTransportError("reset", { transient: true, replaySafe: false }))
+        if (onDelivery) session.stream.write = () => { drop(); throw new Error("stream reset") }
+        else drop()
+        const next = [...taken,
+          { role: "assistant", content: [{ type: "tool-call", toolCallId: second.toolCallId, toolName: "read", input: JSON.parse(second.input) }] },
+          { role: "tool", content: [{ type: "tool-result", toolCallId: second.toolCallId, toolName: "read", output: { type: "text", value: "second read" } }] },
+        ] as Prompt
+        if (!promoted) {
+          expect((await failure(collect(model, next, sessionKey)))?.message).toContain("appended-injection")
+          expect(runs).toHaveLength(1)
+          return
+        }
+        expect(await failure(collect(model, next, sessionKey))).toMatchObject({ isRetryable: true })
+        expect(textOf(await collect(model, next, sessionKey))).toBe("Answered once.")
+        expect(runs).toHaveLength(3)
+        for (const rebuilt of runs.slice(1)) {
+          expect(userText(rebuilt).split(message.text)).toHaveLength(2)
+          expect(userText(rebuilt).split("second read")).toHaveLength(2)
+          expect(injectionsOf(rebuilt)).toEqual([])
+        }
+        await collect(model, [...next, assistant("Answered once."), user("Next?")], sessionKey)
+        expect(runs[3]!.received[0]!.run_request.conversation_id).toBe(runs[2]!.received[0]!.run_request.conversation_id)
       })
     }, 30_000)
   }

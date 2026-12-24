@@ -500,6 +500,7 @@ import {
   takeAppendedInjection,
   trackRunInjection,
   uncoveredExecs,
+  type AppendedInjection,
   type ReplayToolLifecycle,
 } from "./replay-safety.js"
 import { cursorWaitsEndAt, noteCursorWaitEnded, noteCursorWaitStarted } from "./cursor-waits.js"
@@ -1304,7 +1305,8 @@ function queuedFinalVerdict(run: LostRun): CursorProviderError | undefined {
  * judge both (catalog lookups and announced calls included). A queued abort of an exec the host still owed when the
  * Run closed leaves the model without a result history will hold; one of any other exec withdraws an exec whose
  * result was already delivered, or one nothing ran, and is left out. An exec the provider answered needs what
- * `historyCoverage` asks of it, as for any rebuild.
+ * `historyCoverage` asks of it, as for any rebuild. Echoes of the Run's own steers and notes are left to
+ * `appendedInjectionsInRebuild`.
  */
 export function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string>): string | undefined {
   const answered = uncoveredExecs(run.replaySafety, completed).find((exec) => !exec.host)
@@ -2811,8 +2813,6 @@ async function doStreamImpl(
       session.sessionPermissionsUnavailable = sessionPermissionsUnavailableFromCallOptions(callOptions) || undefined
       await refreshHeldSessionToolCatalog(session, callOptions)
     }
-    // The rebase below seeds from host history, which holds OpenCode's copy of any promoted steer.
-    else handOverEarlySteers(held.openCodeSessionId, held.sessionId, undefined)
   }
 
   if (!session) {
@@ -2859,9 +2859,12 @@ async function doStreamImpl(
         keepLostRunNotes()
         return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
       }
+      // An echo of an earlier pass came before results the Run went on from, so only the interrupted pass's are looked for.
       const why = ambiguous
         ? "a tool result it may already hold"
-        : lostRuns.map((run) => lostRunUnrebuildable(run, completedToolResults))
+        : lostRuns.map((run) => lostRunUnrebuildable(run, completedToolResults)
+          ?? (appendedInjectionsInRebuild(run.sessionId, sessionKey, run.replaySafety?.attempt?.appendedInjections, prompt)
+            ? undefined : "appended-injection"))
           .find((reason) => reason !== undefined)
       if (why) {
         trace(`continuation: the lost Run cannot be rebuilt from host history (${why})`)
@@ -2882,6 +2885,12 @@ async function doStreamImpl(
       reaskedLostRuns = lostRuns
       keepLostRunNotes()
       session = await openSession({ recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) } })
+      // The seed holds OpenCode's copy of any promoted steer. A host retry finds the lost Run again, but no record of it.
+      for (const run of new Set(trailingToolResults.map((result) => result.sessionId))) handOverEarlySteers(sessionKey, run, undefined)
+      for (const { replaySafety } of lostRuns) {
+        const attempt = replaySafety?.attempt
+        if (attempt?.appendedInjections) attempt.appendedInjections = attempt.appendedInjections.filter(({ kind }) => kind !== "steer")
+      }
     } else {
       // Fresh turn (prompt ends with user/assistant text). Historical tool
       // results may exist mid-prompt; they are not live exec replies.
@@ -3008,7 +3017,7 @@ async function doStreamImpl(
                   : !failed.checkpointRevokedByHostResult ? "checkpoint-not-revoked-by-result"
                   : failed.pending.size > 0 ? "pending-execs"
                   : replay?.historyRebaseUnsafe ? "opaque-activity"
-                  : !appendedInjectionsInRebuild(failed, prompt) ? "opaque-activity"
+                  : !appendedInjectionsInRebuild(failed.sessionId, failed.openCodeSessionId, replay?.appendedInjections, prompt) ? "opaque-activity"
                   : replay?.attempt?.unrepresentable ? "unrepresentable-attempt"
                   : !announcedCallsClaimed(replay, replay?.attempt?.announcedCalls) ? "unaccounted-display-calls"
                   : !coverage.hostExecs && !replay?.bridgedCalls?.length ? "no-host-execs"
@@ -7467,9 +7476,9 @@ export function continuationAfterEarlySteers(
 }
 
 /**
- * A history rebuild after completed tool results seeds `prompt` (every tool result and the trailing
- * user messages) as a new conversation. Each of the failed Run's own injections Cursor appended must
- * reach that conversation once:
+ * A history rebuild after completed tool results, or of a Run lost while the host ran its calls, seeds
+ * `prompt` (every tool result and the trailing user messages) as a new conversation. Each of the
+ * failed Run's own injections in `appended` must reach that conversation once:
  * - an early steer through OpenCode's promoted copy at the boundary it was promoted at
  *   (`handOverEarlySteers` then forgets the record, so nothing injects it again);
  * - a host note through the seeded text, or as an injection the Run still tracks, which the rebuild
@@ -7477,10 +7486,13 @@ export function continuationAfterEarlySteers(
  * A steer appended in the cut step before OpenCode promoted it, or a note history no longer holds,
  * keeps the rebuild refused.
  */
-function appendedInjectionsInRebuild(failed: CursorSession, prompt: LanguageModelV3CallOptions["prompt"]): boolean {
-  const appended = failed.replaySafety?.appendedInjections
+function appendedInjectionsInRebuild(
+  runId: string,
+  sessionKey: string | undefined,
+  appended: readonly AppendedInjection[] | undefined,
+  prompt: LanguageModelV3CallOptions["prompt"],
+): boolean {
   if (!appended?.length) return true
-  const sessionKey = failed.openCodeSessionId
   const copies = prompt.flatMap((message, index) => message.role === "user" && !message.content.some((part) => part.type !== "text")
     ? [{ index, text: extractUserText(message as unknown as Record<string, unknown>) }]
     : [])
@@ -7502,19 +7514,19 @@ function appendedInjectionsInRebuild(failed: CursorSession, prompt: LanguageMode
         : -1
       if (copy === -1) {
         trace(`recovery: appended-not-in-history kind=steer injectionId=${injection.injectionId} ` +
-          `promoted=${!!record?.promoted} sessionId=${failed.sessionId}`)
+          `promoted=${!!record?.promoted} sessionId=${runId}`)
         return false
       }
       copies.splice(copy, 1)
       continue
     }
-    if (tracked?.get(injection.injectionId)?.session === failed) continue
+    if (tracked?.get(injection.injectionId)?.session.sessionId === runId) continue
     if (injection.notes.every((note) => deferred.includes(note))) continue
-    // The seed `startSession` builds for a completed-tool-results rebase.
+    // The seed `startSession` builds for either rebase.
     seeded ??= seededUserText(extractPromptHistory(prompt, { preserveTrailingUser: true, toolResults: "all" }))
     if (!injection.notes.every((note) => seeded!.includes(note.trim()))) {
       trace(`recovery: appended-not-in-history kind=note injectionId=${injection.injectionId} ` +
-        `sessionId=${failed.sessionId}`)
+        `sessionId=${runId}`)
       return false
     }
   }

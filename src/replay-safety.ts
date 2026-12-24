@@ -129,6 +129,8 @@ export type ReplaySafetyState = {
     unrepresentable?: boolean
     /** Fork: what it did that history cannot hold, apart from the host calls whose results history gets. */
     unrebuildable?: string
+    /** Fork: its own share of `appendedInjections`, the ones a lost held Run's check looks for in host history. */
+    appendedInjections?: AppendedInjection[]
     /** Text the host already shows from it. */
     shownText?: string
   }
@@ -456,8 +458,7 @@ export class AttemptReplaySafety {
       return
     }
     appended.push(injection)
-    // Fork: a Run lost while the host runs tools has no rebuild-time check, so it stays closed to rebuild.
-    this.state.attempt!.unrebuildable ??= "appended-injection"
+    ;(this.state.attempt!.appendedInjections ??= []).push(injection)
     trace(`recovery: appended-echo kind=${injection.kind} injectionId=${injection.injectionId} sessionId=${this.sessionId}`)
     this.mark("stateful-interaction", true, undefined, true)
   }
