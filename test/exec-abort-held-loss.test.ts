@@ -460,9 +460,11 @@ describe("a host note Cursor appended to a Run lost while the host runs its call
 })
 
 describe("a runtime file Cursor uses in a Run lost while the host runs its calls", () => {
-  for (const use of ["write", "read"] as const) {
-    it(`${use === "write" ? "rebuilds" : "refuses"} the Run after a ${use}`, async () => {
-      const h = harness(`ses_held_loss_spill_${use}`)
+  // `queued write`: it saves a call Cursor ran itself and arrives unread behind the running call, with that call's end.
+  for (const use of ["write", "failed write", "read", "queued write"] as const) {
+    const rebuilds = use === "write" || use === "failed write"
+    it(`${rebuilds ? "rebuilds" : "refuses"} the Run after a ${use}`, async () => {
+      const h = harness(`ses_held_loss_spill_${use.replace(" ", "_")}`)
       scripted = (stream, message) => {
         const send = sender(stream)
         if (message.run_request) {
@@ -475,23 +477,35 @@ describe("a runtime file Cursor uses in a Run lost while the host runs its calls
         if (reply?.id !== 1 || !reply.shell_stream?.exit) return
         const env = h.session().requestContext.env as { project_folder: string }
         const file = path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
-        send({ exec_server_message: { id: 50, write_args: { path: file, file_text: "a large output" } } })
+        if (use !== "queued write") {
+          send({ exec_server_message: { id: 50, write_args: { path: file, file_text: use === "failed write" ? "not text\0" : "a large output" } } })
+        }
         if (use === "read") send({ exec_server_message: { id: 51, read_args: { path: file } } })
         send({ exec_server_message: shellExec(2, "second") })
+        if (use === "queued write") {
+          const fetch = { web_fetch_tool_call: { args: { url: "https://example.com/status" } } }
+          setTimeout(() => {
+            send({ interaction_update: { tool_call_started: { call_id: "fetch", tool_call: fetch } } })
+            send({ exec_server_message: { id: 50, write_args: { path: file, file_text: "a page", tool_call_id: "fetch" } } })
+            send({ interaction_update: { tool_call_completed: { call_id: "fetch", tool_call: fetch } } })
+          }, 30)
+        }
       }
       try {
         for (const step of ["first", "second"]) {
           const calls = await h.hostCommands()
           expect(commands(calls)).toEqual([`run ${step}`])
           if (step === "second") {
+            if (use === "queued write") await Bun.sleep(80)
             h.first().close(http2.constants.NGHTTP2_INTERNAL_ERROR)
             await h.waitClosed()
           }
           h.pushResult(calls[0]!, `${step} result`)
         }
         const result = await h.outcome()
-        expect(result.rebuilt).toBe(use === "write")
+        expect(result.rebuilt).toBe(rebuilds)
         if (use === "read") expect(result.message).toContain("provider-answered-exec id=51")
+        else if (use === "queued write") expect(result.message).toContain("a call Cursor ran itself")
         else for (const step of ["first", "second"]) expect(result.seed.split(`${step} result`)).toHaveLength(2)
       } finally {
         await h.cleanup()

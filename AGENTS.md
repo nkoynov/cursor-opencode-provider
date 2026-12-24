@@ -433,6 +433,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   interrupted pass unrepresentable. For a Run lost while the host runs tools the
   same check covers only the interrupted pass's echoes (`attempt.appendedInjections`);
   its steer records are handed over once the rebuilt Run opened, not before.
+  `carriesSteer` ignores host reminders on both sides; a record with a `hostTurn`
+  matches only a copy at that boundary, so the same words sent later stay a new message.
 - Every recorded exec, and the host calls the provider makes up
   (`recordHostCall`: mirrored display calls, AskQuestion, SwitchMode,
   CreatePlan), needs a result in history by its exec id (`historyCoverage`),

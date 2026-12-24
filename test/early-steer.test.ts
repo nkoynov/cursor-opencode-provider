@@ -950,6 +950,15 @@ describe("a steer sent while Cursor waits inside a step", () => {
           expect(runs).toHaveLength(1)
           return
         }
+        // The rebuilt Run can't even open; the host's retry still rebuilds.
+        const unusable = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`)
+        unusable.on("error", () => {})
+        unusable.request = () => { throw new Error("cannot open") }
+        cacheHttp2SessionForTests(ORIGIN, unusable)
+        expect(await failure(collect(model, next, sessionKey))).toBeInstanceOf(Error)
+        expect(runs).toHaveLength(1)
+        unusable.destroy()
+        cacheHttp2SessionForTests(ORIGIN, client)
         expect(await failure(collect(model, next, sessionKey))).toMatchObject({ isRetryable: true })
         expect(textOf(await collect(model, next, sessionKey))).toBe("Answered once.")
         expect(runs).toHaveLength(3)
@@ -962,6 +971,53 @@ describe("a steer sent while Cursor waits inside a step", () => {
         expect(runs[3]!.received[0]!.run_request.conversation_id).toBe(runs[2]!.received[0]!.run_request.conversation_id)
       })
     }, 30_000)
+  }
+
+  // A message sent while the host ran the first read goes into the held Run after its result. The host's reminder is on
+  // the newest message only, so the stored copy lacks it.
+  for (const reminder of [false, true]) {
+    for (const cut of ["during the next call", "after its result"] as const) {
+      it(`rebuilds a Run cut ${cut} with a message injected after results (reminder: ${reminder})`, async () => {
+        await withModel(`late-steer-${reminder}`, async (model, cacheDir) => {
+          const file = probeFile(cacheDir)
+          const sessionKey = `ses_late_steer_${reminder}_${cut.replaceAll(" ", "_")}`
+          onRun = (run, message) => {
+            const injection = message.conversation_action?.inject_context_action
+            const read = (id: number) => run.send({ exec_server_message: { id, exec_id: `exec-${id}`, read_args: { path: file, tool_call_id: `tc-${id}` } } })
+            if (message.run_request && runs.indexOf(run) === 0) {
+              run.send({ conversation_checkpoint_update: CHECKPOINT })
+              read(1)
+            } else if (injection) {
+              injectionState(run, injection.injection_id, "delivered")
+              run.sendRaw(appendedEcho(injection.user_context.user_message.text, injection.user_context.user_message.message_id))
+              read(2)
+            } else if (message.exec_client_message?.read_result && message.exec_client_message.id === 2) {
+              run.end()
+            } else if (message.run_request) endTurn(run, "Answered once.")
+          }
+          const text = "Also say STEERED."
+          const call = readCall(await collect(model, [ask], sessionKey))
+          const step = readStep(call, file, text)
+          const sent = [...step.slice(0, -1), { role: "user", content: [{ type: "text", text },
+            ...reminder ? [{ type: "text", text: "<system-reminder>\nBe brief.\n</system-reminder>" }] : []] }] as Prompt
+          const second = readCall(await collect(model, sent, sessionKey))
+          expect(injectionsOf(runs[0]!)).toHaveLength(1)
+          if (cut === "during the next call") {
+            const session = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
+            runs[0]!.end()
+            await waitFor(() => session.closed, "the lost Run")
+          }
+          expect(textOf(await collect(model, [...step,
+            { role: "assistant", content: [{ type: "tool-call", toolCallId: second.toolCallId, toolName: "read", input: JSON.parse(second.input) }] },
+            { role: "tool", content: [{ type: "tool-result", toolCallId: second.toolCallId, toolName: "read", output: { type: "text", value: "second read" } }] },
+          ] as Prompt, sessionKey))).toBe("Answered once.")
+          expect(runs).toHaveLength(2)
+          expect(userText(runs[1]!).split(text)).toHaveLength(2)
+          expect(userText(runs[1]!).split("second read")).toHaveLength(2)
+          expect(injectionsOf(runs[1]!)).toEqual([])
+        })
+      }, 30_000)
+    }
   }
 
   it("resumes the checkpoint when a new message finishes a Run that answered a promoted steer", async () => {

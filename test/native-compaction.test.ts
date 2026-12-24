@@ -2584,6 +2584,17 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(sentText(3)).not.toContain("What is the code?")
     })
 
+    it.each(["", "\n<system-reminder>\nBe brief.\n</system-reminder>"])("is sent though Cursor answered the same words earlier in the turn before (reminder: %j)", async (reminder) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      recordEarlySteer({ sessionID: SESSION, inboxID: "msg_answered", text: `Go on.${reminder}`, injectionId: "inj_answered",
+        run: "earlier", delivered: true, checkpointed: true, answered: true, promoted: true, hostTurn: "a".repeat(64) })
+      await compaction([...turn, user("Go on.")], HOOK)
+      await read({ prompt: [summaryCopy()], tools })
+      expect(times(sentText(2), "Go on.")).toBe(1)
+      expect(sentText(2)).not.toContain(COMPACTION_CONTINUE_TEXT)
+    })
+
     it("goes before a newer message, and a retry sends it once", async () => {
       script = (run, message) => {
         if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "resource_exhausted")

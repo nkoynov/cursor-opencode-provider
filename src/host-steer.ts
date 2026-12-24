@@ -181,9 +181,13 @@ export function handOverEarlySteers(sessionID: string | undefined, from: string,
 
 const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g
 
-/** The host may add `<system-reminder>` parts to a promoted copy; any other difference is another message. */
+/**
+ * The host may add `<system-reminder>` parts to the newest user message only: to a promoted copy, and to a message
+ * injected as it was promoted, whose later copy lacks them. Any other difference is another message.
+ */
 export function carriesSteer(message: string, text: string): boolean {
-  return message.replace(SYSTEM_REMINDER, "").trim() === text.trim()
+  const own = (value: string) => value.replace(SYSTEM_REMINDER, "").trim()
+  return own(message) === own(text)
 }
 
 /** The record each message carries, or nothing unless every message carries one. */

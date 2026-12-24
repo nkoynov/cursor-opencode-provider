@@ -1344,7 +1344,10 @@ export function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string
     })
     if (analysis.barrier === "display-tool-lifecycle") pass.recordToolLifecycle(analysis.toolLifecycle)
     else if (analysis.barrier) pass.markBarrier(analysis.barrier)
-    if (analysis.barrier === "non-control-exec") pass.recordExec(esm?.id, esm ? extractExecDisplayCallId(esm) : undefined)
+    // A queued `runtime-write` stands for no call either.
+    const target = (esm?.write_args as { path?: unknown } | undefined)?.path
+    const runtimeWrite = typeof target === "string" && /[\\/]agent-tools[\\/][^\\/]+$/.test(target)
+    if (analysis.barrier === "non-control-exec") pass.recordExec(esm?.id, esm && !runtimeWrite ? extractExecDisplayCallId(esm) : undefined)
   }
   if (heldRunLossRebuildable(state)) return undefined
   return state.attempt?.unrebuildable
@@ -2448,6 +2451,7 @@ function unsentRequest(
   }
   const tail = liveUserTurn(history)
   if (!tail) return undefined
+  const hostTurn = steerHostTurn(history, trailingUserTexts(history)?.start ?? tail.start)
   const steers: EarlySteer[] = []
   for (let index = tail.start; index < history.length; index++) {
     const message = history[index]!
@@ -2458,7 +2462,8 @@ function unsentRequest(
       continue
     }
     const text = extractUserText(message)
-    const [steer] = matchEarlySteers(sessionKey, [text], (record) => !steers.includes(record))
+    const [steer] = matchEarlySteers(sessionKey, [text], (record) =>
+      !steers.includes(record) && (!record.answered || !record.hostTurn || record.hostTurn === hostTurn))
     if (steer) steers.push(steer)
     if (steer?.answered) continue
     if (text && text !== ".") texts.push(text)
@@ -7425,8 +7430,10 @@ export function continuationAfterEarlySteers(
   const steers: EarlySteer[] = []
   const newTexts: string[] = []
   for (const { text } of tail.texts) {
+    // A copy promoted at an earlier boundary is not this message, even with the same words.
     const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
-      candidate.run === held.sessionId && !candidate.answered && !steers.includes(candidate))
+      candidate.run === held.sessionId && !candidate.answered && !steers.includes(candidate)
+      && (!candidate.hostTurn || candidate.hostTurn === hostTurn))
     if (record) steers.push(record)
     else newTexts.push(text)
   }

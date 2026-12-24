@@ -197,6 +197,18 @@ describe("mid-turn user message after a complete step", () => {
     expect(steered(prompt)).toMatchObject({ messages: [], reaches: true })
   })
 
+  it.each([[], ["<system-reminder>\nBe brief.\n</system-reminder>"]])("injects a later message with the same words as one the held Run has (reminder: %p)", (...reminder) => {
+    const held = heldReads("same-words")
+    const first = steer("same-words", user("go on", ...reminder))
+    expect(steered(first)!.messages).toEqual([["go on", ...reminder].join("\n")])
+    held.pending.clear()
+    sessionManager.registerPending(3, held, "read_result", "read", false, { path: "/w/3.ts" }, "call_3")
+    // OpenCode's stored copy has no reminder; only its newest message does.
+    const next = [...steer("same-words", user("go on")), calls("same-words", [3]), toolResult("same-words", 3, read2("/w/3.ts")),
+      user("go on", ...reminder)] as Prompt
+    expect(steered(next)!.messages).toEqual([["go on", ...reminder].join("\n")])
+  })
+
   it("keeps each message separate, and the step's host notes with its results", () => {
     heldReads("ordered")
     const found = steered(steer("ordered", user("also check 3.ts"), user(NOTE), user("then stop")))!
