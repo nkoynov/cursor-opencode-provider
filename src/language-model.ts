@@ -3028,7 +3028,7 @@ async function doStreamImpl(
                   `reason=${reason} execs=${coverage.hostExecs} terminalReads=${answers["terminal-read"] ?? 0} ` +
                   `missingReads=${answers["missing-read"] ?? 0} editHandshakes=${answers["edit-handshake"] ?? 0} ` +
                   `attachmentReads=${answers["task-attachment"] ?? 0} forceBackground=${answers["force-background"] ?? 0} ` +
-                  `refused=${answers.refusal ?? 0} results=${completed.size} pending=${failed.pending.size}`)
+                  `refused=${answers.refusal ?? 0} runtimeWrites=${answers["runtime-write"] ?? 0} results=${completed.size} pending=${failed.pending.size}`)
                 return reason === "completed-tool-results"
               },
               recover: (recovery) => openSession({ recovery }),
@@ -9637,6 +9637,8 @@ export async function pump(
             session.announcedCallIds?.delete(displayCallId)
             finishOrderedCall(order, displayCallId)
           }
+          // Whether the reply reaches Cursor changes nothing for the model.
+          if (esm.write_args) replaySafety.recordProviderAnswer(esmId, "runtime-write")
           if (!await writeExecFrames(runtimeMessages, `runtime metadata reply id=${esmId}`)) return
           if (isTerminalRecordRead(mcpRead ? { read_args: { path: opencodePathArg(parsed!.args) } } : esm, session.requestContext)) {
             replaySafety.recordProviderAnswer(esmId, "terminal-read")

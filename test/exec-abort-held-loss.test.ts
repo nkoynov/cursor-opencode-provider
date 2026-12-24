@@ -458,3 +458,44 @@ describe("a host note Cursor appended to a Run lost while the host runs its call
     }, 30_000)
   }
 })
+
+describe("a runtime file Cursor uses in a Run lost while the host runs its calls", () => {
+  for (const use of ["write", "read"] as const) {
+    it(`${use === "write" ? "rebuilds" : "refuses"} the Run after a ${use}`, async () => {
+      const h = harness(`ses_held_loss_spill_${use}`)
+      scripted = (stream, message) => {
+        const send = sender(stream)
+        if (message.run_request) {
+          if (!h.runRequest(stream, message)) return
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+          send({ exec_server_message: shellExec(1, "first") })
+          return
+        }
+        const reply = execReply(message)
+        if (reply?.id !== 1 || !reply.shell_stream?.exit) return
+        const env = h.session().requestContext.env as { project_folder: string }
+        const file = path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
+        send({ exec_server_message: { id: 50, write_args: { path: file, file_text: "a large output" } } })
+        if (use === "read") send({ exec_server_message: { id: 51, read_args: { path: file } } })
+        send({ exec_server_message: shellExec(2, "second") })
+      }
+      try {
+        for (const step of ["first", "second"]) {
+          const calls = await h.hostCommands()
+          expect(commands(calls)).toEqual([`run ${step}`])
+          if (step === "second") {
+            h.first().close(http2.constants.NGHTTP2_INTERNAL_ERROR)
+            await h.waitClosed()
+          }
+          h.pushResult(calls[0]!, `${step} result`)
+        }
+        const result = await h.outcome()
+        expect(result.rebuilt).toBe(use === "write")
+        if (use === "read") expect(result.message).toContain("provider-answered-exec id=51")
+        else for (const step of ["first", "second"]) expect(result.seed.split(`${step} result`)).toHaveLength(2)
+      } finally {
+        await h.cleanup()
+      }
+    }, 30_000)
+  }
+})

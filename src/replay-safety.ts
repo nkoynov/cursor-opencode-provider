@@ -78,9 +78,12 @@ export function takeAppendedInjection(
  * `edit-handshake` and `task-attachment` are only complete with their call's host result: the
  * edit's write, the Task.
  * Fork: `refusal`, the provider's refusal of a call (a refusal burst, a held call cancelled after a refused change).
+ * Fork: `runtime-write`, a file Cursor has the provider write under `agent-tools/`, such as a large tool output, also
+ * when the write failed. It tells the model nothing and stands for no call, so the call it names still needs its own
+ * host result. A read of such a file is no answer kind: the model saw its text.
  */
 export type ProviderAnswer =
-  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal"
+  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal" | "runtime-write"
 
 const OWNED_ANSWERS: ReadonlySet<ProviderAnswer> = new Set(["edit-handshake", "task-attachment"])
 
@@ -434,13 +437,16 @@ export class AttemptReplaySafety {
    * The provider answered this exec itself; nothing ran on the host.
    * Fork: a post-result rebuild cannot account for one in the interrupted pass. In a Run lost while the host runs
    * the pass's calls, the answer came before those calls' results, so `uncoveredExecs` judges it as an earlier one.
+   * A runtime write leaves nothing to account for.
    */
   recordProviderAnswer(id: number, answer: ProviderAnswer): void {
     const exec = this.state.execs?.find(exec => exec.sessionId === this.sessionId && exec.id === id)
     if (exec) {
       exec.answer = answer
       delete exec.held
+      if (answer === "runtime-write") delete exec.callId
     }
+    if (answer === "runtime-write") return
     if (exec?.callId && OWNED_ANSWERS.has(answer)) {
       ((this.state.sinceCheckpoint ??= {}).ownedAnswers ??= []).push(`${this.sessionId}:${id}`)
     }

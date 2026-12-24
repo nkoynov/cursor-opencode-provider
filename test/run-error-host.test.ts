@@ -514,6 +514,7 @@ describe("checkpoint eligibility across host results", () => {
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
     "web-fetch", "summarized",
+    "spill-write", "spill-write-failed", "spill-write-after-result", "spill-read", "spill-web-fetch",
   ] as const) {
     it(`recovers a post-result drop only from represented completed work (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-result-history-"))
@@ -545,6 +546,14 @@ describe("checkpoint eligibility across host results", () => {
         // background (Cursor sends it to deliver a queued host note); fetch_args #20 {url #1} is a model call.
         const unsupportedExec = (id: number, field: 20 | 30, value: string) =>
           stream.write(frame(Uint8Array.from(bytes(2, [...number(1, id), ...bytes(field, text(1, value))]))))
+        // Cursor saves a large output under agent-tools/ through the provider, which needs no host tool.
+        const spill = (kind: "write" | "read", id: number, callId: string, content = "a large output") => {
+          const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
+          const file = path.join(env.project_folder, "agent-tools", "12345678-1234-1234-1234-123456789abc.txt")
+          send({ exec_server_message: { id, ...kind === "write"
+            ? { write_args: { path: file, file_text: content, tool_call_id: callId } }
+            : { read_args: { path: file, tool_call_id: callId } } } })
+        }
         const started = (callId: string, command: string) => {
           if (lifecycle) send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: shell(callId, command) } } })
         }
@@ -636,7 +645,7 @@ describe("checkpoint eligibility across host results", () => {
             shell_stream?: { exit?: unknown }; shell_result?: unknown; write_result?: unknown; subagent_result?: unknown
           }
           if ((!hostReply.shell_stream?.exit && !hostReply.shell_result && !hostReply.write_result && !hostReply.subagent_result)
-            || delivered.includes(id)) return
+            || delivered.includes(id) || id === 80) return
           delivered.push(id)
           if (id === 1) {
             completed("first", "echo first")
@@ -659,6 +668,17 @@ describe("checkpoint eligibility across host results", () => {
               const struct = readAllFields(encodeJsonAsValue({ filePath: record })).find((field) => field.fn === 5)!.bytes!
               const args = readAllFields(struct).map((field) => field.bytes!)
               send({ exec_server_message: { id: 50, mcp_args: { name: "opencode-read", args, tool_call_id: "poll-mcp" } } })
+            }
+            if (scenario === "spill-write" || scenario === "spill-read") spill("write", 80, "first")
+            if (scenario === "spill-write-failed") spill("write", 80, "first", "not text\0")
+            // The model read the saved file: history has the output, but not what the model saw of it.
+            if (scenario === "spill-read") spill("read", 81, "spill-read")
+            // The saved output is of a call Cursor ran itself, which history lacks.
+            if (scenario === "spill-web-fetch") {
+              const fetch = { web_fetch_tool_call: { args: { url: "https://example.com/status" } } }
+              send({ interaction_update: { tool_call_started: { call_id: "fetch", tool_call: fetch } } })
+              spill("write", 80, "fetch")
+              send({ interaction_update: { tool_call_completed: { call_id: "fetch", tool_call: fetch } } })
             }
             // Fork: a refusal earlier in the Run (here of a tool the host does not offer) ran nothing on the host.
             if (scenario === "refusal-before-result") send({ exec_server_message: { id: 50, grep_args: { pattern: "first" } } })
@@ -745,6 +765,8 @@ describe("checkpoint eligibility across host results", () => {
               const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
               send({ exec_server_message: { id: 50, read_args: { path: path.join(env.project_folder, "terminals", "7.txt") } } })
             }
+            // Saving the last result told the model nothing, so the cut step loses nothing with it.
+            if (scenario === "spill-write-after-result") spill("write", 80, "second")
             // Fork: a refusal in the cut step is as final as a poll there.
             if (scenario === "refusal-after-result") send({ exec_server_message: { id: 51, grep_args: { pattern: "second" } } })
             // A provider answer after the last result belongs to the cut attempt.
@@ -835,7 +857,7 @@ describe("checkpoint eligibility across host results", () => {
         }
         if (scenario === "missing-history") prompt.splice(1, 2)
         // Terminal and missing-target reads need no host result, nor do an edit handshake or Task attachment read whose
-        // call's result is in history (#174); fork: nor do refusals. Every answer in the interrupted step refuses.
+        // call's result is in history (#174); fork: nor do refusals. Every answer in the interrupted step but a runtime write refuses.
         if (scenario === "complete" || scenario === "announced" || scenario === "announced-shell" || scenario === "announced-open"
           || scenario === "new-output" || scenario === "next-call-announced" || scenario === "interaction-after-result"
           || scenario === "inline-catalog" || scenario === "unacknowledged-checkpoint" || scenario === "catalog-lookup"
@@ -844,7 +866,8 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
-          || scenario === "summarized") {
+          || scenario === "summarized"
+          || scenario === "spill-write" || scenario === "spill-write-failed" || scenario === "spill-write-after-result") {
           const parts = await read()
           expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
           expect(parts.some(part => part.type === "tool-call")).toBe(false)

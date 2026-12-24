@@ -420,7 +420,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   timed-out wait or a full-length sleep (`cursorWait`). A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Other answers still need a result (fork: except
-  refusals, below), and any answer in the cut attempt stays a barrier. Include all
+  refusals and runtime writes, below), and any answer but a runtime write in the
+  cut attempt stays a barrier. Include all
   completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
   steer or host note (its `message_id` and text, nothing else) stays a stateful
@@ -442,12 +443,14 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   (`edit-handshake`) and a Task's attachment read (`task-attachment`) need the
   host result of a host exec claiming the same display call; fork (CB-10),
   refusals (`refusal`: a refusal burst, held calls cancelled after a refused
-  change) need none. Runtime-file reads and writes (spills, catalogs), MCP
+  change) need none, and neither do runtime-file writes (`runtime-write`: a large
+  output Cursor saves under `agent-tools/`, failed ones too), which claim no
+  display call. Runtime-file reads (spills, catalogs), MCP
   resource listings, git diffs, soft-denied native execs and any exec without
   a recorded answer kind need their own result.
   The interrupted pump pass (`ReplaySafetyState.attempt`) does not bar the
   rebuild with its output or its announced calls nothing claimed or completed;
-  it does with any exec (any provider answer included), a bridge or a stateful
+  it does with any exec (any provider answer but a runtime write included), a bridge or a stateful
   or unknown frame. A lost held Run (`lostRunUnrebuildable`) never runs the
   history check, so it applies the same rule itself (`uncoveredExecs`), also
   to the answers of its interrupted pass: they came before that pass's host
