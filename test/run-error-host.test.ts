@@ -228,7 +228,8 @@ describe("a Run resumed from a checkpoint", () => {
       const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
         retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
       const turn = async (prompt: LanguageModelV3CallOptions["prompt"]) => {
-        const { stream } = await model.doStream({ prompt, headers: { "x-opencode-session-id": key } } as LanguageModelV3CallOptions)
+        const { stream } = await model.doStream({ prompt, headers: { "x-opencode-session-id": key },
+          tools: [{ type: "function", name: "bash", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
         const reader = hostReader(stream)
         while (!(await reader.read()).done) { /* drain */ }
       }

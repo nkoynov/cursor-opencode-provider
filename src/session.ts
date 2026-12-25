@@ -387,6 +387,8 @@ export type CursorSession = {
    * continuity, but must never overwrite its stored checkpoint or blob store.
    */
   readOnlyConversation?: boolean
+  /** Fork: a request without tools beside the session's turns (title, summary). A Run that replaces it is one too. */
+  sideRun?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
   /** OpenCode session whose Stop cancels this Run, also for a helper isolated from it. */

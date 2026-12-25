@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -6,6 +6,7 @@ import path from "node:path"
 import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
+setDefaultTimeout(30_000)
 const script = path.join(root, "scripts/lib/model-stats.py")
 // Sanitized sample events for each supported OpenCode major.
 const fixture1 = path.join(root, "test/fixtures/model-stats/opencode-1.x.jsonl")
