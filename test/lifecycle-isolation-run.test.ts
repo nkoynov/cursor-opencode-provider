@@ -15,6 +15,7 @@ import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
 import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { hostReader } from "./host-reader.js"
@@ -307,6 +308,33 @@ describe("a side request whose Run is replaced", () => {
       expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBe(parent)
       expect(textOf(await streamParts(root, { prompt: withResult(prompt, toolCallId, "RESULT-9"), tools: parentTools }))).toBe("Built.")
       expect(requests).toHaveLength(3)
+    }), 30_000)
+  }
+
+  for (const failure of ["none", "refused"] as const) {
+    it(`does not take a message sent right after a Stop for a helper (failure: ${failure})`, () => inTempRoot(async (root) => {
+      script = (run, message, send, stream) => {
+        if (run === 2 && message.run_request && failure === "refused") {
+          refuse(stream)
+          return true
+        }
+        if (run !== 1) return false
+        // Cursor takes a moment to end the cancelled Run.
+        if (message.conversation_action) setTimeout(() => {
+          send({ interaction_update: { turn_ended: {} } })
+          stream.end()
+        }, 300)
+        return message.run_request ? parentRun(message, send, stream) : true
+      }
+      const prompt: LanguageModelV3Prompt = [user("Run make")]
+      const toolCallId = callOf(await streamParts(root, { prompt, tools: [...parentTools, tool("gone")] }))
+      notifyHostInterrupt(SESSION, "user")
+      await Bun.sleep(20)
+      const next: LanguageModelV3Prompt = [...withResult(prompt, toolCallId, "aborted"), user("Plan it instead")]
+      await streamParts(root, { prompt: next, tools: parentTools, providerOptions: { cursor: { opencodeHostAgent: "plan" } } })
+      expect(getActiveCursorMode(SESSION)).toBe("plan")
+      expect(peekConversationId(SESSION)).toBe(requests.at(-1)!.conversation_id)
+      expect(requests).toHaveLength(failure === "none" ? 2 : 3)
     }), 30_000)
   }
 

@@ -4566,7 +4566,7 @@ async function startSession(
     ephemeralRun,
     resuming,
     ...(startedWithCheckpoint || isCompaction || ephemeralRun || resuming ? {} : { seedHistory: history }),
-    ...(continueInterruptedTurn ? { seededStepNotes: liveTail(prompt).notes } : {}),
+    ...(continueInterruptedTurn && !ephemeralRun ? { seededStepNotes: liveTail(prompt).notes } : {}),
     turnText: userText,
     ...(liveTurn ? { liveTurnStart: liveTurn.start } : {}),
     ...(backgroundNotes ? { reportedCompletions: backgroundNotes.reported, settledNotes: backgroundNotes.settled } : {}),
@@ -5169,7 +5169,8 @@ export function shouldIsolateInSessionHelper(
   historicalResults: ExtractedToolResult[] = [],
 ): boolean {
   const prior = sessionManager.findOpenByOpenCodeSessionId(openCodeSessionId)
-  if (!prior || prior.closed) return false
+  // Fork: a Run the host stopped stays open until Cursor ends it; the next request is the user's, not a helper's.
+  if (!prior || prior.closed || prior.hostInterrupted) return false
   if (historicalResults.some(result =>
     result.sessionId === prior.sessionId && prior.pending.has(result.execId),
   )) return false

@@ -77,6 +77,7 @@
 ### Fixed
 
 - A session title, summary or other helper request that fails and is retried no longer takes over the session's conversation. Before, the next message could go on from the title's checkpoint, without the turn before it, and the retry asked Cursor to continue an interrupted turn instead of for a title. A failing title also no longer uses up the retries of the session's first turn.
+- A message sent right after a Stop goes on in the session's conversation. When Cursor hadn't ended the stopped Run yet and the message came with fewer tools, it was taken for a helper request: it ran outside that conversation, and the next message sent the whole history again.
 - A message sent mid-turn is recognised in OpenCode's history when a plugin added a `<system-reminder>` to it, so a cut Run that holds it can be rebuilt. A later message with the same words as one still in the Run, or as one Cursor answered before a compaction, is no longer taken for its copy and dropped.
 - A Run Cursor cuts while OpenCode runs a tool is rebuilt from OpenCode's history also when a background shell's or subagent's note, or a message sent mid-turn, had just gone into it, as long as that history holds it. Before, such a turn failed with "after appended-injection".
 - A Run rebuilt from OpenCode's history (after a restart or a lost Run) keeps the outcome Cursor reported for an edit it finished itself, a failed one included. Rows that closed without an outcome stay out of that history.
