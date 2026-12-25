@@ -107,10 +107,13 @@ describe("calls a closing Run leaves behind", () => {
     it(`${lost ? "remembers" : "does not remember"} them after ${reason}`, () => expect(close(reason)).toBe(lost))
   }
 
-  it("leaves out calls Cursor no longer waits for, read-only Runs and Runs outside a session", () => {
+  it("remembers a call Cursor withdrew, which the host still finishes", () => {
+    expect(close("remote-error", { flags: { aborted: true } })).toBe(true)
+  })
+
+  it("leaves out calls that have their answer, read-only Runs and Runs outside a session", () => {
     expect(close("remote-error", { flags: { bridged: true } })).toBe(false)
     expect(close("remote-error", { flags: { answered: true } })).toBe(false)
-    expect(close("remote-error", { flags: { aborted: true } })).toBe(false)
     expect(close("remote-error", { readOnly: true })).toBe(false)
     expect(close("remote-error", { session: undefined })).toBe(false)
   })

@@ -4299,6 +4299,11 @@ async function startSession(
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
     && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+  // Fork: also when a user message follows the lost Run's results. Read before the record is cleared below.
+  const interruptedTurnRequest = continueInterruptedTurn
+    || (unfinishedPriorRun && !isCompaction && !ephemeralRun && !useUnsentWaiting)
+    ? missingCompactionTurnRequest(sessionKey, prompt)
+    : undefined
   if (sessionKey && !ephemeralRun && !isCompaction) {
     if (bound.reset) acknowledgeHostHistoryRewrite(cacheDir, sessionKey)
     if (bound.reset && recovery?.kind === "rebase") noteConversationRebuilt(sessionKey, bound.conversationId)
@@ -4529,9 +4534,7 @@ async function startSession(
   // Mode reminders are chronological Mid-Conversation updates (V2), including on
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
-  const missingTurnRequest = continueInterruptedTurn
-    ? missingCompactionTurnRequest(sessionKey, prompt)
-    : historyImport?.missingTurnRequest
+  const missingTurnRequest = interruptedTurnRequest ?? historyImport?.missingTurnRequest
   let history = extractPromptHistory(prompt, {
     // Generate appends exactly one request. A file-only request has no seed
     // text to pop, so split by position before converting the earlier messages.

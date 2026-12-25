@@ -322,6 +322,33 @@ describe("exec aborts around a Run lost while the host runs its calls", () => {
     }, 30_000)
   }
 
+  it("gives the next turn the result of a call Cursor withdrew before the Run was lost", async () => {
+    const h = harness("ses_held_loss_withdrawn_then_continue")
+    scripted = (stream, message) => {
+      if (!message.run_request || !h.runRequest(stream, message)) return
+      const send = sender(stream)
+      send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+      send({ interaction_update: { tool_call_started: { call_id: "first", tool_call: shellCall("first") } } })
+      send({ interaction_update: { tool_requests_listed: { call_count: 1 } } })
+      send({ exec_server_message: shellExec(1, "first") })
+      setTimeout(() => send({ exec_server_control_message: { abort: { id: 1 } } }), 30)
+      setTimeout(() => stream.end(), 80)
+    }
+    try {
+      const [call] = await h.hostCommands()
+      await h.waitClosed()
+      h.pushResult(call!, "first result")
+      await expect(h.hostCommands()).rejects.toThrow("continue")
+      expect(h.requests).toHaveLength(1)
+      h.pushNote("continue")
+      const result = await h.outcome()
+      expect(result.message).toBe("")
+      expect(result.seed).toContain("first result")
+    } finally {
+      await h.cleanup()
+    }
+  }, 30_000)
+
   // Step order holds exec 2 behind exec 1, and Cursor withdraws exec 2 while the host runs exec 1. `pass1`: Cursor
   // cuts while exec 1 runs; otherwise the next pass sends exec 3 and Cursor cuts while exec 3 runs. `extra`: the abort
   // carries a field it never has, `5:2{1:2{1:2,2:0}}`.

@@ -3376,6 +3376,50 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       expect(sentText(runs.length - 1)).not.toContain("What is the code?")
     })
 
+    it.each([
+      [true, "Also check B"], [false, "Also check B"], [true, "continue"], [false, "continue"],
+    ])("stays the task when a user message follows the result of a lost Run (checkpointed: %p, %s)", async (checkpointed, message) => {
+      let droppedRun: Run | undefined
+      script = (run, sent) => {
+        if (runs.indexOf(run) === 2 && sent.run_request) {
+          droppedRun = run
+          if (checkpointed) run.send({ conversation_checkpoint_update: checkpoint(77) })
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-code",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+          return
+        }
+        answer(run, sent)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const call = (await read({ prompt: [summaryCopy()], tools })).find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      droppedRun!.end()
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      const next: LanguageModelV3Prompt = [
+        summaryCopy(),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-42" } }] },
+        user(message),
+      ]
+      await read({ prompt: next, tools })
+      expect(runs).toHaveLength(4)
+      const rebuilt = actionText(3)
+      const order = ["What is the code?", "CODE-42", message].map((part) => rebuilt.lastIndexOf(part))
+      expect(order).toEqual([...order].sort((a, b) => a - b))
+      expect(times(rebuilt, "What is the code?")).toBe(1)
+      expect(times(rebuilt, "CODE-42")).toBe(1)
+      expect(sentText(3)).toStartWith(message)
+
+      expect(hasLostRequest(SESSION)).toBe(false)
+      await read({ prompt: [...next, assistant("The code is CODE-42."), user("Next")], tools })
+      expect(sentText(4)).toStartWith("Next")
+      expect(sentText(4)).not.toContain("What is the code?")
+    })
+
     it.each(["lost", "restart"] as const)("stays the task of a Run rebuilt while its tool runs on OpenCode 1.x (%s) (#316)", async (loss) => {
       let droppedRun: Run | undefined
       script = (run, message) => {

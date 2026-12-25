@@ -1257,7 +1257,8 @@ export class SessionManager {
     }
     if (session.openCodeSessionId && !session.readOnlyConversation && LOST_RUN_REASONS.has(reason)) {
       // Calls Cursor still waited for. The host runs them on, so their results miss every checkpoint.
-      const owed = [...session.pending].filter(([, pending]) => !pending.bridged && !pending.answered && !pending.aborted)
+      // Fork: also the ones Cursor withdrew, since the host finishes those too.
+      const owed = [...session.pending].filter(([, pending]) => !pending.bridged && !pending.answered)
       rememberLostRunCalls(session.openCodeSessionId, session.conversationId,
         owed.map(([id]) => this.key(session.sessionId, id)))
     }
