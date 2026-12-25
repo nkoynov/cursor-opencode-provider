@@ -1582,7 +1582,10 @@ export function createCursorLanguageModel(
     const retryPolicy = resolveRetryPolicy(options.retry)
     const sessionGenerate = isSessionGenerateCall(callOptions)
     const budgetSessionKey = sessionGenerate ? undefined : opencodeSessionKey(callOptions)
-    const retryBudget = turnRetryBudget(budgetSessionKey, retryTurnKey(callOptions.prompt))
+    // Fork: OpenCode 2's title call has the same user message as the first turn, so its key says it is another request.
+    const sideCall = !computeAllowTools(callOptions.tools?.length ?? 0, callOptions.toolChoice)
+      && extractTrailingToolResults(callOptions.prompt).length === 0
+    const retryBudget = turnRetryBudget(budgetSessionKey, `${retryTurnKey(callOptions.prompt)}${sideCall ? ":side" : ""}`)
     const requestedAt = Date.now()
     let outage: OfflineWait | undefined
     for (;;) {
@@ -4302,7 +4305,7 @@ async function startSession(
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
     && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
-    && (!lifecycle || extractTrailingToolResults(prompt).length > 0)
+    && (!ephemeralRun || extractTrailingToolResults(prompt).length > 0)
   // Fork: also when a user message follows the lost Run's results. The record stays until the turn ends.
   const interruptedTurnRequest = !ephemeralRun
     && (continueInterruptedTurn || (unfinishedPriorRun && !isCompaction && !useUnsentWaiting))
@@ -4522,7 +4525,7 @@ async function startSession(
   if (startedWithCheckpoint && !sessionGenerate) {
     userText = groundCheckpointTurnText(userText, true, workspaceRoot, cursorTools)
   }
-  if (!isCompaction && !lifecycle && !sessionGenerate && sessionKey) {
+  if (!isCompaction && !ephemeralRun && sessionKey) {
     const previousHostAgent = promptIdentityBySession.get(sessionKey)?.hostAgent
     const followed = followHostPlanAgent(sessionKey, previousHostAgent, hostAgent)
     if (followed) {
@@ -4577,14 +4580,14 @@ async function startSession(
       })
   const modeReminder = isCompaction || lifecycle || sessionGenerate || resuming
     ? undefined
-    : nativePlanPromptOwnsMode
+    : nativePlanPromptOwnsMode || ephemeralRun
       ? takeActiveCursorModeReminder(undefined, { sessionEditsDenied: editGuidance })
       : takeActiveCursorModeReminder(sessionKey, {
           advertisedTools: cursorTools.map((tool) => tool.name),
           ...(hostAgent ? { hostAgent } : {}),
           sessionEditsDenied: editGuidance,
         })
-  const hostPlanAgentNote = isCompaction || lifecycle || sessionGenerate || resuming
+  const hostPlanAgentNote = isCompaction || ephemeralRun || resuming
     ? undefined
     : takeHostPlanAgentNote(sessionKey, conversationId, hostAgent, cursorTools, {
         ...(hostPlanFileFor(sessionKey) ? { hostPlanFile: hostPlanFileFor(sessionKey)! } : {}),
@@ -4655,7 +4658,7 @@ async function startSession(
     // the checkpoint snapshot so this turn's TurnEnded save does not drop it.
     const previousIdentity = sessionKey ? promptIdentityBySession.get(sessionKey) : undefined
     frozenSystemPromptHash = admitted.epoch.baselineHash.trim() || previousIdentity?.systemPromptHash
-    if (sessionKey && !isCompaction) {
+    if (sessionKey && !isCompaction && !ephemeralRun) {
       rememberPromptIdentity(sessionKey, {
         hostAgent: hostAgent || previousIdentity?.hostAgent,
         systemPromptHash: frozenSystemPromptHash,
@@ -4891,7 +4894,7 @@ async function startSession(
     signal: callOptions.abortSignal,
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     requestedAt,
-    preserveLostRequest: isCompaction || sessionGenerate,
+    preserveLostRequest: isCompaction || ephemeralRun,
     verifiedConnection: isCompaction,
   })
   const stream = await openRun(token).catch(async (error: unknown) => {
@@ -5052,7 +5055,7 @@ async function startSession(
       signal,
       stoppedWithSessionId: session.stoppedWithSessionId ?? session.openCodeSessionId,
       requestedAt: session.requestedAt ?? session.createdAt,
-      preserveLostRequest: isCompaction || sessionGenerate,
+      preserveLostRequest: isCompaction || ephemeralRun,
       verifiedConnection: isCompaction,
     })
     abortIfNeeded(signal, next)

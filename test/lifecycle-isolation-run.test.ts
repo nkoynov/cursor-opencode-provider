@@ -8,7 +8,7 @@ import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/
 import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
-import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
 import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { peekLostRequest, rememberLostRequest } from "../src/lost-request.js"
@@ -16,6 +16,7 @@ import { peekConversationId, resetConversationBindingsForTests } from "../src/pr
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
+import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
 import { hostReader } from "./host-reader.js"
 import { seedText } from "./seed-text.js"
 
@@ -23,7 +24,6 @@ const ORIGIN = "https://agentn.lifecycle-isolation-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 
 let server: http2.Http2Server
-let client: http2.ClientHttp2Session
 let runs = 0
 /** Client messages on the first (parent) Run after its run_request. */
 let parentWrites: string[] = []
@@ -34,7 +34,9 @@ type RunRequest = {
 }
 let requests: RunRequest[] = []
 type Send = (message: Record<string, unknown>) => void
-/** Answers a client message of a Run after the first in place of the title below; false leaves it to that. */
+/** Runs when the provider opens a connection, before a request can go out on it. */
+let onConnect: (() => void) | undefined
+/** Answers a client message of a Run in place of the replies below; false leaves it to them. */
 let script: ((run: number, message: Record<string, unknown>, send: Send, stream: http2.ServerHttp2Stream) => boolean) | undefined
 const savedProxy: Record<string, string | undefined> = {}
 
@@ -94,16 +96,15 @@ beforeAll(async () => {
     server.listen(0, "127.0.0.1", resolve)
   })
   const address = server.address() as net.AddressInfo
-  client = http2.connect(`http://127.0.0.1:${address.port}`)
-  await new Promise<void>((resolve, reject) => {
-    client.once("connect", () => resolve())
-    client.once("error", reject)
+  routeHttp2ConnectionsForTests(() => {
+    onConnect?.()
+    return net.connect(address.port, "127.0.0.1")
   })
 })
 
 afterAll(async () => {
   closeCachedHttp2SessionsForTests()
-  client?.destroy()
+  routeHttp2ConnectionsForTests()
   await new Promise<void>((resolve) => server.close(() => resolve()))
   for (const key of PROXY_KEYS) {
     if (savedProxy[key] === undefined) delete process.env[key]
@@ -122,6 +123,7 @@ function resetProcessState(): void {
   resetConversationPersistenceForTests()
   resetConversationBindingsForTests()
   resetCheckpointsForTests()
+  resetActiveCursorModesForTests()
 }
 
 afterEach(() => {
@@ -131,15 +133,15 @@ afterEach(() => {
   parentWrites = []
   requests = []
   script = undefined
+  onConnect = undefined
 })
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] }) as LanguageModelV3Prompt[number]
 
 type Part = { type: string; toolCallId?: string; delta?: string }
-async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>): Promise<Part[]> {
-  cacheHttp2SessionForTests(ORIGIN, client)
+async function streamParts(root: string, options: Partial<LanguageModelV3CallOptions>, maxAttempts?: number): Promise<Part[]> {
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
-    retry: { baseDelayMs: 1, maxDelayMs: 1 } })
+    retry: { baseDelayMs: 1, maxDelayMs: 1, ...(maxAttempts ? { maxAttempts } : {}) } })
     .languageModel("composer-2.5")
   const { stream } = await model.doStream({
     headers: { "x-opencode-session-id": "ses_lifecycle_parent" },
@@ -260,8 +262,7 @@ describe("a side request whose Run is replaced", () => {
           if (cut === "refused") {
             expect(retry!.action.resume_action).toBeUndefined()
             expect(seedText(retry!.action.user_message_action)).toContain("Name this session")
-            if (kind === "title") expect(retry!.action.user_message_action!.user_message.text)
-              .toBe(first!.action.user_message_action!.user_message.text)
+            expect(retry!.action.user_message_action!.user_message.text).toBe(first!.action.user_message_action!.user_message.text)
           } else {
             expect(retry!.conversation_id).toBe(first!.conversation_id)
             expect(retry!.action.resume_action).toBeDefined()
@@ -308,6 +309,65 @@ describe("a side request whose Run is replaced", () => {
       expect(requests).toHaveLength(3)
     }), 30_000)
   }
+
+  it("still rebuilds a turn whose last step has no tools as the session's own", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => {
+      if (run !== 1) return false
+      if (message.exec_client_message) refuse(stream)
+      return message.run_request ? parentRun(message, send, stream) : true
+    }
+    const prompt: LanguageModelV3Prompt = [user("Run make")]
+    const toolCallId = callOf(await streamParts(root, { prompt, tools: parentTools }))
+    const step = withResult(prompt, toolCallId, "RESULT-9")
+    expect(textOf(await streamParts(root, { prompt: step, tools: parentTools, toolChoice: { type: "none" } }))).toBe("A title")
+    expect(requests).toHaveLength(2)
+    expect(seedText(requests[1]!.action.user_message_action)).toContain("RESULT-9")
+    expect(requests[1]!.conversation_id).not.toBe(requests[0]!.conversation_id)
+    expect(peekConversationId(SESSION)).toBe(requests[1]!.conversation_id)
+  }), 30_000)
+
+  it("does not spend the retries of a turn with the same user message", () => inTempRoot(async (root) => {
+    // OpenCode 2's title call: a system prompt of its own and the session's first message.
+    const prompt: LanguageModelV3Prompt = [{ role: "system", content: "Name the conversation" }, user("Run make")]
+    let titleDone = false
+    let turnFailures = 0
+    script = (run, message, send, stream) => {
+      if (run === 1 && message.run_request) return parentRun(message, send, stream)
+      if (run !== 1 && !message.run_request) return false
+      if (run === 1 && !message.exec_client_message) return true
+      if (titleDone && ++turnFailures > 1) return false
+      stream.end(frame(Buffer.from(JSON.stringify({ error: { code: "internal", message: "try again" } })), 2))
+      return true
+    }
+    const turn: LanguageModelV3Prompt = [{ role: "system", content: "Main agent" }, user("Run make")]
+    const toolCallId = callOf(await streamParts(root, { prompt: turn, tools: parentTools }))
+    // Sent at once, this request can stall on the in-process connection until the keepalive ends it.
+    await Bun.sleep(200)
+    await expect(streamParts(root, { prompt }, 2)).rejects.toThrow("2 attempts")
+    titleDone = true
+    expect(textOf(await streamParts(root, { prompt: withResult(turn, toolCallId, "RESULT-9"), tools: parentTools }, 2))).toBe("A title")
+    expect(turnFailures).toBe(2)
+  }), 30_000)
+
+  it("leaves the session's plan mode and its reminder to the session's own turns", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => run === 1 ? parentRun(message, send, stream) : false
+    await streamParts(root, { prompt: [user("Plan it")], tools: parentTools, providerOptions: { cursor: { opencodeHostAgent: "plan" } } })
+    setActiveCursorMode(SESSION, "plan")
+    await streamParts(root, { prompt: [user("Look around")], tools: [tool("read")], providerOptions: { cursor: { opencodeHostAgent: "explore" } } })
+    expect(getActiveCursorMode(SESSION)).toBe("plan")
+    expect(takeActiveCursorModeReminder(SESSION, { advertisedTools: ["bash"] })).toContain("Plan mode is active.")
+  }), 30_000)
+
+  it("keeps that request also when a helper is aborted while it uploads", () => inTempRoot(async (root) => {
+    script = (run, message, send, stream) => run === 1 ? parentRun(message, send, stream) : true
+    await streamParts(root, { prompt: [user("Run make")], tools: parentTools })
+    rememberLostRequest({ sessionKey: SESSION, conversationId: peekConversationId(SESSION), checkpoint: checkpoint(11), text: "Deploy it" })
+    const stop = new AbortController()
+    onConnect = () => stop.abort()
+    closeCachedHttp2SessionsForTests()
+    await expect(streamParts(root, { prompt: [user("Look around")], tools: [tool("read")], abortSignal: stop.signal })).rejects.toThrow()
+    expect(peekLostRequest(SESSION)?.text).toBe("Deploy it")
+  }), 30_000)
 
   it("keeps the request a later turn of the session still has to carry", () => inTempRoot(async (root) => {
     script = (run, message, _send, stream) => {
