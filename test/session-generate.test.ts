@@ -1403,9 +1403,11 @@ describe("OpenCode 2 session.generate (warming / /btw) non-mutating Runs", () =>
     await runModel(sessionID, [...prompt, userMsg("continue")])
     for (const run of [runs[2]!, runs[1]!]) {
       expect(run.checkpoint).toEqual(makeCheckpoint(100, 1_000, "1"))
-      expect(run.userText).toContain("Use A & B")
       expect(run.userText).toContain("Current rules")
     }
+    expect(runs[1]!.userText).toContain("Use A & B")
+    // Fork: a turn of its own keeps the update in front of the request, as the host sent it.
+    expect(runs[2]!.userText).toContain("Use A &amp; B")
     expect(runs[1]!.userText).toContain(question)
   })
 

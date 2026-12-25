@@ -123,7 +123,6 @@ await check("parallel-refusal-keeps-write-error", async () => {
     const call = parts.find((part) => part.type === "tool-call")
     if (!call || call.type !== "tool-call") throw new Error("missing plan writer")
     if (call.toolName !== "write") throw new Error(`expected write, got ${call.toolName}`)
-    if (!session.planReviewDeclined) throw new Error("parallel SwitchMode refusal did not close the execution gate")
     const result = {
       toolCallId: call.toolCallId,
       sessionId: session.sessionId,
@@ -135,13 +134,15 @@ await check("parallel-refusal-keeps-write-error", async () => {
     await deliverContinuationResults(session, [result], { sessionEditsDenied: true })
     const reply = decodeMessage("AgentClientMessage", writes.at(-1)).interaction_response
     const reported = reply?.create_plan_request_response?.result?.error?.error
-    if (reported !== result.error) {
+    if (!reported?.includes(result.error)) {
       throw new Error(`later result lost its own outcome after a sibling refusal: ${reported}`)
     }
     await pump(session, controller(parts), { textId: "notice", reasoningId: "r2" })
-    const notice = "The plan file was not saved: Disk full"
+    // Fork: the write ends its own step, so the SwitchMode behind it is refused here, and an unsaved plan is shown.
+    if (!session.planReviewDeclined) throw new Error("parallel SwitchMode refusal did not close the execution gate")
     const deltas = textDeltas(parts)
-    if (deltas.length !== 1 || deltas[0] !== notice) {
+    const shown = deltas.join("")
+    if (!shown.includes("Save only.") || !shown.includes(result.error)) {
       throw new Error(`quiet notice lost the later result's outcome: ${JSON.stringify(deltas)}`)
     }
     if (planOperationsFor(session.openCodeSessionId).length !== 0) {

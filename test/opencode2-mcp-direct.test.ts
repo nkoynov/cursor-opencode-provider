@@ -86,7 +86,8 @@ describe("OpenCode 2 MCP discovery", () => {
     expect(nested).toContain('"toolName":"execute"')
     expect(nested).not.toContain("my_docs_lookup")
     const flat = guide("my_docs_lookup")
-    expect(flat).toContain("`my_docs_lookup`")
+    // Fork: an MCP tool is named by the namespace and name Cursor calls it by.
+    expect(flat).toContain("namespace `my_docs` and the tool name shown: `lookup`")
     expect(flat).not.toContain('"toolName":"execute"')
     expect(frozen.map(tool => tool.name)).toEqual(["my_docs_lookup", "execute"])
   })

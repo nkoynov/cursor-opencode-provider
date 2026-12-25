@@ -20,6 +20,7 @@ import {
   resetTurnStateForTests,
   restoreCheckpointHostNotes,
   restorePersistedHostNotes,
+  settleRunSavesForTests,
   settleTerminalCheckpointSavesForTests,
 } from "../src/language-model.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -1006,7 +1007,11 @@ describe("prompt tail debug summary", () => {
 
 describe("host note injection outcomes", () => {
   let root: string
-  afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
+  afterEach(async () => {
+    sessionManager.dispose()
+    await settleRunSavesForTests()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
 
   /** Deliver one MCP result with NOTE on a session owned by `sessionKey`; return the injection id. */
   async function injectNote(sessionKey: string): Promise<{ live: CursorSession; injectionId: string }> {

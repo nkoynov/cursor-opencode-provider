@@ -411,7 +411,7 @@ describe("Run write drain", () => {
     it("does not renew a second time when the reopened Run is rejected while it pumps", async () => {
       await run((index) => index === 0 ? "unauthenticated" : undefined, async (model, renewals) => {
         const result = await model.doStream(call("ses_upload_auth_pump"))
-        const reader = result.stream.getReader()
+        const reader = hostReader(result.stream)
         const outcome = failureOf((async () => { while (!(await reader.read()).done) { /* consume */ } })())
         fake!.fail(1, "unauthenticated")
         expect(await outcome).toMatchObject({ isRetryable: false })
