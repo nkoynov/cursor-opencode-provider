@@ -3568,6 +3568,174 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       expect(hasLostRequest(SESSION)).toBe(false)
     })
 
+    const PROBE_TOOL = (toolCallId: string, value: string): LanguageModelV3Prompt => [
+      { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value } }] },
+    ]
+    /** Run 2 carries the held request and waits on a tool; its result ends the turn. */
+    const heldRequestRun = (checkpointFirst: boolean) => (run: Run, message: Record<string, any>) => {
+      if (runs.indexOf(run) !== 2) return answer(run, message)
+      if (message.run_request) {
+        run.send({ conversation_checkpoint_update: checkpoint(77) })
+        run.send({ exec_server_message: { id: 1, shell_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+      } else if (message.exec_client_message) {
+        const update = { conversation_checkpoint_update: checkpoint(78) }
+        if (checkpointFirst) run.send(update)
+        run.send({ interaction_update: { tool_call_completed: {
+          call_id: "call-code", tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+        } } })
+        if (!checkpointFirst) run.send(update)
+        run.send({ interaction_update: { turn_ended: {} } })
+        run.end()
+      }
+    }
+    const beginHeldRequest = async () => {
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const call = (await read({ prompt: [summaryCopy()], tools })).find((part) => part.type === "tool-call")
+      return call?.type === "tool-call" ? call.toolCallId : ""
+    }
+
+    it.each([
+      ["checkpoint before the completion", true, false],
+      ["an unanswered steer", false, true],
+    ])("PROBE1 an import after a drained held turn keeps the task (%s)", async (_label, checkpointFirst, steer) => {
+      script = heldRequestRun(checkpointFirst)
+      const toolCallId = await beginHeldRequest()
+      expect(peekLostRequest(SESSION)?.activeTurn).toBe(true)
+      if (steer) recordEarlySteer({ sessionID: SESSION, inboxID: "msg_probe", text: "Also check the tests", injectionId: "inj_probe",
+        run: "run-gone", delivered: true, checkpointed: true, answered: false })
+      await compaction([summaryCopy(), ...PROBE_TOOL(toolCallId, "CODE-42")], HOOK)
+      const kinds = runs.map((run) => Object.keys(run.request.action).find((key) => run.request.action[key]))
+      console.log("PROBE1", _label, kinds.join(","))
+      expect(kinds[3]).toBe("user_message_action")
+      expect(times(actionText(3), "CODE-42")).toBe(1)
+      expect(times(actionText(3), "What is the code?")).toBe(1)
+    })
+
+    it("PROBE2 a Stop right after a rebuild, then continue", async () => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) {
+          droppedRun = run
+          run.send({ conversation_checkpoint_update: checkpoint(77) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+          return
+        }
+        if (index === 3) return
+        answer(run, message)
+      }
+      const toolCallId = await beginHeldRequest()
+      droppedRun!.end()
+      await Bun.sleep(25)
+      const pending = read({ prompt: [summaryCopy(), ...PROBE_TOOL(toolCallId, "CODE-42")], tools }).catch(() => undefined)
+      while (runs.length < 4) await Bun.sleep(5)
+      await Bun.sleep(20)
+      await stopAfterEarlierCalls()
+      await pending
+      await read({ prompt: [summaryCopy(), ...PROBE_TOOL(toolCallId, "CODE-42"), user("continue")], tools })
+      expect(times(actionText(4), "CODE-42")).toBe(1)
+      expect(times(actionText(4), "What is the code?")).toBe(1)
+    })
+
+    it("PROBE3 a rebuilt turn that ends in a final error, then two more turns", async () => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) {
+          droppedRun = run
+          run.send({ conversation_checkpoint_update: checkpoint(77) })
+          run.send({ exec_server_message: { id: 1, shell_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+          return
+        }
+        if (index === 3 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(79) })
+          return rejectRun(run, "invalid_argument")
+        }
+        answer(run, message)
+      }
+      const toolCallId = await beginHeldRequest()
+      droppedRun!.end()
+      await Bun.sleep(25)
+      const history = [summaryCopy(), ...PROBE_TOOL(toolCallId, "CODE-42"), user("continue")]
+      await read({ prompt: history, tools }).catch(() => undefined)
+      expect(times(actionText(3), "What is the code?")).toBe(1)
+      console.log("PROBE3 record after the final error", JSON.stringify(peekLostRequest(SESSION)))
+      await read({ prompt: [...history, user("again")], tools })
+      console.log("PROBE3 run 4", JSON.stringify({ sent: sentText(4), task: times(actionText(4), "What is the code?") }))
+      expect(hasLostRequest(SESSION)).toBe(false)
+      await read({ prompt: [...history, user("again"), assistant("Cursor answer"), user("Next")], tools })
+      expect(sentText(5)).toStartWith("Next")
+      expect(times(actionText(5), "What is the code?")).toBe(0)
+    })
+
+    it("PROBE4 a retried title leaves the session's conversation alone", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) return rejectRun(run, "unavailable")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const main = runs[0]!.request.conversation_id
+      await read({ prompt: [user("Generate a title for: Hello")], tools: [] })
+      console.log("PROBE4 title retry text", JSON.stringify(sentText(2)))
+      await read({ prompt: [...turn, user("Next")], tools })
+      expect(runs[3]!.request.conversation_id).toBe(main)
+    })
+
+    it.each([
+      ["before the main turn ended", "held"], ["after the main turn ended", "ended"], ["never", "none"],
+    ])("PROBE5 what the session sends next when a title was retried %s", async (_label, when) => {
+      const sent = (label: string, index: number) => {
+        const request = runs[index]!.request
+        const all = JSON.stringify(seedText(request.action.user_message_action))
+        console.log("PROBE5", when, label, JSON.stringify({
+          sameConversationAsMain: request.conversation_id === runs[0]!.request.conversation_id,
+          checkpoint: request.conversation_state?.length ? Buffer.from(request.conversation_state).toString("hex") : "none",
+          seedsResult: all.includes("RESULT-9"), seedsAnswer: all.includes("Main answer"), text: sentText(index).slice(0, 90),
+        }))
+      }
+      const isTitle = (run: Run) => runs.indexOf(run) === 1 || runs.indexOf(run) === 2
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 0) {
+          if (message.run_request) {
+            run.send({ conversation_checkpoint_update: checkpoint(11) })
+            run.send({ exec_server_message: { id: 1, shell_args: { command: "make", tool_call_id: "call-make" } } })
+          } else if (message.exec_client_message) {
+            run.send({ interaction_update: { tool_call_completed: {
+              call_id: "call-make", tool_call: { shell_tool_call: { args: { command: "make" } } } } } })
+            run.send({ interaction_update: { text_delta: { text: "Main answer" } } })
+            run.send({ conversation_checkpoint_update: checkpoint(12) })
+            run.send({ interaction_update: { turn_ended: {} } })
+            run.end()
+          }
+          return
+        }
+        if (when !== "none" && isTitle(run) && message.run_request) {
+          if (index === 1) return rejectRun(run, "unavailable")
+          run.send({ interaction_update: { text_delta: { text: "A title" } } })
+          run.send({ conversation_checkpoint_update: checkpoint(13) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      const title = () => read({ prompt: [user("Generate a title for: Run make")], tools: [] })
+      const first = await read({ prompt: [user("Run make")], tools })
+      const call = first.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      if (when === "held") sent("title retry", (await title(), 2))
+      const step: LanguageModelV3Prompt = [user("Run make"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "make" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "RESULT-9" } }] }]
+      console.log("PROBE5", when, "main turn reply:", textOf(await read({ prompt: step, tools })), "runs", runs.length)
+      if (when === "ended") sent("title retry", (await title(), 2))
+      const before = runs.length
+      await read({ prompt: [...step, assistant("Main answer"), user("Next")], tools })
+      sent("next turn", before)
+    })
+
     it("includes the activeTurn task when a mid-turn compaction imports after a lost tool Run (#316)", async () => {
       let droppedRun: Run | undefined
       script = (run, message) => {
