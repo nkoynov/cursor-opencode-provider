@@ -4299,7 +4299,7 @@ async function startSession(
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
     && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
-  // Fork: also when a user message follows the lost Run's results. Read before the record is cleared below.
+  // Fork: also when a user message follows the lost Run's results. The record stays until the turn ends.
   const interruptedTurnRequest = continueInterruptedTurn
     || (unfinishedPriorRun && !isCompaction && !ephemeralRun && !useUnsentWaiting)
     ? missingCompactionTurnRequest(sessionKey, prompt)
@@ -4311,7 +4311,7 @@ async function startSession(
     if (resetState.reset) clearUnansweredEarlySteers(sessionKey)
     if (resetState.reset || foreignHistory) {
       dropLostRequest(sessionKey)
-    } else if (!continueInterruptedTurn && !resuming) {
+    } else if (!continueInterruptedTurn && !resuming && !interruptedTurnRequest) {
       clearActiveTurnRequest(sessionKey)
       if (summaryAnsweredInPrompt && unsentWaiting) dropLostRequest(sessionKey)
       if (bound.reset) rebindCompactionTurnRequest(sessionKey, bound.conversationId, undefined)

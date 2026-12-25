@@ -3420,6 +3420,51 @@ You are permitted to make file changes, run shell commands, and utilize your ars
       expect(sentText(4)).not.toContain("What is the code?")
     })
 
+    it.each([
+      [true, "provider"], [false, "provider"], [true, "host"], [false, "host"],
+    ])("stays the task when the rebuilt Run is cut too (checkpointed: %p, retried by the %s)", async (checkpointed, by) => {
+      let droppedRun: Run | undefined
+      script = (run, sent) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && sent.run_request) {
+          droppedRun = run
+          if (checkpointed) run.send({ conversation_checkpoint_update: checkpoint(77) })
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-code",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+          return
+        }
+        if (index === 3 && sent.run_request) return rejectRun(run, "unavailable")
+        answer(run, sent)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const call = (await read({ prompt: [summaryCopy()], tools })).find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      droppedRun!.end()
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      const next: LanguageModelV3Prompt = [
+        summaryCopy(),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-42" } }] },
+        user("continue"),
+      ]
+      const retried = model({ baseDelayMs: 1, maxDelayMs: 1, maxAttempts: by === "host" ? 1 : 2 })
+      const first = read({ prompt: next, tools }, SESSION, retried)
+      if (by === "host") {
+        await expect(first).rejects.toThrow()
+        await read({ prompt: next, tools })
+      } else await first
+      expect(runs).toHaveLength(5)
+      for (const index of [3, 4]) {
+        expect(times(actionText(index), "What is the code?")).toBe(1)
+        expect(times(actionText(index), "CODE-42")).toBe(1)
+      }
+      expect(hasLostRequest(SESSION)).toBe(false)
+    })
+
     it.each(["lost", "restart"] as const)("stays the task of a Run rebuilt while its tool runs on OpenCode 1.x (%s) (#316)", async (loss) => {
       let droppedRun: Run | undefined
       script = (run, message) => {
