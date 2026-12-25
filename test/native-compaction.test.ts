@@ -11,6 +11,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type JSONValue, type LanguageModelV3CallOptions, type LanguageModelV3Prompt, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { CursorLocalCancellationError, CursorServerError } from "../src/errors.js"
@@ -60,6 +61,7 @@ import {
   CURSOR_HISTORY_REWRITE_OPTION,
   CURSOR_HOST_AGENT_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
+  CURSOR_SESSION_GENERATE_OPTION,
 } from "../src/shared.js"
 import { billingLedger } from "../src/billing.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, SESSION_EDITS_DENIED_REMINDER } from "../src/protocol/switch-mode.js"
@@ -78,7 +80,9 @@ import { peekModelFallbackStop, rememberModelFallbackStop } from "../src/model-f
 import { beginEmittedStep, finishEmittedStep, recordEmittedPart } from "../src/protocol/turn-provenance.js"
 import { CursorPlugin } from "../src/plugin.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
+import { textBlock } from "../scripts/lib/cursor-frames.mjs"
 import { seedText } from "./seed-text.js"
+import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 
@@ -262,7 +266,7 @@ async function read(options: Partial<LanguageModelV3CallOptions>, sessionId = SE
     ...options,
   } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return parts
@@ -712,6 +716,23 @@ describe("native compaction", () => {
   })
 
   const carrierOnly = () => user("<conversation-checkpoint>\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")
+
+  it("omits a checkpointed summary for a side question without consuming it for the next turn", async () => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await read({
+      prompt: [summaryCopy(), user("Why?")], tools,
+      providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: false, [CURSOR_SESSION_GENERATE_OPTION]: true } },
+    })
+    await read({ prompt: [summaryCopy(), user("Next")], tools })
+    for (const [index, question] of [[2, "Why?"], [3, "Next"]] as const) {
+      const request = runs[index]!.request
+      expect(Array.from(request.conversation_state)).toEqual(Array.from(checkpoint(92)))
+      expect(request.action.user_message_action.user_message.text).toContain(question)
+      expect(request.action.user_message_action.user_message.text).not.toContain("CURSOR SUMMARY")
+    }
+  })
 
   it("still leaves out OpenCode 2's summary copy after a first Run no Run took", async () => {
     script = (run, message) => answer(run, message)
@@ -2854,9 +2875,9 @@ describe("compaction when the checkpoint is missing host history", () => {
     })
 
     // A host plugin can add a `<system-reminder>` part to the request it sends, which the compaction's history lacks.
-    const reminded = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [
-      { type: "text", text }, { type: "text", text: "<system-reminder>\nThe user's environment.\n</system-reminder>" },
-    ] })
+    const pluginReminder = { type: "text" as const, text: "<system-reminder>\nThe user's environment.\n</system-reminder>" }
+    const reminded = (text: string): LanguageModelV3Prompt[number] =>
+      ({ role: "user", content: [{ type: "text", text }, pluginReminder] })
 
     it.each([
       ["OpenCode 2", false, false, false], ["OpenCode 2", false, true, false], ["OpenCode 1.x", true, false, false], ["OpenCode 1.x", true, true, false],
@@ -2891,6 +2912,127 @@ describe("compaction when the checkpoint is missing host history", () => {
       await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
       expect(sentText(before)).toStartWith("Next")
       expect(sentText(before)).not.toContain("Delete it")
+    })
+
+    // OpenCode 1.x session/reminders.ts can also persist prompt/build-switch.txt.
+    const buildSwitch = `<system-reminder>
+Your operational mode has changed from plan to build.
+You are no longer in read-only mode.
+You are permitted to make file changes, run shell commands, and utilize your arsenal of tools as needed.
+</system-reminder>
+`
+    it.each([
+      { host: "OpenCode 1.x", classic: true, stored: [] },
+      { host: "OpenCode 1.x after plan mode", classic: true, stored: [buildSwitch] },
+      { host: "OpenCode 2.x", classic: false, stored: [] },
+    ])("keeps literal tags separate from a plugin reminder across Stop and restart ($host)", async ({ classic, stored }) => {
+      const request = "Delete lines starting with <system-reminder> from the example."
+      const parts = [request, ...stored].map((text) => ({ type: "text" as const, text }))
+      const pumping = Promise.withResolvers<void>()
+      script = (run, message) => {
+        if (runs.indexOf(run) !== 1) return answer(run, message)
+        if (message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ exec_server_message: { id: 1, request_context_args: {} } })
+        } else if (message.exec_client_message?.request_context_result) {
+          pumping.resolve()
+        } else if (message.conversation_action?.cancel_action) {
+          run.send({ interaction_update: { turn_ended: {} } })
+          run.end()
+        }
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const live = { role: "user" as const, content: [...parts, pluginReminder] }
+      const stopped = read({ prompt: [...turn, live], tools }).catch((error: unknown) => error)
+      await pumping.promise
+      await stopAfterEarlierCalls()
+      expect(await stopped).toBeInstanceOf(CursorLocalCancellationError)
+      expect(runs[1]!.received.some((message) => message.conversation_action?.cancel_action)).toBe(true)
+      expect(sentText(1)).toContain(request)
+      expect(sentText(1)).toContain("The user's environment.")
+      await restart()
+      resetTurnProvenanceForTests()
+
+      if (classic) {
+        const messages = async () => [
+          { info: { role: "user", id: "msg_stop" }, parts },
+          { info: { role: "assistant", providerID: "cursor", parentID: "msg_stop", error: { name: "MessageAbortedError" } }, parts: [] },
+        ]
+        const hooks = await CursorPlugin({ directory: root, client: { session: { messages } } } as never)
+        const output = { options: {} as Record<string, JSONValue> }
+        await hooks["chat.params"]?.({ sessionID: SESSION, agent: "compaction", model: { providerID: "cursor" } } as never, output as never)
+        const body = [request, ...stored].join("\n")
+        await compaction([user(`<conversation>\n[User]: ${body}\n</conversation>\n\nSummarize.`)], output.options)
+      } else {
+        await compaction(compactionPrompt([], [...turn, user(request)]), HOOK)
+      }
+      expect(runs[2]!.request.action.summarize_action).toEqual({})
+      expect(Array.from(runs[2]!.request.conversation_state)).toEqual(Array.from(checkpoint(55)))
+      const compacted = classic ? [user("What did we do so far?"), assistant("CURSOR SUMMARY")] : [summaryCopy()]
+      await read({ prompt: [...compacted, user("Next")], tools, ...(classic ? { providerOptions: await classicTurn("cursor") } : {}) })
+      expect(runs[3]!.request.conversation_id).toBe(runs[1]!.request.conversation_id)
+      expect(sentText(3)).toStartWith("Next")
+      expect(sentText(3)).not.toContain(request)
+    })
+
+    it.each([
+      { host: "the build switch", reminder: buildSwitch },
+      { host: "the build switch with a plan file", reminder: `${buildSwitch}\n\nA plan file exists at /plans/a.md.` },
+    ])("sends no stored reminder for an image-only 1.x request Cursor took ($host)", async ({ reminder }) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 1 && message.run_request) {
+          run.send({ conversation_checkpoint_update: checkpoint(55) })
+          run.send({ interaction_update: { turn_ended: {} } })
+          return run.end()
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      const live: LanguageModelV3Prompt[number] = { role: "user",
+        content: [{ type: "file", mediaType: "image/png", data: "AQID" }, { type: "text", text: reminder }] }
+      await read({ prompt: [...turn, live], tools }, SESSION, model({ maxAttempts: 1 })).catch(() => undefined)
+      const messages = async () => [
+        { info: { role: "user", id: "msg_stop" }, parts: [
+          { type: "file", mime: "image/png", url: "data:image/png;base64,AQID" },
+          { type: "text", text: reminder, synthetic: true },
+        ] },
+        { info: { role: "assistant", providerID: "cursor", parentID: "msg_stop", error: { name: "MessageAbortedError" } }, parts: [] },
+      ]
+      const hooks = await CursorPlugin({ directory: root, client: { session: { messages } } } as never)
+      const output = { options: {} as Record<string, JSONValue> }
+      await hooks["chat.params"]?.({ sessionID: SESSION, agent: "compaction", model: { providerID: "cursor" } } as never, output as never)
+      await compaction([user("<conversation>\n[User]: [Attached image/png: shot.png]\n</conversation>\n\nSummarize.")], output.options)
+      await read({ prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")], tools,
+        providerOptions: await classicTurn("cursor") })
+      expect(sentText(3)).toStartWith("Next")
+      expect(sentText(3)).not.toContain("operational mode")
+    })
+
+    it("keeps a different attempted 1.x request intact when the first delivery fails", async () => {
+      const request = "Explain <system-reminder>second</system-reminder>."
+      const parts = [request, pluginReminder.text]
+      const text = parts.join("\n")
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "resource_exhausted")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Explain <system-reminder>first</system-reminder>.")], tools })
+      await compaction([user(`<conversation>\n[User]: ${text}\n</conversation>\n\nSummarize.`)], {
+        [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor",
+        [CURSOR_COMPACTION_PENDING_OPTION]: [{ text, parts, attempted: true }],
+      })
+      const next = {
+        prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Next")],
+        tools, providerOptions: await classicTurn("cursor"),
+      }
+      await expect(read(next, SESSION, model({ maxAttempts: 1 }))).rejects.toThrow()
+      await restart()
+      resetTurnProvenanceForTests()
+      await read(next)
+      for (const index of [2, 3]) {
+        expect(sentText(index)).toStartWith(`${text}\n\nNext`)
+        expect(times(sentText(index), request)).toBe(1)
+      }
     })
 
     it("is not one Cursor already took when the next message is inside the compaction too", async () => {
@@ -2981,6 +3123,397 @@ describe("compaction when the checkpoint is missing host history", () => {
       expect(runs[2]!.request.conversation_id).toBe(runs[0]!.request.conversation_id)
       expect(sentText(2)).toContain(expected)
       expect(times(sentText(2), "Long request")).toBe(1)
+    })
+
+    const summaryCopyWithRecentContext = (recent: string) => user(
+      "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n"
+      + `<summary>\nCURSOR SUMMARY\n</summary>\n\n<recent-context>\n[User]: ${recent}\n</recent-context>\n</conversation-checkpoint>`,
+    )
+    const actionText = (index: number) => seedText(runs[index]!.request.action.user_message_action)
+    const blobMissThenFail = (run: Run, message: Record<string, any>) => {
+      if (message.run_request) {
+        run.send({ kv_server_message: { id: 0, get_blob_args: { blob_id: Uint8Array.from({ length: 32 }, (_, i) => 200 + (i % 50)) } } })
+        return
+      }
+      if (message.kv_client_message) rejectRun(run, "internal")
+    }
+
+    it.each([
+      { name: "resource_exhausted", code: "resource_exhausted", extra: [] as LanguageModelV3Prompt },
+      { name: "unavailable", code: "unavailable", extra: [] as LanguageModelV3Prompt },
+      { name: "internal with a newer message", code: "internal", extra: [user("Third")] },
+      { name: "internal with a host note", code: "internal", extra: [user("<system-update>\nNote after copy.\n</system-update>")] },
+      { name: "blob miss", code: "blob-miss", extra: [] as LanguageModelV3Prompt },
+      { name: "blob miss with a newer message", code: "blob-miss", extra: [user("Third")] },
+    ])("is sent again by the turn's own retry after a $name failure before Cursor checkpointed it (#315)", async ({ code, extra }) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2) {
+          if (code === "blob-miss") return blobMissThenFail(run, message)
+          if (message.run_request) return rejectRun(run, code)
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await read({ prompt: [summaryCopy(), ...extra], tools })
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) {
+        expect(times(sentText(index), "First\n\nSecond")).toBe(1)
+        expect(sentText(index)).not.toContain("Continue the interrupted turn")
+        expect(sentText(index)).not.toContain(COMPACTION_CONTINUE_TEXT)
+        expect(sentText(index)).not.toContain("CURSOR SUMMARY")
+        if (extra.length === 1 && extra[0]!.role === "user") {
+          const text = (extra[0]!.content[0] as { text: string }).text
+          if (text === "Third") {
+            expect(times(actionText(index), "Third")).toBe(1)
+            expect(sentText(index)).toContain("First\n\nSecond\n\nThird")
+          } else {
+            expect(times(actionText(index), "Note after copy.")).toBe(1)
+          }
+        }
+      }
+      expect(times(actionText(3), "CURSOR SUMMARY")).toBe(1)
+    })
+
+    it.each([
+      { name: "resource_exhausted", code: "resource_exhausted" },
+      { name: "blob miss", code: "blob-miss" },
+    ])("is sent again by the turn's own retry on OpenCode 1.x after $name (#315)", async ({ code }) => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2) {
+          if (code === "blob-miss") return blobMissThenFail(run, message)
+          if (message.run_request) return rejectRun(run, code)
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n\n[User]: Long request\n</conversation>\n\nSummarize.")], {
+        [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor",
+        [CURSOR_COMPACTION_PENDING_OPTION]: [{ text: "Long request", attempted: false }],
+      })
+      await read({
+        prompt: [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Continue if you have next steps")],
+        tools,
+        providerOptions: await classicTurn("cursor"),
+      })
+      expect(runs).toHaveLength(4)
+      for (const index of [2, 3]) {
+        expect(times(sentText(index), "Long request")).toBe(1)
+        expect(sentText(index)).toContain("Long request\n\nContinue if you have next steps")
+        expect(sentText(index)).not.toContain("Continue the interrupted turn")
+      }
+    })
+
+    it.each([
+      { mode: "refused-twice", followUp: [] as LanguageModelV3Prompt },
+      { mode: "refused-twice", followUp: [user("Third")] },
+      { mode: "cut-after-output", followUp: [] as LanguageModelV3Prompt },
+      { mode: "cut-after-output", followUp: [user("Third")] },
+      { mode: "cut-after-message-id", followUp: [] as LanguageModelV3Prompt },
+      { mode: "cut-after-message-id", followUp: [user("Third")] },
+    ])("is still sent by a later Run after its rebuilt Run fails too ($mode, followUp: $followUp.length) (#315)", async ({ mode, followUp }) => {
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) return rejectRun(run, "resource_exhausted")
+        if (index === 3 && message.run_request) {
+          if (mode === "cut-after-message-id") {
+            // Both live layouts from #330, including the first delta's timing metrics.
+            for (const delta of textBlock("Partial")) run.raw(frame(delta))
+            return run.end()
+          }
+          if (mode === "cut-after-output") {
+            run.send({ interaction_update: { text_delta: { text: "Partial" } } })
+            return run.end()
+          }
+          return rejectRun(run, "resource_exhausted")
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      // The first refusal spends one retry. Leave room for a host retry after
+      // visible output in the wire case, and keep the exhausted-budget controls.
+      const withId = mode === "cut-after-message-id"
+      const failed = read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: withId ? 3 : 2 }))
+      if (withId) await expect(failed).rejects.toMatchObject({ isRetryable: true, responseHeaders: { "x-should-retry": "true" } })
+      // Fork: a capacity refusal has a budget and a message of its own.
+      else await expect(failed).rejects.toThrow(mode === "refused-twice" ? "The Run was refused 2 times" : "failed after 1 attempts")
+      expect(runs).toHaveLength(4)
+      await read({ prompt: [summaryCopy(), ...followUp], tools })
+      expect(runs).toHaveLength(5)
+      expect(times(sentText(4), "First\n\nSecond")).toBe(1)
+      expect(sentText(4)).not.toContain("Continue the interrupted turn")
+      expect(sentText(4)).not.toContain("CURSOR SUMMARY")
+      expect(times(actionText(4), "CURSOR SUMMARY")).toBe(1)
+      if (followUp.length) {
+        expect(sentText(4)).toContain("First\n\nSecond\n\nThird")
+        expect(times(actionText(4), "Third")).toBe(1)
+      }
+    })
+
+    it("sends the summary once after a restart when the first Run fails (#315)", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) return rejectRun(run, "resource_exhausted")
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await restart()
+      await read({ prompt: [summaryCopy(), user("Third")], tools })
+      expect(runs).toHaveLength(4)
+      expect(times(sentText(2), "First\n\nSecond")).toBe(1)
+      expect(times(sentText(2), "CURSOR SUMMARY")).toBe(1)
+      expect(times(sentText(2), "Third")).toBe(1)
+      expect(times(sentText(3), "First\n\nSecond\n\nThird")).toBe(1)
+      expect(sentText(3)).not.toContain("CURSOR SUMMARY")
+      expect(times(actionText(3), "CURSOR SUMMARY")).toBe(1)
+      expect(times(actionText(3), "Third")).toBe(1)
+    })
+
+    it("survives a restart after its rebuilt Run fails before it opens (#315)", async () => {
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) {
+          cutUploads.push({ code: "invalid_argument" })
+          return rejectRun(run, "resource_exhausted")
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      await read({ prompt: [summaryCopy()], tools }, SESSION, model({ maxAttempts: 2 })).catch(() => undefined)
+      expect(runs).toHaveLength(3)
+      await restart()
+      await read({ prompt: [summaryCopy()], tools })
+      expect(runs).toHaveLength(4)
+      expect(times(sentText(3), "First\n\nSecond")).toBe(1)
+      expect(times(actionText(3), "CURSOR SUMMARY")).toBe(1)
+      expect(sentText(3)).not.toContain("Continue the interrupted turn")
+    })
+
+    it.each([false, true])("drops the waiting request on host history rewrite or foreign history (restart: %p) (#315)", async (restarted) => {
+      script = (run, message) => answer(run, message)
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("First"), user("Second")], HOOK)
+      if (restarted) await restart()
+      await read({
+        prompt: [summaryCopy(), user("Fresh after foreign compaction")],
+        tools,
+        providerOptions: { cursor: { [CURSOR_HISTORY_REWRITE_OPTION]: true } },
+      })
+      expect(sentText(2)).not.toContain("First")
+      expect(sentText(2)).toContain("Fresh after foreign compaction")
+      expect(hasLostRequest(SESSION)).toBe(false)
+    })
+
+    it.each([
+      { loss: "lost", recentContext: false, extra: [] as LanguageModelV3Prompt },
+      { loss: "restart", recentContext: false, extra: [] as LanguageModelV3Prompt },
+      { loss: "lost", recentContext: true, extra: [] as LanguageModelV3Prompt },
+      { loss: "restart", recentContext: true, extra: [] as LanguageModelV3Prompt },
+      { loss: "lost", recentContext: false, extra: [user("Also check B")] },
+    ])("stays the task of a Run rebuilt while its tool runs ($loss, recentContext: $recentContext, extra: $extra.length) (#316)", async ({ loss, recentContext, extra }) => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) {
+          droppedRun = run
+          run.send({ conversation_checkpoint_update: checkpoint(77) })
+          for (const delta of textBlock("Checking code.")) run.raw(frame(delta))
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-code",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-code" } } })
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const copy = recentContext ? summaryCopyWithRecentContext("What is the code?") : summaryCopy()
+      const step1 = await read({ prompt: [copy, ...extra], tools })
+      const partial = textOf(step1)
+      expect(partial).toBe("Checking code.")
+      const call = step1.find((part) => part.type === "tool-call")
+      expect(call?.type).toBe("tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+
+      if (loss === "lost") {
+        // Cursor ends the Run without ending its turn while the host tool runs.
+        droppedRun!.end()
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      } else {
+        await restart()
+      }
+
+      const toolPrompt: LanguageModelV3Prompt = [
+        copy,
+        ...extra,
+        { role: "assistant", content: [{ type: "text", text: partial }, { type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-42" } }] },
+      ]
+      await read({ prompt: toolPrompt, tools })
+      expect(runs).toHaveLength(4)
+      const rebuilt = actionText(3)
+      const afterCheckpoint = rebuilt.slice(rebuilt.indexOf("</conversation-checkpoint>"))
+      expect(times(afterCheckpoint, "What is the code?")).toBe(1)
+      expect(afterCheckpoint.indexOf("What is the code?")).toBeGreaterThan(0)
+      expect(times(afterCheckpoint, partial)).toBe(1)
+      expect(afterCheckpoint.indexOf("What is the code?")).toBeLessThan(afterCheckpoint.indexOf(partial))
+      expect(afterCheckpoint.indexOf(partial)).toBeLessThan(afterCheckpoint.indexOf("CODE-42"))
+      if (!recentContext) expect(times(rebuilt, "What is the code?")).toBe(1)
+      if (extra.length) {
+        expect(times(rebuilt, "Also check B")).toBe(1)
+        expect(afterCheckpoint.indexOf("What is the code?")).toBeLessThan(afterCheckpoint.indexOf("Also check B"))
+      }
+
+      // After turn_ended, the task record is gone and must not reappear on a later compaction or turn.
+      expect(hasLostRequest(SESSION)).toBe(false)
+      await compaction([...toolPrompt, assistant("The code is CODE-42.")], HOOK)
+      await read({ prompt: [summaryCopy()], tools })
+      expect(sentText(runs.length - 1)).not.toContain("What is the code?")
+    })
+
+    it.each(["lost", "restart"] as const)("stays the task of a Run rebuilt while its tool runs on OpenCode 1.x (%s) (#316)", async (loss) => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) {
+          droppedRun = run
+          run.send({ conversation_checkpoint_update: checkpoint(78) })
+          for (const delta of textBlock("Checking code.")) run.raw(frame(delta))
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-1x",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-1x" } } })
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([user("<conversation>\n[User]: Hello\n[Assistant]: Cursor answer\n\n[User]: Long request\n</conversation>\n\nSummarize.")], {
+        [CURSOR_COMPACTION_LATEST_ANSWER_OPTION]: "cursor",
+        [CURSOR_COMPACTION_PENDING_OPTION]: [{ text: "Long request", attempted: false }],
+      })
+      const basePrompt: LanguageModelV3Prompt = [user("What did we do so far?"), assistant("CURSOR SUMMARY"), user("Continue if you have next steps")]
+      const step1 = await read({ prompt: basePrompt, tools, providerOptions: await classicTurn("cursor") })
+      const partial = textOf(step1)
+      expect(partial).toBe("Checking code.")
+      const call = step1.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      if (loss === "lost") {
+        droppedRun!.end()
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      } else {
+        await restart()
+      }
+      await read({
+        prompt: [
+          ...basePrompt,
+          { role: "assistant", content: [{ type: "text", text: partial }, { type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+          { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-1X" } }] },
+        ],
+        tools,
+        providerOptions: await classicTurn("cursor"),
+      })
+      expect(runs).toHaveLength(4)
+      const rebuilt = actionText(3)
+      expect(times(rebuilt, "Long request")).toBe(1)
+      expect(rebuilt.indexOf("CURSOR SUMMARY")).toBeLessThan(rebuilt.indexOf("Long request"))
+      expect(times(rebuilt, partial)).toBe(1)
+      expect(rebuilt.indexOf("Long request")).toBeLessThan(rebuilt.indexOf(partial))
+      expect(rebuilt.indexOf(partial)).toBeLessThan(rebuilt.indexOf("CODE-1X"))
+      expect(hasLostRequest(SESSION)).toBe(false)
+    })
+
+    it.each(["lost", "restart"] as const)("keeps the task across a mid-turn checkpoint resume before a tool rebuild (%s) (#316)", async (loss) => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        const index = runs.indexOf(run)
+        if (index === 2 && message.run_request) {
+          // Cursor stores a newer checkpoint (unsent -> activeTurn) and then drops transiently.
+          run.send({ conversation_checkpoint_update: checkpoint(79) })
+          return rejectRun(run, "unavailable")
+        }
+        if (index === 3 && message.run_request) {
+          // Resumed Run (recovery.kind === "resume") asks for a tool call and is later lost/restarted.
+          droppedRun = run
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-resume",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-resume" } } })
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const copy = summaryCopyWithRecentContext("What is the code?")
+      const step1 = await read({ prompt: [copy], tools })
+      expect(runs).toHaveLength(4)
+      expect(runs[3]!.request.action.resume_action).toBeDefined()
+      const call = step1.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+
+      if (loss === "lost") {
+        droppedRun!.end()
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      } else {
+        await restart()
+      }
+
+      const toolPrompt: LanguageModelV3Prompt = [
+        copy,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-RESUME" } }] },
+      ]
+      await read({ prompt: toolPrompt, tools })
+      expect(runs).toHaveLength(5)
+      const rebuilt = actionText(4)
+      const afterCheckpoint = rebuilt.slice(rebuilt.indexOf("</conversation-checkpoint>"))
+      expect(times(afterCheckpoint, "What is the code?")).toBe(1)
+      expect(afterCheckpoint.indexOf("What is the code?")).toBeLessThan(afterCheckpoint.indexOf("CODE-RESUME"))
+      expect(hasLostRequest(SESSION)).toBe(false)
+    })
+
+    it("includes the activeTurn task when a mid-turn compaction imports after a lost tool Run (#316)", async () => {
+      let droppedRun: Run | undefined
+      script = (run, message) => {
+        if (runs.indexOf(run) === 2 && message.run_request) {
+          droppedRun = run
+          run.send({ conversation_checkpoint_update: checkpoint(80) })
+          run.send({ interaction_update: { tool_call_started: {
+            call_id: "call-mid-compact",
+            tool_call: { shell_tool_call: { args: { command: "cat code.txt" } } },
+          } } })
+          run.send({ exec_server_message: { id: 1, shell_stream_args: { command: "cat code.txt", tool_call_id: "call-mid-compact" } } })
+          return
+        }
+        answer(run, message)
+      }
+      await read({ prompt: [user("Hello")], tools })
+      await compaction([...turn, user("What is the code?")], HOOK)
+      const copy = summaryCopy()
+      const step1 = await read({ prompt: [copy], tools })
+      const call = step1.find((part) => part.type === "tool-call")
+      const toolCallId = call?.type === "tool-call" ? call.toolCallId : ""
+      droppedRun!.end()
+      await new Promise((resolve) => setTimeout(resolve, 25))
+
+      const toolPrompt: LanguageModelV3Prompt = [
+        copy,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "bash", input: { command: "cat code.txt" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "bash", output: { type: "text", value: "CODE-COMPACT" } }] },
+      ]
+      await compaction(toolPrompt, HOOK)
+      const importRun = runs[3]!
+      const imported = seedText(importRun.request.action.user_message_action)
+      expect(times(imported, "What is the code?")).toBe(1)
+      expect(imported.indexOf("CURSOR SUMMARY")).toBeLessThan(imported.indexOf("What is the code?"))
+      expect(imported.indexOf("What is the code?")).toBeLessThan(imported.indexOf("CODE-COMPACT"))
     })
   })
   const unansweredSteer = (
@@ -5879,7 +6412,7 @@ describe("native compaction edge cases", () => {
         expect(await read({ prompt: step, tools }).then(() => undefined, (error: unknown) => error)).toBeInstanceOf(Error)
       } else {
         const { stream } = await model().doStream({ prompt: step, tools, headers: { "x-opencode-session-id": SESSION } })
-        const reader = stream.getReader()
+        const reader = hostReader(stream)
         for (;;) {
           const part = await reader.read()
           if (part.done) throw new Error("Expected the continuation's text before the shutdown")
@@ -6085,7 +6618,7 @@ describe("native compaction edge cases", () => {
       { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "IMPORTANT BUILD RESULT" } }] },
     ]
     const { stream } = await model().doStream({ prompt: history, tools, headers: { "x-opencode-session-id": SESSION } })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     try {
       for (;;) {
         const part = await reader.read()
@@ -6362,7 +6895,7 @@ async function withEarlierCopy(body: (copy: {
   const ownStops = new Set(stops)
   const graph = path.join(root, "earlier-copy")
   fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-  fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+  fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
   const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
   const earlier = await load("index.ts") as typeof import("../src/index.js")
   const earlierConnect = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")

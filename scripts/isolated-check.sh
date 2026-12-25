@@ -2,7 +2,7 @@
 # Run a contributor tree's install, build, typecheck, and unit tests where
 # the command cannot see reviewer files. This is not the review.
 #
-#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read]
+#   scripts/isolated-check.sh <pr-number|https://github.com/owner/repo/pull/N> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]
 #
 # The pull request is fetched and copied with git archive of that commit id,
 # not the moving FETCH_HEAD name. There is no linked worktree and no parent
@@ -47,6 +47,16 @@
 # scripts/cursor-standin.mjs, a local stand-in for Cursor's backend. It runs
 # on the same trust decision whenever the diff touches a CHECK_READ_PATHS
 # file, or with --live-read, and never receives CURSOR_API_KEY.
+#
+# scripts/live-error.py has the same stand-in fail turns, before the stream
+# opens and inside it, and checks each host's message, error class and Run
+# count. It runs under the same rules for a CHECK_ERROR_PATHS file or with
+# --live-error.
+#
+# scripts/live-mcp.py starts local MCP servers on each host and checks where
+# their tools are placed for Cursor and for another provider, then calls them
+# from the same stand-in. It runs under the same rules for a CHECK_MCP_PATHS
+# file or with --live-mcp.
 #
 # scripts/live-host-versions.txt records the OpenCode releases the live runs
 # last passed on. When an installed opencode or opencode1 reports another
@@ -100,6 +110,7 @@ CHECK_CONTRACTS=(
   "SUPERVISOR_CONTRACTS:bun:review-supervisor-contracts.mjs"
   "COMPACTION_CONTRACTS:bun:review-compaction-contracts.mjs"
   "COMPACTION_RETRY_CONTRACTS:node:review-compaction-retry.mjs"
+  "CREATE_PLAN_CONTRACTS:bun:review-plan-contracts.mjs"
 )
 
 # The shell modules, every source file that imports one, and the parser of the
@@ -129,7 +140,9 @@ CHECK_SWITCH_PATHS=(
   src/early-tool-rows.ts
   src/host-history-rewrite.ts
   src/language-model.ts
+  src/native-media.ts
   src/opencode2/compaction-hook.ts
+  src/opencode2/native-video.ts
   src/opencode2/tool-results.ts
   src/plugin-opencode2.ts
   src/plugin.ts
@@ -171,19 +184,69 @@ CHECK_IMAGE_PATHS=(
 # Media a host read returns: the trailing message OpenCode moves it to, the
 # decode that turns it into Cursor's read data, and every file that imports one.
 CHECK_READ_PATHS=(
+  src/attachment-limits.ts
   src/image-input.ts
   src/image-save.ts
   src/language-model.ts
+  src/native-media.ts
+  src/opencode2/native-video.ts
+  src/plugin.ts
   src/protocol/host-tail-note.ts
   src/protocol/quiet-turn.ts
   src/protocol/request.ts
   src/protocol/tools.ts
   src/protocol/turn-provenance.ts
+  src/protocol/video-receipt.ts
+)
+
+# Errors a host shows, classifies and retries: the module that shapes them and
+# every file that imports it, plus the framing, decoder and raw wire checks
+# that determine whether interrupted output is safe to retry, the provider's own
+# file replies a rebuild may leave out, and the calls a lost Run leaves behind.
+CHECK_ERROR_PATHS=(
+  src/agent-url.ts
+  src/auth-renewal.ts
+  src/compaction-run.ts
+  src/errors.ts
+  src/language-model.ts
+  src/lost-run-calls.ts
+  src/models.ts
+  src/native-media.ts
+  src/offline.ts
+  src/opencode2/integration.ts
+  src/opencode2/usage.ts
+  src/plugin-opencode2.ts
+  src/plugin.ts
+  src/protocol/framing.ts
+  src/protocol/messages.ts
+  src/protocol/struct.ts
+  src/replay-safety.ts
+  src/retry-budget.ts
+  src/runtime-files.ts
+  src/session.ts
+  src/stream-write.ts
+  src/transport/connect.ts
+  src/transport/https-proxy.ts
+)
+
+# MCP tools: the host's placement of them, the config files the server names
+# come from, the guidance that routes Cursor to them, and every file that imports
+# one of those modules, plus the names and calls Cursor exchanges.
+CHECK_MCP_PATHS=(
+  src/context/build.ts
+  src/context/dynamic-catalog.ts
+  src/context/index.ts
+  src/context/paths.ts
+  src/context/plugins.ts
+  src/context/rules.ts
+  src/language-model.ts
+  src/plugin-opencode2.ts
+  src/protocol/tools.ts
 )
 
 # Live scenarios whose Cursor is a local stand-in: they run on trust alone and
 # never receive CURSOR_API_KEY.
-CHECK_KEYLESS_SCENARIOS=(read)
+CHECK_KEYLESS_SCENARIOS=(read error mcp)
 
 # The OpenCode releases the live runs last passed on, one `<binary> <first
 # line of --version>` per line. A host that now reports another version needs
@@ -232,7 +295,7 @@ check_cleanup() {
 }
 
 usage() {
-  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read]" >&2
+  echo "Usage: scripts/isolated-check.sh <pr-number|pr-url> [--live] [--live-narration] [--live-compaction] [--live-shell] [--live-switch] [--live-image] [--live-read] [--live-error] [--live-mcp]" >&2
   exit 2
 }
 
@@ -536,6 +599,30 @@ check_run_live_read() {
     -- python3 -B /opt/harness/scripts/live-read.py
 }
 
+# Final and transient Cursor errors through each host, against the same
+# stand-in inside the boundary. No key is passed.
+check_run_live_error() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool openssl --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    -- python3 -B /opt/harness/scripts/live-error.py
+}
+
+# MCP tool placement and calls on each host, against the same stand-in and
+# local MCP servers inside the boundary. No key is passed.
+check_run_live_mcp() {
+  local worktree="$1"
+  TMPDIR=/tmp check_supervise --src "$worktree" \
+    --tool bun --tool node --tool git --tool python3 --tool ps --tool openssl --tool opencode --tool opencode1 \
+    --ro-bind "$ROOT/scripts:/opt/harness/scripts" \
+    --set OPENCODE_CONFIG_ROOT=/src \
+    --set OPENCODE_REVIEW_SHELL_TMP=/tmp \
+    -- python3 -B /opt/harness/scripts/live-mcp.py
+}
+
 # 0 when every recorded host still reports its recorded version, 1 when one
 # reports another, 2 when there is no record or a host cannot be asked.
 # Prints one LIVE_HOSTS line per host, or one for the whole record. Each host
@@ -820,7 +907,7 @@ check_write_signatures() {
       next
     }
     /^MODEL_CONTRACT_CASE=/ { print $0; next }
-    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
+    /^(MODEL_CACHE_CONTRACT|MODEL_ALIAS_CONTRACT|RETENTION_CONTRACT|RETENTION_TEMP|RETENTION_ENV|RETENTION_QUARANTINE|SUPERVISOR_CONTRACT|COMPACTION_CONTRACT|COMPACTION_RETRY_CONTRACT|CREATE_PLAN_CONTRACT)=[^[:space:]]+:failed([[:space:]]|$)/ { print $0; next }
     /^RETENTION_CLEANUP=failed([[:space:]]|$)/ { print $0; next }
     /; count=/ {
       line = $0
@@ -1054,7 +1141,7 @@ check_live_pricing() {
 
 check_main() {
   cd "$ROOT"
-  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 target="" arg
+  local live=0 live_narration=0 live_compaction=0 live_shell=0 live_switch=0 live_image=0 live_read=0 live_error=0 live_mcp=0 target="" arg
   for arg in "$@"; do
     case "$arg" in
       --live) live=1 ;;
@@ -1064,6 +1151,8 @@ check_main() {
       --live-switch) live_switch=1 ;;
       --live-image) live_image=1 ;;
       --live-read) live_read=1 ;;
+      --live-error) live_error=1 ;;
+      --live-mcp) live_mcp=1 ;;
       --help|-h) usage ;;
       -*) usage ;;
       *)
@@ -1157,7 +1246,7 @@ check_main() {
   fi
   if [[ "$hosts" -eq 1 ]]; then
     host_changed=1
-    live=1 live_narration=1 live_compaction=1 live_shell=1 live_switch=1 live_image=1 live_read=1
+    live=1 live_narration=1 live_compaction=1 live_shell=1 live_switch=1 live_image=1 live_read=1 live_error=1 live_mcp=1
     echo "An installed OpenCode release is not the one the live runs last passed on, so every live run is needed. Once they pass, record the installed releases in ${CHECK_HOST_VERSIONS_FILE}."
   fi
   action="$(check_live_action "$live" "$checks")"
@@ -1180,6 +1269,7 @@ check_main() {
       ;;
     run)
       echo "Loading /src/dist/plugin.js with opencode1 and /src/dist/plugin-opencode2.js with opencode."
+      echo "The PLUGIN_LOADED lines of these runs are the review's plugin proof. A config generated for a worktree is not."
       echo "CURSOR_REVIEW_TRUST=1 was set separately from the check result."
       # Classifying the merge base fetches that commit and moves FETCH_HEAD.
       # Fetch the reviewed head again so a concurrent push is still refused.
@@ -1304,6 +1394,12 @@ check_main() {
   if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
   scenario_code=0
   check_live_scenario LIVE_READ read "host media reads" "$live_read" "$checks" "${CHECK_READ_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_ERROR error "the errors a host receives" "$live_error" "$checks" "${CHECK_ERROR_PATHS[@]}" || scenario_code=$?
+  if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
+  scenario_code=0
+  check_live_scenario LIVE_MCP mcp "MCP tool placement" "$live_mcp" "$checks" "${CHECK_MCP_PATHS[@]}" || scenario_code=$?
   if [[ "$scenario_code" -gt "$live_code" ]]; then live_code="$scenario_code"; fi
 
   echo "CHECK_SUMMARY pr=${pr} checks=${checks} new_contracts=${check_new} preexisting_contracts=${check_preexisting} blocking=${check_blocking:-none} live_exit=${live_code} live_needed=${check_live_needed:-none}"

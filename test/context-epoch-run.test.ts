@@ -18,6 +18,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
 import { MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 const ORIGIN = "https://agentn.context-epoch-run-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -113,7 +114,7 @@ it("sends a host instruction change again after a stale model cache refused the 
   }) as LanguageModelV3CallOptions
   const drain = async (call: LanguageModelV3CallOptions) => {
     const { stream } = await model.doStream(call)
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     while (!(await reader.read()).done) { /* consume */ }
     await settleRunSavesForTests()
   }

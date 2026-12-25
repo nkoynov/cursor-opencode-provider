@@ -74,10 +74,11 @@ export class CursorProviderError extends Error {
   /** What the failed attempt did that a replay inside the Run would repeat. */
   replayBarrier?: "output-only" | "stateful"
   /**
-   * The attempt's only barriers were Cursor's echoes of the Run's own injections: a replay inside
-   * the Run is still unsafe, but a history rebuild may represent them (`canRebaseFromHistory`).
+   * The attempt's only barriers were Cursor's echoes of the Run's own injections and spill writes:
+   * a replay inside the Run is still unsafe, but a history rebuild may represent them
+   * (`canRebaseFromHistory`).
    */
-  replayBarrierEchoesOnly?: boolean
+  replayBarrierRebuildable?: boolean
 
   constructor(message: string, options: CursorProviderErrorOptions) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause })
@@ -156,13 +157,16 @@ function statusForConnectCode(error: CursorProviderError): number {
  * The error the host receives. Like Cursor CLI, a request Cursor declared not
  * retryable (see `cursorCliRetryable`), a spent/unsafe provider retry, or an
  * authentication failure ends the turn: it becomes an AI SDK `APICallError`
- * with `isRetryable: false` and the
- * conventional `x-should-retry: false` header, which OpenCode 2 checks first
- * (it retries a failure with no status or recognized code). OpenCode 1.x
- * ignores both and retries any status >= 500 or a message matching its retry
- * patterns, so the status is the Connect code's HTTP status capped below 500
- * (Cursor CLI decides from the verdict, never the code) and the message is
- * sanitized. The original code stays on `cause`.
+ * with `isRetryable: false`, the conventional `x-should-retry: false` header,
+ * and a JSON `responseBody` (`{"error":{"message":...}}`, plus
+ * `code: "content_filter"` for content refusals) so OpenCode 2.6 extracts the
+ * provider message and classification instead of falling back to
+ * `HTTP <status> (POST null/Run)`. OpenCode 1.x ignores both `isRetryable` and
+ * `x-should-retry` and retries any status >= 500 or a message/responseBody
+ * matching its retry patterns, so the status is the Connect code's HTTP status
+ * capped below 500 (Cursor CLI decides from the verdict, never the code) and
+ * the message in both `message` and `responseBody` is sanitized. The original
+ * code stays on `cause`.
  *
  * A `hostRetryable` failure is the opposite: Cursor CLI would send the same
  * action again, but output the host already shows stops the provider from
@@ -377,7 +381,7 @@ export class CursorContentRefusalError extends CursorServerError {
 }
 
 export class CursorProtocolError extends CursorProviderError {
-  constructor(message: string, options: Partial<CursorErrorDiagnostics> & { cause?: unknown } = {}) {
+  constructor(message: string, options: Partial<CursorErrorDiagnostics> & { cause?: unknown; retryable?: boolean } = {}) {
     super(message, {
       ...options,
       origin: "protocol",
@@ -469,6 +473,13 @@ export function sanitizeHostTerminalMessage(message: string): string {
       })
     }
     if (!changed) break
+  }
+  // The host also scans the raw JSON. An escape can complete a new
+  // trigger with the next word (e.g. a carriage return followed by "ate
+  // limit"). Split only affected messages, keeping ordinary line breaks.
+  const encoded = JSON.stringify(text)
+  if (HOST_RETRY_MESSAGE_PATTERNS.some(pattern => encoded.search(pattern) !== -1)) {
+    text = text.replace(/[\u0000-\u001f\ud800-\udfff](?=\w)/gu, "$&" + WORD_JOINER)
   }
   return text
 }

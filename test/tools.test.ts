@@ -45,6 +45,23 @@ import {
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { encodeJsonAsValue } from "../src/protocol/struct.js"
 
+/**
+ * Where a relative tool path lands under a POSIX-spelled workspace root on this
+ * host. Linux and macOS keep the spelling; Windows resolves the root to the
+ * current drive and joins with backslashes, as `path.resolve` does.
+ */
+function inHostRoot(root: string, relative = ""): string {
+  return path.join(path.resolve(root), relative)
+}
+
+/**
+ * A Windows drive path is foreign on Linux and macOS, where the provider keeps
+ * its spelling; on Windows it is the host's own and resolves with backslashes.
+ */
+function driveSpelling(drivePath: string): string {
+  return process.platform === "win32" ? path.resolve(drivePath) : drivePath
+}
+
 describe("misplacedShellCommand", () => {
   it("keeps default listings and opaque or explicitly command-capable tools valid", () => {
     const schema = { type: "object", properties: { path: { type: "string" } } }
@@ -453,6 +470,14 @@ describe("toolsToMcpDescriptors", () => {
 })
 
 describe("mcpRealToolName", () => {
+  it("resolves tools of a server named like the default one", () => {
+    // OpenCode's own `opencode_*` tools share that prefix when `execute` is denied.
+    for (const name of ["opencode_session_rename", "my_docs_lookup", "read"]) {
+      const { server, toolName } = resolveToolServerIdentity(name, "opencode", ["opencode", "my.docs"])
+      expect(mcpRealToolName({ provider_identifier: server, tool_name: toolName })).toBe(name)
+    }
+  })
+
   it("reconstructs OpenCode MCP ids from provider + bare tool", () => {
     expect(
       mcpRealToolName({
@@ -2066,8 +2091,8 @@ describe("buildExecClientMessages", () => {
     expect(gs?.output_mode).toBe("files_with_matches")
     const wr = gs?.workspace_results
     expect(wr).toBeDefined()
-    expect(Object.keys(wr)).toEqual(["/workspace/project"])
-    expect(wr["/workspace/project"].files.files).toContain("/workspace/project/README.md")
+    expect(Object.keys(wr)).toEqual([inHostRoot("/workspace/project")])
+    expect(wr[inHostRoot("/workspace/project")].files.files).toContain("/workspace/project/README.md")
   })
 
   it("does not stamp process.cwd into grep_result when workspaceRoot is known", () => {
@@ -2079,7 +2104,7 @@ describe("buildExecClientMessages", () => {
     })
     const ec = decodeMessage<any>("AgentClientMessage", frames[0]).exec_client_message
     const keys = Object.keys(ec.grep_result?.success?.workspace_results ?? {})
-    expect(keys).toEqual(["/proj"])
+    expect(keys).toEqual([inHostRoot("/proj")])
     expect(keys[0]).not.toBe(process.cwd())
   })
 })
@@ -2543,7 +2568,7 @@ describe("OpenCode 2 read pages and grounded paths", () => {
       undefined,
       "/workspace/project",
     ) as { success: { path: string; content: string; truncated: boolean; range_applied: boolean } }
-    expect(r.success.path).toBe("/workspace/project/src/big.ts")
+    expect(r.success.path).toBe(inHostRoot("/workspace/project", "src/big.ts"))
     expect(r.success.content.startsWith("lineA\nlineB\n\n")).toBe(true)
     expect(r.success.content).toContain("[Partial read:")
     expect(r.success.content).toContain("offset=3")
@@ -2568,7 +2593,7 @@ describe("OpenCode 2 read pages and grounded paths", () => {
       undefined,
       "/workspace/project",
     ) as { success: { path: string; content: string; truncated: boolean } }
-    expect(r.success.path).toBe("/workspace/project/src/a.ts")
+    expect(r.success.path).toBe(inHostRoot("/workspace/project", "src/a.ts"))
     expect(r.success.content).toBe("hello\nworld")
     expect(r.success.truncated).toBe(false)
   })
@@ -2627,9 +2652,9 @@ describe("OpenCode 2 read pages and grounded paths", () => {
     })
     const ec = decodeMessage<any>("AgentClientMessage", frames[0]).exec_client_message
     expect(ec.grep_result.success.output_mode).toBe("content")
-    expect(ec.grep_result.success.workspace_results["/workspace/project"].content.matches).toEqual([
+    expect(ec.grep_result.success.workspace_results[inHostRoot("/workspace/project")].content.matches).toEqual([
       {
-        file: "/workspace/project/src/foo.ts",
+        file: inHostRoot("/workspace/project", "src/foo.ts"),
         matches: [{ line_number: 1, content: "hi" }],
       },
     ])
@@ -2647,9 +2672,9 @@ describe("OpenCode 2 read pages and grounded paths", () => {
       "/workspace/project",
     ) as { success: { content: Array<{ text: { text: string } }> } }
     const text = read.success.content[0]?.text.text ?? ""
-    expect(text).toContain("Read directory /workspace/project/src, entries 1-2")
-    expect(text).toContain("/workspace/project/src/a.ts")
-    expect(text).toContain(`/workspace/project/src/nested${path.sep}`)
+    expect(text).toContain(`Read directory ${inHostRoot("/workspace/project", "src")}, entries 1-2`)
+    expect(text).toContain(inHostRoot("/workspace/project", "src/a.ts"))
+    expect(text).toContain(`${inHostRoot("/workspace/project", "src/nested")}${path.sep}`)
 
     const frames = buildExecClientMessages({
       execId: 2,
@@ -2659,10 +2684,10 @@ describe("OpenCode 2 read pages and grounded paths", () => {
     })
     const tree = decodeMessage<any>("AgentClientMessage", frames[0]).exec_client_message
       .ls_result.success.directory_tree_root
-    expect(tree.abs_path).toBe("/workspace/project/src")
+    expect(tree.abs_path).toBe(inHostRoot("/workspace/project", "src"))
     expect(tree.children_files.map((file: { name: string }) => file.name)).toEqual(["a.ts"])
     expect(tree.children_dirs).toEqual([{
-      abs_path: "/workspace/project/src/nested",
+      abs_path: inHostRoot("/workspace/project", "src/nested"),
       children_dirs: [],
       children_files: [],
       num_files: 0,
@@ -2681,13 +2706,14 @@ describe("OpenCode 2 read pages and grounded paths", () => {
       "/workspace/project",
     ) as { success: { content: Array<{ text: { text: string } }> } }
     expect(r.success.content[0]?.text.text).toBe(
-      "/workspace/project/src/foo.ts\n/workspace/project/README.md",
+      [inHostRoot("/workspace/project", "src/foo.ts"), inHostRoot("/workspace/project", "README.md")].join("\n"),
     )
   })
 })
 
 describe("OpenCode 2 path and read edge cases", () => {
   const root = "/workspace/project"
+  const hostRoot = inHostRoot(root)
 
   function filePage(filePath: string, lines: string[], nextOffset?: number, start = 1): string {
     const end = start + lines.length - 1
@@ -2711,7 +2737,7 @@ describe("OpenCode 2 path and read edge cases", () => {
     const r = buildTypedExecResult("read_result", output, undefined, "read", undefined, undefined, root) as {
       success: { path: string; content: string; truncated: boolean }
     }
-    expect(r.success.path).toBe(`${root}/src/a.ts`)
+    expect(r.success.path).toBe(inHostRoot(root, "src/a.ts"))
     expect(r.success.content.startsWith("hello\nworld")).toBe(true)
     expect(r.success.content).toContain("offset=9")
     expect(r.success.truncated).toBe(true)
@@ -2833,7 +2859,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { error: { path: string; error: string } }
-    expect(r.error).toEqual({ path: `${root}/src/a.ts`, error: "missing" })
+    expect(r.error).toEqual({ path: inHostRoot(root, "src/a.ts"), error: "missing" })
   })
 
   it("resolves directory entries, keeps markers, and leaves unknown listings alone", () => {
@@ -2847,9 +2873,9 @@ describe("OpenCode 2 path and read edge cases", () => {
       root,
     ) as { success: { content: Array<{ text: { text: string } }> } }
     const text = listed.success.content[0]?.text.text ?? ""
-    expect(text).toContain(`${root}/src/a.ts`)
-    expect(text).toContain(`${root}/b.ts`)
-    expect(text).toContain(`${root}/src/nested${path.sep}`)
+    expect(text).toContain(inHostRoot(root, "src/a.ts"))
+    expect(text).toContain(inHostRoot(root, "b.ts"))
+    expect(text).toContain(`${inHostRoot(root, "src/nested")}${path.sep}`)
     expect(text).toContain("~/keep.ts")
 
     const empty = buildTypedExecResult(
@@ -2861,8 +2887,8 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { success: { path: string; content: string } }
-    expect(empty.success.path).toBe(`${root}/src`)
-    expect(empty.success.content).toBe(`Read directory ${root}/src, 0 entries`)
+    expect(empty.success.path).toBe(inHostRoot(root, "src"))
+    expect(empty.success.content).toBe(`Read directory ${inHostRoot(root, "src")}, 0 entries`)
 
     const untouched = buildTypedExecResult(
       "mcp_result",
@@ -2890,13 +2916,13 @@ describe("OpenCode 2 path and read edge cases", () => {
     const content = decodeMessage<any>("AgentClientMessage", frames[0]).exec_client_message
       .grep_result.success
     expect(content.output_mode).toBe("content")
-    expect(content.workspace_results[root].content.matches).toEqual([
+    expect(content.workspace_results[hostRoot].content.matches).toEqual([
       {
         file: `${root}/src/a.ts`,
         matches: [{ line_number: 1, content: "see src/b.ts" }],
       },
     ])
-    expect(content.workspace_results[root].content.client_truncated).toBe(true)
+    expect(content.workspace_results[hostRoot].content.client_truncated).toBe(true)
     expect(JSON.stringify(content)).not.toContain("https://example.com")
 
     const filesOnly = buildExecClientMessages({
@@ -2917,9 +2943,9 @@ describe("OpenCode 2 path and read edge cases", () => {
     expect(listed.output_mode).toBe("files_with_matches")
     expect(listed.pattern).toBe("secret")
     expect(listed.path).toBe("src")
-    expect(listed.workspace_results[root].files.files).toEqual([`${root}/src/a.ts`])
-    expect(listed.workspace_results[root].files.client_truncated).toBe(true)
-    expect(listed.workspace_results[root].content).toBeUndefined()
+    expect(listed.workspace_results[hostRoot].files.files).toEqual([inHostRoot(root, "src/a.ts")])
+    expect(listed.workspace_results[hostRoot].files.client_truncated).toBe(true)
+    expect(listed.workspace_results[hostRoot].content).toBeUndefined()
 
     const none = buildExecClientMessages({
       execId: 2,
@@ -2928,7 +2954,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       workspaceRoot: root,
     })
     const empty = decodeMessage<any>("AgentClientMessage", none[0]).exec_client_message
-      .grep_result.success.workspace_results[root].files.files
+      .grep_result.success.workspace_results[hostRoot].files.files
     expect(empty).toEqual([])
   })
 
@@ -2944,7 +2970,7 @@ describe("OpenCode 2 path and read edge cases", () => {
     ) as { success: { content: Array<{ text: { text: string } }> } }
     expect(r.success.content[0]?.text.text).toBe(
       [
-        `${root}/src/a.ts`,
+        inHostRoot(root, "src/a.ts"),
         "~/keep.ts",
         "(Results are truncated: showing first 1 results. Consider using a more specific path or pattern.)",
       ].join("\n"),
@@ -2975,10 +3001,10 @@ describe("OpenCode 2 path and read edge cases", () => {
     ) as { success: { output: string } }
     expect(found.success.output).toBe(
       [
-        `${root}/README.md`,
-        `${root}/src/a.ts`,
-        `${root}/src/components/button.tsx`,
-        `${root}/src/protocol/tools.ts`,
+        inHostRoot(root, "README.md"),
+        inHostRoot(root, "src/a.ts"),
+        inHostRoot(root, "src/components/button.tsx"),
+        inHostRoot(root, "src/protocol/tools.ts"),
         "",
         "Skipped missing paths: gone",
       ].join("\n"),
@@ -2993,11 +3019,11 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { success: { workspace_results: Record<string, { files: { files: string[] } }> } }
-    expect(listed.success.workspace_results[root]?.files.files).toEqual([
-      `${root}/README.md`,
-      `${root}/src/a.ts`,
-      `${root}/src/components/button.tsx`,
-      `${root}/src/protocol/tools.ts`,
+    expect(listed.success.workspace_results[hostRoot]?.files.files).toEqual([
+      inHostRoot(root, "README.md"),
+      inHostRoot(root, "src/a.ts"),
+      inHostRoot(root, "src/components/button.tsx"),
+      inHostRoot(root, "src/protocol/tools.ts"),
     ])
 
     const flat = buildTypedExecResult(
@@ -3009,7 +3035,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { success: { output: string } }
-    expect(flat.success.output).toBe([`${root}/src/`, `${root}/src/a.ts`].join("\n"))
+    expect(flat.success.output).toBe([`${inHostRoot(root, "src")}${path.sep}`, inHostRoot(root, "src/a.ts")].join("\n"))
   })
 
   it("drops grouping headers that would list directories beside their files", () => {
@@ -3072,7 +3098,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { success: { workspace_results: Record<string, { files: { files: string[] } }> } }
-    expect(listed.success.workspace_results[root]?.files.files).toEqual([
+    expect(listed.success.workspace_results[hostRoot]?.files.files).toEqual([
       "/tmp/glob-repro/dir-only-log/main.log",
     ])
 
@@ -3128,7 +3154,7 @@ describe("OpenCode 2 path and read edge cases", () => {
         output,
         text: text.success.output,
         mcp: mcp.success.content[0]?.text.text,
-        listed: listed.success.workspace_results[root]?.files.files ?? null,
+        listed: listed.success.workspace_results[hostRoot]?.files.files ?? null,
       }
     })).toEqual(samples.map(output => ({
       output,
@@ -3220,7 +3246,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       root,
     ) as { success: { path: string; content: string; truncated: boolean } }
     expect(empty.success).toMatchObject({
-      path: `${root}/src/empty.ts`,
+      path: inHostRoot(root, "src/empty.ts"),
       content: "",
       truncated: false,
     })
@@ -3234,7 +3260,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       `${root}/`,
     ) as { success: { path: string; content: string } }
-    expect(preferred.success.path).toBe(`${root}/src/a.ts`)
+    expect(preferred.success.path).toBe(inHostRoot(root, "src/a.ts"))
     expect(preferred.success.content).toBe("hi")
   })
 
@@ -3278,8 +3304,8 @@ describe("OpenCode 2 path and read edge cases", () => {
     ) as { success: { content: Array<{ text: { text: string } }> } }
     expect(listed.success.content[0]?.text.text).toBe(
       [
-        `Read directory ${root}/src, entries 1-3`,
-        `${root}/src/a.ts`,
+        `Read directory ${inHostRoot(root, "src")}, entries 1-3`,
+        inHostRoot(root, "src/a.ts"),
         "C:/Windows/a.ts",
         "\\\\server\\share\\b.ts",
         "[Output truncated. Continue reading with offset: 4]",
@@ -3311,7 +3337,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       root,
     ) as { success: { content: Array<{ text: { text: string } }> } }
     expect(text.success.content[0]?.text.text).toBe(
-      ["Found 1 matches", `${root}/src/a.ts:`, "  Line 2: hi", "C:/keep.ts:"].join("\n"),
+      ["Found 1 matches", `${inHostRoot(root, "src/a.ts")}:`, "  Line 2: hi", "C:/keep.ts:"].join("\n"),
     )
 
     const frames = buildExecClientMessages({
@@ -3321,9 +3347,9 @@ describe("OpenCode 2 path and read edge cases", () => {
       workspaceRoot: root,
     })
     const matches = decodeMessage<any>("AgentClientMessage", frames[0]).exec_client_message
-      .grep_result.success.workspace_results[root].content.matches
+      .grep_result.success.workspace_results[hostRoot].content.matches
     expect(matches).toEqual([
-      { file: `${root}/src/a.ts`, matches: [{ line_number: 2, content: "hi" }] },
+      { file: inHostRoot(root, "src/a.ts"), matches: [{ line_number: 2, content: "hi" }] },
     ])
   })
 
@@ -3371,8 +3397,10 @@ describe("OpenCode 2 path and read edge cases", () => {
       undefined,
       root,
     ) as { success: { content: Array<{ text: { text: string } }> } }
+    const sep = process.platform === "win32" ? "\\" : "/"
     expect(listed.success.content[0]?.text.text).toBe(
-      ["Read directory C:/proj, entries 1-3", "C:/proj/a.ts", "C:/proj/nested/", "C:/b.ts"].join("\n"),
+      ["Read directory C:/proj, entries 1-3", driveSpelling("C:/proj/a.ts"), `${driveSpelling("C:/proj/nested")}${sep}`,
+        driveSpelling("C:/b.ts")].join("\n"),
     )
 
     const backslash = buildTypedExecResult(
@@ -3405,7 +3433,7 @@ describe("OpenCode 2 path and read edge cases", () => {
       .ls_result.success.directory_tree_root
     expect(tree.abs_path).toBe("C:/proj")
     expect(tree.children_files.map((file: { name: string }) => file.name)).toEqual(["a.ts"])
-    expect(tree.children_dirs[0]?.abs_path).toBe("C:/proj/nested")
+    expect(tree.children_dirs[0]?.abs_path).toBe(driveSpelling("C:/proj/nested"))
   })
 })
 
@@ -3736,9 +3764,9 @@ describe("isUriReadTarget", () => {
   })
 
   it("does not prefix a Windows read target with the workspace", () => {
-    expect(resolveReadTargetPath("C:/Users/me/file.ts", "/workspace/project")).toBe("C:/Users/me/file.ts")
+    expect(resolveReadTargetPath("C:/Users/me/file.ts", "/workspace/project")).toBe(driveSpelling("C:/Users/me/file.ts"))
     expect(resolveReadTargetPath("C:\\Users\\me\\file.ts", "/workspace/project")).toBe("C:\\Users\\me\\file.ts")
     expect(resolveReadTargetPath("\\\\server\\share\\b.ts", "/workspace/project")).toBe("\\\\server\\share\\b.ts")
-    expect(resolveReadTargetPath("src/a.ts", "/workspace/project")).toBe("/workspace/project/src/a.ts")
+    expect(resolveReadTargetPath("src/a.ts", "/workspace/project")).toBe(inHostRoot("/workspace/project", "src/a.ts"))
   })
 })

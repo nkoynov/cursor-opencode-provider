@@ -25,6 +25,47 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   case-insensitive volumes, and raw UTF-8 replaced lone surrogates. Preserve
   the exact subject when deriving the filename, check distinct accounts after
   restart and leave ambiguous old records unread (`test/usage-cache.test.ts`).
+- **OpenCode 2.6+ Desktop skips legacy `.cjs` GUI bundles.** Export
+  `./gui-experimental` as `dist/gui-experimental/plugin.toml` (Psychoscript
+  contract `1.22`, `capabilities = ["server-rpc"]`, `entry = "init.js"`),
+  unwrap `module.exports` directly to `plugin.defineWindow(...)` for
+  `verify_module_half`, keep `plugin.toml` inside the plugin root's real path,
+  and avoid top-level `Intl.NumberFormat` in shared formatters so Psychoscript
+  VMs use `I18n.Number` (`test/gui-usage.test.ts`, `test/architecture.test.ts`).
+- **A Desktop window outlives its server, and its defaults are not ours.** The
+  active server follows the tab, so key plugin state to `Servers.Current()` and
+  drop replies from the previous one. `Server.RpcAsync` without `directory`
+  reaches the server's own Location, where a project-only plugin has no RPC, and
+  waits ten minutes without `timeout`. Its compact notation drops the fraction
+  (`2m` for 1.5M). A fake host built on `Intl` hid that: copy the host's
+  behaviour from its source (`test/gui-usage.test.ts`). It has no environment
+  access either, so a setting both clients share belongs on the server
+  (`src/usage-ui.ts`). Moving one there: the old client setting counts until
+  the server reports it saved; clearing it when the call is sent loses it when
+  the save fails. The client file may be unwritable too, so hand it over only
+  while the server has no saved choice (`ifUnset`), or the next start undoes a
+  later one (`test/tui-usage.test.ts`).
+- **TUI commands need `mode: "global"`.** A keymap layer without a mode belongs
+  to `base`, which ends while the prompt completes a slash command or the
+  palette is open, so `/cursor-usage` never appeared. A fake keymap that keeps
+  every layer reachable hid that; try commands in a real TUI.
+- **A client outlives its server's restart.** The event stream is back before
+  the server has loaded its plugins, so the first RPC fails with
+  `rpc.unavailable`: retry every failed read, not only the first ever. In the
+  TUI, `client.rpc(...).events.on` ends with the connection; use `ctx.data.on`,
+  also for `server.connected`. Restart a real server under open clients to test
+  this (`test/tui-usage.test.ts`, `test/gui-usage.test.ts`).
+- **RPC handlers run at the same time, and events overtake answers.** A handler
+  that checks a file before replacing it loses the write that lands in between.
+  A queue or an exclusive create does not close that: each Location loads its
+  own module copy, other processes share the file, and a damaged file has to be
+  replaced. Give a write that must yield its own file, which counts only while
+  the other holds nothing, and have it look again after writing, or it returns
+  after the other save removed it (`test/usage-ui.test.ts`). Three fixes in a
+  row each left one order open: walk through every interleaving of the file
+  steps in a small model before choosing the next one. A client drops
+  the state of a read or switch that a `changed` event overtook, but still
+  takes the answer as proof that the server saved it (`test/tui-usage.test.ts`).
 - **Published types outrank early API docs.** Hook arity, domains and the
   `aisdk:` discriminator differed. Check actual usages through the compiled
   host contract (`test/opencode2-conformance.types.ts`).
@@ -95,7 +136,20 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   spent or side-effecting provider retries terminal, alongside final server
   verdicts. An output-only failure needs `x-should-retry: true` and no status:
   2.x then continues after the shown output (`hostFacingError`,
-  `test/errors.test.ts`, `test/run-error-host.test.ts`).
+  `test/errors.test.ts`, `test/run-error-host.test.ts`). Since 2.6.0 the host
+  reads status, headers and body only from a rejected `doStream` or an `error`
+  stream part; a stream that rejects loses all three and retries as
+  `provider.unknown`, so a final usage limit sent Run after Run. It also shows
+  the message from `responseBody` alone, never the error's own (#295). Check
+  both the failure before the stream and the one inside it, on the host.
+  A failed exec reply bypassed the pump's error part, and a buffered reply
+  whose drain failed carried no retry verdict. Fail both through the pump
+  with a terminal verdict (`ends a failed missing-file reply`).
+  Both hosts also read the raw JSON. An escape and the next word can
+  form a retry or rate-limit phrase absent from the decoded text
+  (`keeps JSON escapes` in `test/errors.test.ts`). Ordinary policy and
+  usage errors passed even with these defects. The `ESCAPED_*` and `REPLY_*`
+  cases in `scripts/live-error.py` exercise both hosts directly.
 - **A final 429 reads as the user's limit.** 2.x classifies it as
   `provider.rate-limit`, and clients title it "Usage limit reached". Cursor
   sends its provider errors and High Load with `resource_exhausted`, like usage
@@ -126,9 +180,45 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `providerOptions`. Only stamp result status for Cursor. Compare the entire
   tool result on a provider switch, since a partial match missed the extra
   metadata (`test/plugin-opencode2.test.ts`).
+- **Keep `session.generate` read-only.** OpenCode 2's `warming` pings and `/btw`
+  send the session's full history and tools through `session.generate` without
+  appending to history or running a tool loop (#290). Recording their answer as
+  the session's latest step caused `foreign-history` resets on the next request
+  and left input-image writes pending (`unfinished-prior-run`). Mark `generate`
+  requests with `CURSOR_SESSION_GENERATE_OPTION`, warm-resume from a read-only
+  snapshot of the sticky checkpoint, blobs, held-image hashes and frozen
+  `RequestContext` (`peekOrMaterializeRequestContext`, `readOnlyConversation`),
+  refuse tool execution (`allowTools = false`), report Cursor's TurnEnded cache
+  counters directly on generate finishes so OpenCode's warming miss check
+  (`cache.read < cache.write`) fires across all pricing tiers, and fall back to
+  an isolated ephemeral Run (retaining completed tool results in seeded history)
+  when no matching checkpoint is usable or a held Run is open
+  (`test/session-generate.test.ts`, `test/plugin-opencode2.test.ts`).
+- **A new caller of the text-only Run needs its own answer contract.** The
+  narration and refusal drops were written for titles, which use one line. A
+  `/btw` caller shows the whole answer, so they lost text there. Cursor's
+  input-image copy is no tool call of the model's, so it drops nothing on any
+  text-only Run. A warm `generate` must also send every user message the
+  checkpoint lacks, like an ordinary turn, but omit answered steer copies without
+  changing their receipts. A resumed Run stays on the frozen instructions: base
+  that on having a checkpoint, not on the first attempt being warm. A resume
+  replaces the pump and loses any text buffered for title filtering. Send side
+  text as it arrives. Video answers lost that text too. Their tool restriction
+  and receipt belong to the user action, even when a resume sends no clip.
+  Switching away from a video checkpoint also lost completed tool results
+  when the history builder omitted them. Exercise both transitions in
+  `test/session-generate.test.ts`. Preview live instructions without admitting them, keep
+  the last request literal, and split it from history before text extraction.
+  Otherwise a file-only request can cost the preceding tool result
+  (`test/session-generate.test.ts`, `test/native-compaction.test.ts`, `test/input-image-write.test.ts`).
 
 ## Catalog and permissions
 
+- **A composer label also uses `mention`.** Rejecting every labeled file
+  skipped explicit file and data attachments. Checking for a leading
+  `@` alone still skipped Desktop pastes. Exercise the same label on
+  inline bytes and a path reference and check which paths receive permission requests
+  (`test/native-media.test.ts`).
 - **A loaded catalog is not a fresh one.** The `modelsLoaded` latch let
   long-lived Locations serve the same models past the cache's 24-hour TTL
   (#194). Recheck the published snapshot's original `fetchedAt` on activity
@@ -137,7 +227,10 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   The turn context hook also checks expiry when the event stream is unavailable.
   Reject empty discovery before replacing the disk cache. Retain the last good
   catalog and back off failures, including readiness timeouts outside the
-  discovery loop. Credential switches clear the backoff
+  discovery loop. A discarded transform also left a model eligible to take
+  ownership of attachments. Publish its wire IDs with the accepted inventory
+  and recheck queued sources before delivery (`test/plugin-opencode2.test.ts`,
+  `test/native-media.test.ts`). Credential switches clear the backoff
   (`discoverModelCache`, `test/models.test.ts`, and the stale catalog recheck tests).
 - **Name aliases from the catalog's own tier.** The smallest explicit context
   can differ from the declared base. Count omitted context with that base
@@ -151,10 +244,19 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **Direct tools require both placement and shape.** Missing `codemode: false`
   hid plugin tools; missing output schemas crashed the host. Todos are an
   opt-in in-memory fallback, not native builtins (`test/todo-tools.test.ts`).
-- **MCP server config is not a placement switch.** Changing server `codemode`
-  also changed remote discovery. Set tool options through the transform and
-  retain explicit server opt-ins; async first-turn gaps need no startup delay
-  (`exposeDirectMcpTools`, `test/opencode2-mcp-direct.test.ts`).
+- **Let the host place MCP tools.** Changing server `codemode` changed remote
+  discovery (#28). Moving the override to tool options still changed the
+  catalog for every provider sharing that location (#284). A later session
+  hook cannot put a removed direct tool back in the Code Mode snapshot. Guide
+  Cursor through the advertised `execute` instead. Cover discovery replays in
+  `test/plugin-opencode2.test.ts` and both routes in `test/opencode2-mcp-direct.test.ts`.
+- **Test guidance with names the config loader returns.** 2.x keeps servers
+  under `mcp.servers`, but the loader took the keys of `mcp`, so the only known
+  server was `servers`. Direct tools lost their namespace and routing text while
+  tests passed because they supplied the names themselves. Start from a config
+  file in the host's form (`test/context.test.ts`). The next run on a real host
+  found the same loss for servers in `OPENCODE_CONFIG_DIR`, where the 2.x guide
+  tells users to put them; `scripts/live-mcp.py` configures its servers there.
 - **Catalog filtering is not per-call authorization.** The public ToolContext
   has no `ask`, but the plugin context exposes `permission.assert`. Image save
   once relied on catalog `edit` gating, which leaves path-specific plan denies
@@ -247,6 +349,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
 - **The host shows raw wrapper output.** Private markers on native stdout reached
   the notice and the record. Signal through a file beside the wrapper and the
   exit code (`nativeDeadlineExpired`, `test/shell-timeout.test.ts`).
+- **Stopping the deadline sleeper is not the same as signalling it.** dash can
+  return from `kill` while `sleep` is still running, and the launcher then waits
+  for the hard deadline after the command has already finished. Confirm the
+  sleeper exited, kill it if it did not, and keep the process tree when that
+  wait fails (`test/shell-timeout.test.ts`). Use the same portable `ps`
+  columns as the live-shell failure evidence.
 - **Take host wording from the latest release.** Code and fixtures matched text
   the host no longer prints, so tests passed while its `Exit code: N` line
   reached Cursor as stdout. Replace the old form in both
@@ -291,6 +399,12 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/plugin-opencode2.test.ts`). For Cursor itself, stamp the result status
   on that assistant part too: the host lowers its error to plain text
   (`test/opencode2-tool-results.test.ts`).
+- **A summary a plugin wrote has no tokens in the host.** OpenCode 2.6.6 stores
+  `tokens` on a compaction only when the hook returned them
+  (`packages/core/src/session/compaction.ts`, `fromHook`), and Cursor sends no
+  counters for its own summaries. The live scripts read that completed row as
+  lost usage. It is `unreported`; a row that did not finish is still `missing`
+  (`test/model-stats.test.ts`).
 - **The message that triggers a compaction is sent by nobody.** The host accepts
   it, compacts, and shows it only in `<recent-context>` of the summary copy the
   next Run leaves out, so Cursor was told to continue the old task. 1.19.6 loses
@@ -301,7 +415,11 @@ Operator setup: [OpenCode 2.x](../../docs/opencode-2.md).
   `test/native-compaction.test.ts`). The host also keeps a stopped request
   without an answer; sending that one again repeats work the user stopped. Save
   which request the last turn began with, so a restart can tell the two apart,
-  and trust it only when a checkpoint exists.
+  and trust it only when a checkpoint exists. A plugin can append a reminder
+  absent from that history. Matching across joined parts let a literal opening
+  tag in the request consume the reminder and replay the stopped request.
+  Compare whole parts, including those from 1.x pending messages
+  (`keeps literal tags separate` in `test/native-compaction.test.ts`).
 - **Summary preparation is not a history rewrite.** OpenCode 2.1.4 prepares
   failed summaries and unused background precomputes through the compaction
   hook; applying a cached summary skips that hook. Observe the durable ended

@@ -18,11 +18,14 @@ import { sessionManager, type Frame } from "../src/session.js"
 import { prepareCursorShellArgs, cursorShellEnvForCall, captureCursorShellResult, captureCursorShellFailure, resetCursorShellCalls, setCursorShellPath } from "../src/shell-timeout.js"
 import { nativeShellNumber, resetNativeShellViews } from "../src/shell-native.js"
 import { stopProcessesUsing } from "./process-cleanup.js"
+import { posixOnly } from "./platform.js"
 
 let root: string
 let workspace: string
 let oldCache: string | undefined
+let launchedSupervisor = false
 beforeEach(() => {
+  launchedSupervisor = false
   root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-runtime-pump-"))
   workspace = path.join(root, "workspace")
   fs.mkdirSync(workspace)
@@ -38,8 +41,9 @@ afterEach(async () => {
   resetCursorShellCalls()
   resetNativeShellViews()
   setHostCacheDirOverride(oldCache)
-  // A managed terminal's supervisor can still write its job files.
-  await stopProcessesUsing(root)
+  // Only the real launcher case starts a child. The in-memory host fixtures
+  // do not require a POSIX process table on Windows.
+  if (launchedSupervisor) await stopProcessesUsing(root)
   fs.rmSync(root, { recursive: true, force: true })
 })
 const frame = (message: Record<string, unknown>): Frame => ({ flags: 0, payload: encodeMessage("AgentServerMessage", message) })
@@ -160,7 +164,8 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     expect(JSON.stringify(read)).toContain("dynamic catalog")
   })
 
-  it("uses the same managed terminal through host hooks, continuation and native polling", async () => {
+  // OpenCode 1's background spawn needs a managed terminal, which is POSIX only.
+  it.skipIf(posixOnly && host === 1)("uses the same managed terminal through host hooks, continuation and native polling", async () => {
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "sleep 0.2; printf 'fin%s' ished", tool_call_id: "shell-bg" } } })])
     await pump(f.session, f.controller, ids)
     const call = calls(f.parts)[0]!
@@ -201,6 +206,7 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     setCursorShellPath(shell)
     prepareCursorShellArgs(call.toolCallId, args, { preferWrapperCommand: false })
     const env = cursorShellEnvForCall(call.toolCallId)
+    launchedSupervisor = true
     const proc = Bun.spawn([shell, "-c", args.command], { cwd: workspace, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" })
     const raw = await new Response(proc.stdout).text()
     expect(await proc.exited).toBe(0)
@@ -232,7 +238,7 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     expect(fs.readdirSync(terminals).filter(file => file.endsWith(".txt"))).toHaveLength(0)
   })
 
-  it("removes a denied background spawn reservation when the host returns an error", async () => {
+  it.skipIf(posixOnly && host === 1)("removes a denied background spawn reservation when the host returns an error", async () => {
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "touch denied", tool_call_id: "denied-bg" } } })])
     await pump(f.session, f.controller, ids)
     const call = calls(f.parts)[0]!
@@ -344,7 +350,7 @@ for (const host of [1, 2] as const) describe(`OpenCode ${host} runtime pump`, ()
     }
   })
 
-  it("shows a spawned command verbatim in the host command and resolves its directory", async () => {
+  it.skipIf(posixOnly && host === 1)("shows a spawned command verbatim in the host command and resolves its directory", async () => {
     const f = fixture(host, [frame({ exec_server_message: { id: 1, background_shell_spawn_args: { command: "npm run dev", tool_call_id: "spawn" } } })])
     await pump(f.session, f.controller, ids)
     const args = JSON.parse(calls(f.parts)[0]!.input)

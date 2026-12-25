@@ -24,6 +24,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { decodeJwtPayload } from "./auth.js"
 import { opencodeGlobalCacheDir } from "./context/paths.js"
 import { errorMessage } from "./debug.js"
+import { replaceFile } from "./fs-replace.js"
 import { processShared } from "./process-shared.js"
 import { USAGE_CACHE_DIR } from "./shared.js"
 import { parseCursorUsageSnapshot, type CursorUsageSnapshot } from "./usage-limits.js"
@@ -74,6 +75,8 @@ export interface UsageState {
   readonly snapshot: CursorUsageSnapshot | null
   readonly error?: string
   readonly retryAt?: number
+  /** Usage display is off (`usage-ui.ts`): nothing was read, and clients show nothing. */
+  readonly disabled?: true
 }
 
 export interface UsageReadOptions {
@@ -101,20 +104,16 @@ interface SharedUsage {
 interface DirectoryWatch {
   readonly watcher?: fs.FSWatcher
   readonly poll: ReturnType<typeof setInterval>
-  readonly listeners: Set<UsageListener>
+  readonly listeners: Set<DirectoryListener>
   timer?: ReturnType<typeof setTimeout>
   notifying?: boolean
 }
 
-interface UsageListener {
-  readonly key: string
-  readonly file: string
-  last: number
-  readonly onChange: (record: UsageRecord) => void
-}
+/** Re-reads what its owner follows; `active` turns false once the owner stops watching. */
+type DirectoryListener = (active: () => boolean) => Promise<void>
 
 function shared(): SharedUsage {
-  return processShared("usage-limits.v1", () => ({
+  return processShared("usage-limits.v2", () => ({
     records: new Map<string, UsageRecord>(),
     inflight: new Map<string, Promise<UsageRecord | undefined>>(),
     watchers: new Map<string, DirectoryWatch>(),
@@ -182,7 +181,7 @@ async function writeRecord(files: AccountFiles, record: UsageRecord): Promise<Us
     await writeFile(temporary, JSON.stringify(record), { mode: 0o600, flag: "wx" })
     const existing = await readRecord(files.file)
     if (existing && existing.updatedAt >= record.updatedAt) return existing
-    await rename(temporary, files.file)
+    await replaceFile(temporary, files.file)
     return record
   } finally {
     await unlink(temporary).catch(() => {})
@@ -210,10 +209,23 @@ async function reapStaleLease(lock: string, now: number): Promise<void> {
 }
 
 /**
+ * Only a directory is a lease. Windows can report a file at the lease path like
+ * a competing lease, or let the rename replace it; fail on it as POSIX does.
+ */
+async function refuseBlockedLease(lock: string): Promise<void> {
+  const current = await stat(lock).catch((error) => {
+    if (errorCodeOf(error) === "ENOENT") return undefined
+    throw error
+  })
+  if (current && !current.isDirectory()) throw new Error("Cursor usage lease path is not a directory")
+}
+
+/**
  * Publishes a lease directory that already holds its owner marker, and renews
  * it while held; undefined when another process holds one.
  */
 async function acquireLease(lock: string, now: number): Promise<(() => Promise<void>) | undefined> {
+  await refuseBlockedLease(lock)
   await reapStaleLease(lock, now)
   await mkdir(path.dirname(lock), { recursive: true, mode: 0o700 })
   const candidate = await mkdtemp(`${lock}-`)
@@ -223,7 +235,10 @@ async function acquireLease(lock: string, now: number): Promise<(() => Promise<v
     await rename(candidate, lock)
   } catch (error) {
     await rm(candidate, { recursive: true, force: true })
-    if (["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EISDIR"].includes(errorCodeOf(error) ?? "")) return undefined
+    if (["EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EISDIR"].includes(errorCodeOf(error) ?? "")) {
+      await refuseBlockedLease(lock)
+      return undefined
+    }
     throw error
   }
   // Touching the directory renews it; a lease another owner took over is left alone.
@@ -337,29 +352,38 @@ export function watchUsage(
   if (!persistent) return () => {}
   const files = accountFiles(key, options.cacheRoot ?? opencodeGlobalCacheDir())
   const state = shared()
-  const listener: UsageListener = {
-    key,
-    file: files.file,
-    last: state.records.get(key)?.updatedAt ?? 0,
-    onChange: (record) => onChange(toState(record, now())),
-  }
-  let watch = state.watchers.get(files.directory)
+  let last = state.records.get(key)?.updatedAt ?? 0
+  return watchUsageDirectory(async (active) => {
+    const record = await readRecord(files.file)
+    if (!record || record.updatedAt <= last) return
+    last = record.updatedAt
+    const current = newer(state.records.get(key), record)!
+    state.records.set(key, current)
+    if (active()) onChange(toState(current, now()))
+  }, options)
+}
+
+/** Calls `listener` after a file event in the usage directory, and periodically. Returns the disposer. */
+export function watchUsageDirectory(listener: DirectoryListener, options: { readonly cacheRoot?: string } = {}): () => void {
+  const directory = path.join(options.cacheRoot ?? opencodeGlobalCacheDir(), USAGE_CACHE_DIR)
+  const state = shared()
+  let watch = state.watchers.get(directory)
   if (!watch) {
     const created: DirectoryWatch = {
-      watcher: openWatcher(files.directory, () => schedule(created)),
+      watcher: openWatcher(directory, () => schedule(created)),
       poll: setInterval(() => schedule(created), WATCH_POLL_MS),
-      listeners: new Set<UsageListener>(),
+      listeners: new Set<DirectoryListener>(),
     }
     created.poll.unref?.()
     watch = created
-    state.watchers.set(files.directory, watch)
+    state.watchers.set(directory, watch)
   }
   watch.listeners.add(listener)
   return () => {
-    const current = state.watchers.get(files.directory)
+    const current = state.watchers.get(directory)
     if (!current) return
     current.listeners.delete(listener)
-    if (current.listeners.size === 0) closeWatch(files.directory)
+    if (current.listeners.size === 0) closeWatch(directory)
   }
 }
 
@@ -386,17 +410,9 @@ function schedule(watch: DirectoryWatch): void {
 }
 
 async function notify(watch: DirectoryWatch): Promise<void> {
-  const state = shared()
   watch.notifying = true
   try {
-    for (const listener of [...watch.listeners]) {
-      const record = await readRecord(listener.file)
-      if (!record || record.updatedAt <= listener.last) continue
-      listener.last = record.updatedAt
-      const current = newer(state.records.get(listener.key), record)!
-      state.records.set(listener.key, current)
-      if (watch.listeners.has(listener)) listener.onChange(current)
-    }
+    for (const listener of [...watch.listeners]) await listener(() => watch.listeners.has(listener))
   } finally {
     watch.notifying = false
   }

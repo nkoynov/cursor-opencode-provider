@@ -16,6 +16,7 @@ import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { resetCursorShellCalls } from "../src/shell-timeout.js"
 import { useTempHostCache } from "./host-cache.js"
+import { hostReader } from "./host-reader.js"
 
 useTempHostCache()
 
@@ -139,7 +140,7 @@ describe("final failures reach the host as not retryable", () => {
         headers: { "x-opencode-session-id": "ses_refused" },
         tools: [{ type: "function", name: "bash", description: "Shell", inputSchema: { type: "object", properties: {} } }],
       } as LanguageModelV3CallOptions)
-      const consumed = (async () => { for await (const _ of result.stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) { /* drain */ } })()
+      const consumed = (async () => { for (const reader = hostReader(result.stream); !(await reader.read()).done;) { /* drain */ } })()
       consumed.catch(() => {})
       for (let i = 0; i < 200 && (writes.length === 0 || session.pumpOwner == null); i++) await Bun.sleep(5)
       push(endStream(refusalEnvelope))
@@ -202,7 +203,7 @@ describe("final failures reach the host as not retryable", () => {
         headers: { "x-opencode-session-id": "ses_max_steps" },
         toolChoice: { type: "none" },
       } as LanguageModelV3CallOptions)
-      const error = await (async () => { for await (const _ of result.stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) { /* drain */ } })()
+      const error = await (async () => { for (const reader = hostReader(result.stream); !(await reader.read()).done;) { /* drain */ } })()
         .then(() => undefined, (failure: unknown) => failure as Error)
       expect(runs).toBe(1)
       expect(error?.message).toContain("Too many computers.")

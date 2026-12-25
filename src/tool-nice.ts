@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
+import { replaceFileSync } from "./fs-replace.js"
 
 /**
  * Tool processes share the OpenCode server's cgroup, so without a nice
@@ -65,6 +66,6 @@ export function niceShellAdapter(shell: string, nice: number): string {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   const partial = `${executable}.${process.pid}.tmp`
   writeFileSync(partial, script, { mode: 0o700 })
-  renameSync(partial, executable)
+  replaceFileSync(partial, executable)
   return executable
 }

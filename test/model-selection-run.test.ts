@@ -1,3 +1,6 @@
+import { withTempHostCache } from "./host-cache.js"
+import { selectTurnVideos } from "../src/opencode2/native-video.js"
+import type { SessionContext } from "../src/opencode2/types.js"
 import { afterAll, afterEach, beforeAll, expect, it } from "bun:test"
 import { APICallError, type JSONValue } from "@ai-sdk/provider"
 import fs from "node:fs/promises"
@@ -18,6 +21,7 @@ import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
 import { CURSOR_DROPPED_VARIANT_OPTION, MODEL_CACHE_SCHEMA_VERSION } from "../src/shared.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 const origin = "https://agentn.model-selection-test.cursor.sh"
 const proxyKeys = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -95,6 +99,44 @@ afterAll(async () => {
   }
 })
 
+it("delivers original mixed media through the SDK and warns when the checkpoint is absent", () =>
+  withTempHostCache(async cacheDir => {
+    const fixture = JSON.parse(await fs.readFile(path.join(import.meta.dir, "fixtures/grok-build-media.vendor.json"), "utf8"))
+    const mp4 = Buffer.from(fixture.mp4Shape, "hex")
+    const pdf = Buffer.from("%PDF-1.4\n%%EOF\n")
+    const modelId = "gemini-4-neon"
+    cacheHttp2SessionForTests(origin, client)
+    const model = createCursor({ name: "cursor", accessToken: "test-token", cacheDir, agentBaseURL: origin,
+      nativeMedia: { videoModels: [modelId], pdfModels: [modelId], videoFps: 2 },
+    }).languageModel(modelId)
+    const media = (mediaType: string, data: Buffer) => ({ type: "media", media: {
+      mediaType, source: { type: "bytes", data },
+    } })
+    const event: SessionContext = {
+      model: { providerID: "cursor", id: modelId }, sessionID: "media", agent: "build", tools: {}, system: [],
+      messages: [{ role: "user", content: [{ type: "text", text: "describe" },
+        media("video/mp4", mp4), media("application/pdf", pdf)] }],
+    }
+    selectTurnVideos(event, modelId, undefined, true, true)
+    const tools = [{ type: "function" as const, name: "lookup", inputSchema: { type: "object" as const } }]
+    const result = await model.doGenerate({ prompt: event.messages, tools,
+      providerOptions: { cursor: JSON.parse(JSON.stringify(event.options)) } })
+    expect(JSON.stringify(result.content)).toContain("unverified")
+    const action = () => (requests.at(-1) as any).action.user_message_action
+    const selected = action().user_message.selected_context
+    expect(selected.selected_videos).toHaveLength(1)
+    expect(selected.selected_videos[0].fps).toBe(2)
+    expect(Buffer.from(selected.selected_videos[0].data)).toEqual(mp4)
+    expect(Buffer.from(selected.selected_documents[0].data)).toEqual(pdf)
+    expect(selected.selected_images ?? []).toEqual([])
+    expect(JSON.stringify(action())).not.toContain("lookup")
+    expect(JSON.stringify(action())).not.toContain("[cursor-video:")
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "next" }] }], tools })
+    expect(requests).toHaveLength(2)
+    expect(action().user_message.selected_context ?? null).toBeNull()
+    expect(JSON.stringify(action())).toContain("lookup")
+  }))
+
 it("keeps cache roots and atomic generations distinct even when timestamps match", async () => {
   const directories = await Promise.all([0, 1].map(() => fs.mkdtemp(path.join(os.tmpdir(), "cursor-cache-identity-"))))
   const timestamp = 1_800_000_000_000
@@ -140,7 +182,7 @@ it("keeps cache roots and atomic generations distinct even when timestamps match
         continue
       }
       const { stream } = await model.doStream(call)
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -200,7 +242,7 @@ it.each(scenarios)("sends cached selection $context fast=$fast max=$max through 
         ...(picked ? { [CURSOR_VARIANT_PARAMETERS_KEY]: parameters(picked, true) } : {}),
       } },
     })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
@@ -240,7 +282,7 @@ for (const host of ["classic", "modern"] as const) {
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -295,7 +337,7 @@ for (const host of ["classic", "modern"] as const) {
           ...(host === "classic" ? classic.options : modern.settings), ...settings,
         } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
@@ -344,7 +386,7 @@ for (const host of ["classic", "modern"] as const) {
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         providerOptions: { cursor: { ...(host === "classic" ? classic.options : modern.settings), ...settings } },
       })
-      const reader = stream.getReader()
+      const reader = hostReader(stream)
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break

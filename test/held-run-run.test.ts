@@ -15,6 +15,7 @@ import { resetConversationBindingsForTests } from "../src/protocol/conversation-
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
+import { hostReader } from "./host-reader.js"
 
 const ORIGIN = "https://agentn.held-run-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -114,7 +115,7 @@ async function streamParts(root: string, prompt: LanguageModelV3Prompt): Promise
     headers: { "x-opencode-session-id": "ses_held_run" },
   } as LanguageModelV3CallOptions)
   const parts: Array<Record<string, any>> = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) return parts

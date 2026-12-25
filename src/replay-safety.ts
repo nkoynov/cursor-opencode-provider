@@ -1,5 +1,5 @@
 import type { CursorProviderError } from "./errors.js"
-import { trace } from "./debug.js"
+import { trace, traceVerbose } from "./debug.js"
 import { readAllFieldsStrict, type StrictRawField } from "./protocol/struct.js"
 
 export type ReplayBarrierReason =
@@ -74,16 +74,16 @@ export function takeAppendedInjection(
  * - `edit-handshake`: the empty read before an edit creates a new file;
  * - `task-attachment`: the placeholder read of a Task's attachment;
  * - `force-background`: the bare `NOT_FOUND` status refusing Cursor's request to move a call it
- *   already sent to the background. It names no new call and tells the model nothing.
+ *   already sent to the background. It names no new call and tells the model nothing;
+ * - `spill-write`: Cursor storing tool output it already holds in an `agent-tools/` file. The model
+ *   gets only the file's path, and only from that call's own completion, so the write never claims
+ *   its call. A later read of the file is not such an answer: history does not hold those bytes.
  * `edit-handshake` and `task-attachment` are only complete with their call's host result: the
  * edit's write, the Task.
  * Fork: `refusal`, the provider's refusal of a call (a refusal burst, a held call cancelled after a refused change).
- * Fork: `runtime-write`, a file Cursor has the provider write under `agent-tools/`, such as a large tool output, also
- * when the write failed. It tells the model nothing and stands for no call, so the call it names still needs its own
- * host result. A read of such a file is no answer kind: the model saw its text.
  */
 export type ProviderAnswer =
-  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal" | "runtime-write"
+  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal" | "spill-write"
 
 const OWNED_ANSWERS: ReadonlySet<ProviderAnswer> = new Set(["edit-handshake", "task-attachment"])
 
@@ -165,7 +165,7 @@ export function announcedCallsClaimed(state: ReplaySafetyState | undefined, unfi
   const completed = new Set(state?.completedCalls)
   const claimed = new Set([
     ...bridged,
-    ...state?.execs?.flatMap((exec) => exec.callId ? [exec.callId] : []) ?? [],
+    ...state?.execs?.flatMap((exec) => exec.callId && claimsCall(exec, exec.callId) ? [exec.callId] : []) ?? [],
     ...Object.entries(state?.catalogCalls ?? {}).flatMap(([callId, stage]) => stage === "completed" ? [callId] : []),
     ...Object.entries(state?.waitCalls ?? {}).flatMap(([callId, wait]) => wait.completed ? [callId] : []),
     ...unfinished.filter((callId) => !completed.has(callId) && !state?.catalogCalls?.[callId]
@@ -212,6 +212,11 @@ export function historyCoverage(state: ReplaySafetyState | undefined, completed:
   return { hostExecs: hostExecs.length, answers, complete }
 }
 
+/** Whether an exec stands for its display call. A spill write only stores output of a call that ran elsewhere. */
+function claimsCall(exec: { callId?: string; answer?: ProviderAnswer }, callId: string): boolean {
+  return exec.callId === callId && exec.answer !== "spill-write"
+}
+
 /**
  * Fork: the execs `historyCoverage` finds history short of, for a lost held Run's check: an exec without an answer
  * and without its result, or an edit handshake or Task attachment read without its call's host result. An exec step
@@ -234,7 +239,7 @@ export function forgetHeldExec(state: ReplaySafetyState | undefined, sessionId: 
   const at = state?.execs?.findIndex((exec) => exec.held && exec.sessionId === sessionId && exec.id === id) ?? -1
   if (at < 0) return
   const [{ callId }] = state!.execs!.splice(at, 1) as [ReplayExec]
-  if (!callId || state!.execs!.some((exec) => exec.callId === callId) || state!.bridgedCalls?.includes(callId)
+  if (!callId || state!.execs!.some((exec) => claimsCall(exec, callId)) || state!.bridgedCalls?.includes(callId)
     || state!.completedCalls?.includes(callId) || state!.catalogCalls?.[callId] || state!.waitCalls?.[callId]) return
   const unannounced = (calls: string[] | undefined) => calls?.filter((announced) => announced !== callId)
   state!.announcedCalls = unannounced(state!.announcedCalls)
@@ -268,7 +273,7 @@ export function resumedReplaySafety(state: ReplaySafetyState | undefined): Repla
   const answeredSince = new Set(since?.ownedAnswers)
   const afterCheckpoint = (exec: ReplayExec) => answeredSince.has(`${exec.sessionId}:${exec.id}`)
   const abandoned = new Set(execs.filter(afterCheckpoint).flatMap((exec) => exec.callId ? [exec.callId] : [])
-    .filter((callId) => execs.every((exec) => exec.callId !== callId || afterCheckpoint(exec))
+    .filter((callId) => execs.every((exec) => !claimsCall(exec, callId) || afterCheckpoint(exec))
       && (!state?.announcedCalls?.includes(callId) || !!since?.announcedCalls?.includes(callId))
       && !state?.bridgedCalls?.includes(callId) && !state?.completedCalls?.includes(callId)))
   return {
@@ -284,11 +289,22 @@ export function resumedReplaySafety(state: ReplaySafetyState | undefined): Repla
   }
 }
 
+export function markHistoryRebaseUnsafe(
+  state: ReplaySafetyState,
+  sessionId: string,
+  cause: string,
+): void {
+  state.historyRebaseUnsafe = true
+  trace(`recovery: history-unsafe cause=${cause} sessionId=${sessionId}`)
+}
+
 export class AttemptReplaySafety {
   private barrierReason: ReplayBarrierReason | undefined
   private stateful = false
-  /** A barrier of this attempt other than an echo of the Run's own injection. */
+  /** A barrier of this attempt that a history rebuild cannot look past. */
   private otherBarrier = false
+  /** This attempt's execs, each such a barrier until it proves to be a spill write. */
+  private readonly barrierExecs = new Set<unknown>()
 
   constructor(
     private readonly sessionId: string,
@@ -298,8 +314,11 @@ export class AttemptReplaySafety {
     state.attempt = {}
   }
 
-  markBarrier(reason: ReplayBarrierReason): void {
-    this.mark(reason, reason === "non-control-exec")
+  /** `execId` names the exec of a `non-control-exec` barrier. */
+  markBarrier(reason: ReplayBarrierReason, execId?: unknown): void {
+    const exec = reason === "non-control-exec"
+    if (exec) this.barrierExecs.add(execId)
+    this.mark(reason, exec, undefined, exec)
   }
 
   /**
@@ -317,7 +336,7 @@ export class AttemptReplaySafety {
       trace(`recovery: inline-catalog-completed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
       return
     }
-    const claimed = !!lifecycle && (!!this.state.execs?.some((exec) => exec.callId === lifecycle.callId)
+    const claimed = !!lifecycle && (!!this.state.execs?.some((exec) => claimsCall(exec, lifecycle.callId))
       || !!this.state.bridgedCalls?.includes(lifecycle.callId))
     if (lifecycle?.kind === "completed" && claimed) {
       trace(`replay: display completion of claimed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
@@ -444,9 +463,12 @@ export class AttemptReplaySafety {
     if (exec) {
       exec.answer = answer
       delete exec.held
-      if (answer === "runtime-write") delete exec.callId
     }
-    if (answer === "runtime-write") return
+    // The model learns nothing from a spill write, so one after the last host result loses nothing.
+    if (answer === "spill-write") {
+      this.barrierExecs.delete(id)
+      return
+    }
     if (exec?.callId && OWNED_ANSWERS.has(answer)) {
       ((this.state.sinceCheckpoint ??= {}).ownedAnswers ??= []).push(`${this.sessionId}:${id}`)
     }
@@ -470,12 +492,11 @@ export class AttemptReplaySafety {
   }
 
   private markHistoryUnsafe(cause: string): void {
-    this.state.historyRebaseUnsafe = true
-    trace(`recovery: history-unsafe cause=${cause} sessionId=${this.sessionId}`)
+    markHistoryRebaseUnsafe(this.state, this.sessionId, cause)
   }
 
-  private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, injectionEcho = false): void {
-    if (!injectionEcho) this.otherBarrier = true
+  private mark(reason: ReplayBarrierReason, historyRepresentable: boolean, detail?: string, checkedAtRebuild = false): void {
+    if (!checkedAtRebuild) this.otherBarrier = true
     if (!OUTPUT_ONLY_BARRIERS.has(reason)) {
       this.stateful = true
       this.state.statefulBarrier ??= reason
@@ -484,7 +505,7 @@ export class AttemptReplaySafety {
         this.state.attempt!.unrebuildable ??= reason
       }
       // Fork: an echo of the Run's own injection is left to the rebuild-time check (`appendedInjectionsInRebuild`).
-      if (!injectionEcho && reason !== "non-control-exec" && reason !== "display-tool-lifecycle") {
+      if (!checkedAtRebuild && reason !== "non-control-exec" && reason !== "display-tool-lifecycle") {
         this.state.attempt!.unrepresentable = true
       }
     }
@@ -497,7 +518,7 @@ export class AttemptReplaySafety {
     failure.replaySafe = this.barrierReason === undefined && !this.stateful && failure.replaySafe
     if (this.barrierReason) {
       failure.replayBarrier = this.stateful ? "stateful" : "output-only"
-      if (!this.otherBarrier) failure.replayBarrierEchoesOnly = true
+      if (!this.otherBarrier && this.barrierExecs.size === 0) failure.replayBarrierRebuildable = true
       trace(
         `replay suppressed: reason=${this.barrierReason} barrier=${failure.replayBarrier} ` +
           `sessionId=${this.sessionId}`,
@@ -690,11 +711,6 @@ function appendedEcho(topLevel: StrictRawField | undefined): AppendedUserMessage
 const INTERACTION_UPDATE_FIELDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 23, 24, 27])
 /** `InteractionUpdate.message_started_at_ms` #25: a timestamp beside the oneof member. */
 const INTERACTION_UPDATE_STARTED_AT = 25
-/**
- * `TextDeltaUpdate` #3, unnamed in Cursor CLI 2026.12.15: a UUID shared by the deltas of one
- * text block, which Cursor also stores as #4 of that block's `AssistantMessage`.
- */
-const TEXT_DELTA_MESSAGE_ID = 3
 const INTERACTION_QUERY_FIELDS = new Set([2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14])
 const TOP_LEVEL_FIELDS = new Set([1, 2, 3, 4, 5, 7])
 /** `AgentServerMessage.ttft_breakdown` #8: timing metrics beside the oneof member. */
@@ -777,16 +793,22 @@ function validInteractionUpdateWire(
       && [1, 2, 3].every((field) => optionalField(lifecycle, field, 2))
   }
   if (![1, 4].includes(update.fn)) return true
-  const delta = update.bytes ? (readAllFieldsStrict(update.bytes) ?? []) : []
-  const text = delta.filter((field) => field.fn === 1)
   // #2 is `TextDeltaUpdate.is_server_notice` (bool) or
   // `ThinkingDeltaUpdate.thinking_style` (enum); both varints.
-  const flag = delta.filter((field) => field.fn === 2)
-  const messageId = update.fn === 1 ? delta.filter((field) => field.fn === TEXT_DELTA_MESSAGE_ID) : []
-  return text.length === 1 && text[0]!.wt === 2
-    && optionalField(delta, 2, 0)
-    && optionalField(messageId, TEXT_DELTA_MESSAGE_ID, 2)
-    && delta.length === text.length + flag.length + messageId.length
+  // Since 2026-12-22 a text delta also names its message in #3: one id for all
+  // deltas of a text block, which Cursor stores again as #4 of the block's
+  // `AssistantMessage`. Neither Cursor CLI 2026.12.15 nor Cursor IDE 3.35.11
+  // declares it. It adds nothing the host or the model saw, so a rebuild loses
+  // nothing without it. Thinking deltas carry none.
+  const delta = onlyFields(update.bytes, update.fn === 1 ? { 1: 2, 2: 0, 3: 2 } : { 1: 2, 2: 0 })
+  if (!delta?.some(field => field.fn === 1)) return false
+  // A clean unknown-frame report alone cannot establish that Cursor sent #3.
+  if (update.fn === 1) {
+    traceVerbose(delta.some(field => field.fn === 3)
+      ? "replay text delta: messageId=present"
+      : "replay text delta: messageId=absent")
+  }
+  return true
 }
 
 function validInteractionQueryWire(
@@ -802,6 +824,36 @@ function validInteractionQueryWire(
     && variants.length === 1
     && variants[0]!.wt === 2
     && INTERACTION_QUERY_FIELDS.has(variants[0]!.fn)
+}
+
+/**
+ * Parse a strict `ExecServerControlMessage.abort` top-level field (#5) into its
+ * uint32 exec id (`0` when `ExecServerAbort.id` is omitted on the wire). Any
+ * other control member, extra or repeated field, wrong wire type, or >uint32 id
+ * returns `undefined`.
+ */
+export function parseExecControlAbortField(topLevel: StrictRawField | undefined): number | undefined {
+  if (!topLevel || topLevel.fn !== 5 || topLevel.wt !== 2) return undefined
+  const abortBytes = soleField(topLevel.bytes, 1)
+  const abortFields = onlyFields(abortBytes, { 1: 0 })
+  if (!abortFields) return undefined
+  const idVarint = abortFields[0]?.varint
+  if (idVarint === undefined) return 0
+  if (idVarint > 0xffff_ffffn) return undefined
+  return Number(idVarint)
+}
+
+function validExecControlWire(
+  topLevel: StrictRawField | undefined,
+  decoded: Record<string, unknown> | undefined,
+): boolean {
+  if (!decoded) return true
+  const wireId = parseExecControlAbortField(topLevel)
+  if (wireId === undefined) return false
+  const abort = decoded.abort as Record<string, unknown> | undefined
+  if (!abort || typeof abort !== "object") return false
+  const decodedId = abort.id === undefined ? 0 : abort.id
+  return typeof decodedId === "number" && decodedId === wireId
 }
 
 function decodedMatchesWire(topLevel: StrictRawField | undefined, decoded: DecodedReplayFrame): boolean {
@@ -831,20 +883,10 @@ export function describeFrameLayout(payload: Uint8Array, depth = 3): string {
   }).join(",")
 }
 
-/**
- * The id of an exec abort that is the frame's only content (`exec_server_control_message` #5 → abort #1 → id #1).
- * Cursor leaves id 0 off the wire, so an abort with an empty body withdraws exec 0.
- */
+/** Fork: the id of an exec abort that is the frame's only content. */
 export function soleExecAbortId(payload: Uint8Array): number | undefined {
-  const [control, ...rest] = readAllFieldsStrict(payload) ?? []
-  if (!control || rest.length || control.fn !== 5 || control.wt !== 2 || !control.bytes) return undefined
-  const [abort, ...others] = readAllFieldsStrict(control.bytes) ?? []
-  if (!abort || others.length || abort.fn !== 1 || abort.wt !== 2 || !abort.bytes) return undefined
-  const fields = readAllFieldsStrict(abort.bytes)
-  if (fields?.length === 0) return 0
-  if (!fields || fields.length !== 1 || fields[0]!.fn !== 1 || fields[0]!.wt !== 0) return undefined
-  const id = Number(fields[0]!.varint)
-  return Number.isSafeInteger(id) ? id : undefined
+  const fields = readAllFieldsStrict(payload)
+  return fields?.length === 1 ? parseExecControlAbortField(fields[0]) : undefined
 }
 
 /**
@@ -866,8 +908,8 @@ export function analyzeReplayFrame(
     || !TOP_LEVEL_FIELDS.has(topLevel.fn)
     || !validInteractionUpdateWire(topLevel, decoded.interactionUpdate)
     || !validInteractionQueryWire(topLevel, decoded.interactionQuery)
+    || !validExecControlWire(topLevel, decoded.execControl)
     || !decodedMatchesWire(topLevel, decoded)
-    || (!!decoded.execControl && soleExecAbortId(payload) === undefined)
 
   const started = decoded.interactionUpdate?.tool_call_started as Record<string, unknown> | undefined
   const completed = decoded.interactionUpdate?.tool_call_completed as Record<string, unknown> | undefined

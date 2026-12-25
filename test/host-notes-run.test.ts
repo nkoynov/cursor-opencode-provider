@@ -9,6 +9,7 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import { APICallError, type LanguageModelV3CallOptions, type LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
@@ -50,6 +51,7 @@ import {
 } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
+import { hostReader } from "./host-reader.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -183,7 +185,7 @@ async function collect(model: ReturnType<ReturnType<typeof createCursor>["langua
   tools?: LanguageModelV3CallOptions["tools"], providerOptions?: LanguageModelV3CallOptions["providerOptions"]) {
   const { stream } = await openStream(model, prompt, sessionKey, undefined, tools, providerOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
@@ -682,7 +684,7 @@ describe("history images through a full provider Run", () => {
     const turn2: Prompt = [...turn1, assistant("Done."), user("Second screenshot.", IMAGE_B)]
     const stop = new AbortController()
     const { stream } = await openStream(model(root), turn2, sessionKey, stop.signal)
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     const drained = (async () => { try { while (!(await reader.read()).done); } catch { /* cancelled */ } })()
     const conversationId = sessionIdToUuid(sessionKey)
     for (let i = 0; i < 200 && getCheckpoint(conversationId)?.[2] !== 20; i++) await Bun.sleep(10)
@@ -796,7 +798,7 @@ describe("history images through a full provider Run", () => {
       providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true } },
       headers: { "x-opencode-session-id": sessionKey },
     } as LanguageModelV3CallOptions)
-    for (const reader = stream.getReader(); !(await reader.read()).done;);
+    for (const reader = hostReader(stream); !(await reader.read()).done;);
     // OpenCode 1.x after a compaction: the kept tail, its compaction request, the
     // summary as the latest assistant message, then the next user message.
     await collect(model(root), [
@@ -1301,7 +1303,7 @@ describe("host notes through a full provider Run", () => {
       }
       const stepFailure = await (async () => {
         const { stream } = await openStream(model, step, sessionKey, controller.signal, tools)
-        const reader = stream.getReader()
+        const reader = hostReader(stream)
         while (!(await reader.read()).done) { /* drain */ }
       })().then(() => undefined, (error: unknown) => error)
       if (failure === "a failed write and a successful rebuild") {
@@ -1697,7 +1699,7 @@ describe("host notes through a full provider Run", () => {
       if (anotherCopy) {
         const graph = path.join(root, "copy")
         fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
-        fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), "dir")
+        fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), directoryLinkType)
         const load = (file: string) => import(pathToFileURL(path.join(graph, "src/protocol", file)).href)
         const otherState: typeof import("../src/protocol/conversation-state.js") = await load("conversation-state.ts")
         const otherCheckpoint: typeof import("../src/protocol/checkpoint.js") = await load("checkpoint.ts")

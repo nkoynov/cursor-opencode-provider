@@ -22,6 +22,7 @@ import { opencodeGlobalCacheDir, setHostCacheDirOverride } from "../src/context/
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { systemInstructionsRule } from "../src/context/build.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 
@@ -161,7 +162,7 @@ describe("the user turn of a fresh Run", () => {
         tools: options.tools ?? [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
         ...(options.toolsAllowed === false ? { toolChoice: { type: "none" } } : {}),
       } as LanguageModelV3CallOptions)
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       streamed = []
       for (let next = await reader.read(); !next.done; next = await reader.read()) streamed.push(next.value)
       expect(cursor.runs.length - before).toBeLessThanOrEqual(1)

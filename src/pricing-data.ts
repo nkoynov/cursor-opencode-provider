@@ -14,6 +14,11 @@ export const CURSOR_PRICING_SOURCE = "https://docs.grok.com/build/agents-window/
 export const CURSOR_CONTEXT_SOURCE = "https://docs.grok.com/sitemap.xml" as const
 
 export const CURSOR_MODEL_COSTS = {
+  "aws-bedrock-ergo-1-0": {
+    "input": 1.1,
+    "output": 3.3,
+    "cache_read": 0.033
+  },
   "claude-fable-5": {
     "input": 10,
     "output": 50,
@@ -244,6 +249,11 @@ export const CURSOR_MODEL_COSTS = {
     "input": 3,
     "output": 15,
     "cache_read": 0.15
+  },
+  "gemini-helium": {
+    "input": 1.5,
+    "output": 7.5,
+    "cache_read": 0.075
   },
   "glm-5.2": {
     "input": 1.4,
@@ -801,9 +811,9 @@ export const CURSOR_MODEL_COSTS = {
     "cache_read": 0.3
   },
   "muse-ember-1.1": {
-    "input": 0,
-    "output": 0,
-    "cache_read": 0
+    "input": 0.07,
+    "output": 0.35,
+    "cache_read": 0.002
   },
   "muse-spark-1.3": {
     "input": 1.25,
@@ -823,6 +833,10 @@ export const CURSOR_UNPRICED_MODEL_REASONS = {
 } as const
 
 export const CURSOR_MODEL_CONTEXTS = {
+  "aws-bedrock-ergo-1-0": {
+    "maxContext": 300000,
+    "maxContextForMaxMode": 1000000
+  },
   "claude-fable-5": {
     "maxContext": 300000,
     "maxContextForMaxMode": 1000000
@@ -942,6 +956,10 @@ export const CURSOR_MODEL_CONTEXTS = {
   },
   "gemini-4-neon": {
     "maxContext": 200000,
+    "maxContextForMaxMode": 1000000
+  },
+  "gemini-helium": {
+    "maxContext": 300000,
     "maxContextForMaxMode": 1000000
   },
   "glm-5.2": {

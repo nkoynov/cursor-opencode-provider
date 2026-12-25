@@ -24,6 +24,7 @@ import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
 import { useTempHostCache } from "./host-cache.js"
 import type { ParsedExecRequest } from "../src/protocol/tools.js"
 import { announceCall, createStepOrder, holdExec, runExec } from "../src/step-order.js"
+import { hostReader } from "./host-reader.js"
 
 useTempHostCache()
 
@@ -149,7 +150,8 @@ async function streamSteer(held: HeldSession, prompt: Prompt): Promise<{ parts: 
       tools: [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
     } as LanguageModelV3CallOptions)
     const parts: Array<{ type: string }> = []
-    for await (const part of result.stream as unknown as AsyncIterable<LanguageModelV3StreamPart>) parts.push(part)
+    const reader = hostReader(result.stream)
+    for (let next = await reader.read(); !next.done; next = await reader.read()) parts.push(next.value)
     return { parts, fetched }
   } finally {
     globalThis.fetch = realFetch

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { extractTrailingToolResults, extractPromptHistory, hasApprovedUncorrelatedPlanStageResult } from "../src/language-model.js"
 import { earlyRowToolCallId } from "../src/early-tool-rows.js"
-import { nativeToolFailure, nativeToolRefusal, preserveNativeToolResults, toolResultFailure, TOOL_RESULT_STATUS_KEY } from "../src/opencode2/tool-results.js"
+import { isStoppedShellFailure, nativeToolFailure, nativeToolRefusal, preserveNativeToolResults, toolResultFailure, TOOL_RESULT_STATUS_KEY } from "../src/opencode2/tool-results.js"
 import { buildExecClientMessages, buildTypedExecResult } from "../src/protocol/tools.js"
 import { CURSOR_PLAN_STAGE_TOOL } from "../src/protocol/create-plan.js"
 import { decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
@@ -212,6 +213,18 @@ describe("native OpenCode result status", () => {
     expect(result.media).toBeUndefined()
   })
 
+  test.each([
+    ["shell", "partial\n\n[full output saved to /tmp/sh_1.out]\n\nCommand interrupted by the user (shell ID: sh_1).", true],
+    ["shell", "Command interrupted by the user (shell ID: sh_1); it is still being stopped.", true],
+    ["shell", "Command interrupted by the user before it started.", true],
+    ["shell", "Command interrupted by the user (shell ID: sh_1).\n\nExit code: 1", false],
+    ["shell", "echo Command interrupted by the user (shell ID: sh_1).", false],
+    ["shell", undefined, false],
+    ["read", "Command interrupted by the user (shell ID: sh_1).", false],
+  ] as const)("recognizes OpenCode's stopped shell: %s %p", (tool, error, stopped) => {
+    expect(isStoppedShellFailure(tool, error)).toBe(stopped)
+  })
+
   test("failed native plan-stage output cannot authorize implementation", () => {
     const messages = preserveNativeToolResults(native("error", errorValue, "native-plan"))
     messages[0].content[0].name = CURSOR_PLAN_STAGE_TOOL
@@ -239,7 +252,8 @@ describe("Cursor failure and refusal wire arms", () => {
       const result = wire(field, "denied", refusal)[0].exec_client_message[field]
       expect(result.success).toBeUndefined()
       expect(result[field === "ls_result" ? "rejected" : refusal]).toBeDefined()
-      if (["write_result", "delete_result", "read_result", "ls_result"].includes(field)) expect(result[field === "ls_result" ? "rejected" : refusal].path).toBe("/workspace/source.txt")
+      // A relative result path resolves under the POSIX test root by the host's rules.
+      if (["write_result", "delete_result", "read_result", "ls_result"].includes(field)) expect(result[field === "ls_result" ? "rejected" : refusal].path).toBe(path.resolve("/workspace", "source.txt"))
     }
   })
 

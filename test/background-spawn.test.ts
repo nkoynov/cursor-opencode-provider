@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { buildBackgroundShellCommand } from "../src/shell-timeout.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
+import { posixOnly } from "./platform.js"
 
 it("keeps a background spawn running when the host kills its exited launcher's process group", async () => {
   if (!Bun.which("setsid")) return
@@ -34,7 +35,7 @@ it("keeps a background spawn running when the host kills its exited launcher's p
   }
 }, 15_000)
 
-it("reaps a background shell's descendants before removing its log", async () => {
+it.skipIf(posixOnly)("reaps a background shell's descendants before removing its log", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-bg-reap-"))
   let child: number | undefined
   let stdout = ""

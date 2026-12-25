@@ -248,6 +248,15 @@ describe("detectForeignHistory", () => {
     })
   })
 
+  it("distinguishes quoted reminder examples in request text", () => {
+    const example = (value: string) => userText(`Explain <system-reminder>${value}</system-reminder>.`)
+    const first = example("first")
+    const second = example("second")
+    beginEmittedStep(SESSION, CONVERSATION, [first])
+    expect(beganWithRequest(SESSION, [second], 1, true)).toBe(false)
+    expect(stepRequest([first, second])?.repeats).toBe(1)
+  })
+
   it("round-trips through its persisted JSON form", () => {
     beginEmittedStep(SESSION, CONVERSATION, [userText("First")])
     recordEmittedPart(SESSION, CONVERSATION, { type: "reasoning-delta", delta: "Thinking" })
@@ -617,8 +626,9 @@ describe("foreign-history rebase", () => {
     expect(APICallError.isInstance(thrown)).toBe(true)
     expect((thrown as APICallError).statusCode).toBe(413)
     expect((thrown as APICallError).message).toMatch(/^prompt is too long/i)
-    // OpenCode 2.6 reads the overflow from the body's message; with no body it shows only the status and URL.
-    expect(JSON.parse((thrown as APICallError).responseBody!).error.message).toBe((thrown as APICallError).message)
+    expect((thrown as APICallError).responseBody).toBe(
+      JSON.stringify({ error: { message: (thrown as APICallError).message } }),
+    )
   })
 
   it("trims an import to the newest messages that fit and says how many it left out", () => {

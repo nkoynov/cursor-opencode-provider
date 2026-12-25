@@ -523,7 +523,7 @@ describe("echoes of the Run's own injections", () => {
     const state: ReplaySafetyState = {}
     const safety = new AttemptReplaySafety("run-1", state)
     safety.recordAppendedMessage({ kind: "steer", injectionId: "i-1" })
-    expect(safety.applyTo(failure())).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierEchoesOnly: true })
+    expect(safety.applyTo(failure())).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierRebuildable: true })
     expect(state).toEqual({
       statefulBarrier: "stateful-interaction",
       appendedInjections: [{ kind: "steer", injectionId: "i-1" }],
@@ -532,7 +532,7 @@ describe("echoes of the Run's own injections", () => {
 
     safety.recordAppendedMessage(undefined)
     expect(state.historyRebaseUnsafe).toBe(true)
-    expect(safety.applyTo(failure()).replayBarrierEchoesOnly).toBeUndefined()
+    expect(safety.applyTo(failure()).replayBarrierRebuildable).toBeUndefined()
   })
 
   it("leaves no echo-only exemption to an attempt with other activity", () => {
@@ -545,7 +545,7 @@ describe("echoes of the Run's own injections", () => {
       other(safety)
       expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })))
         .toMatchObject({ replayBarrier: "stateful", replaySafe: false })
-      expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrierEchoesOnly)
+      expect(safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true })).replayBarrierRebuildable)
         .toBeUndefined()
     }
   })
@@ -1138,6 +1138,68 @@ describe("history coverage of provider answers", () => {
     expect(historyCoverage(refused, new Set(["run-1:1"])).complete).toBe(false)
   })
 
+  it("needs no result for a spill write, but one for a read of the spilled file", () => {
+    const state = run((safety) => {
+      safety.recordExec(1, "shell")
+      safety.recordExec(80, "shell")
+      safety.recordProviderAnswer(80, "spill-write")
+    })
+    expect(historyCoverage(state, new Set(["run-1:1"]))).toEqual({
+      hostExecs: 1, answers: { "spill-write": 1 }, complete: true,
+    })
+    run((safety) => safety.recordExec(81, "read"), "run-1", state)
+    expect(historyCoverage(state, new Set(["run-1:1"])).complete).toBe(false)
+  })
+
+  it("never lets a spill write claim the call whose output it stores", () => {
+    const spill = (safety: AttemptReplaySafety) => {
+      safety.recordExec(80, "call")
+      safety.recordProviderAnswer(80, "spill-write")
+    }
+    // Cursor ran the call itself: its completion shows the model a result history lacks.
+    const cursorRun = run((safety) => {
+      safety.recordToolLifecycle({ kind: "started", callId: "call" })
+      spill(safety)
+    })
+    expect(announcedCallsClaimed(cursorRun)).toBe(false)
+    expect(cursorRun.historyRebaseUnsafe).toBeUndefined()
+    // Fork: the completion bars the rebuild unless the provider bridges the call.
+    run((safety) => safety.recordToolLifecycle({ kind: "completed", callId: "call" }), "run-1", cursorRun)
+    expect(cursorRun.completedCalls).toEqual(["call"])
+    expect(announcedCallsClaimed(cursorRun)).toBe(false)
+
+    // The host ran it: its exec claims the call, and the completion adds nothing.
+    const hostRun = run((safety) => {
+      safety.recordToolLifecycle({ kind: "started", callId: "call" })
+      spill(safety)
+      safety.recordExec(1, "call")
+      safety.recordToolLifecycle({ kind: "completed", callId: "call" })
+    })
+    expect(announcedCallsClaimed(hostRun)).toBe(true)
+    expect(hostRun.historyRebaseUnsafe).toBeUndefined()
+  })
+
+  it("lets a spill write of the cut attempt be rebuilt, and no other exec or answer", () => {
+    const verdict = (record: (safety: AttemptReplaySafety) => void) => {
+      const safety = new AttemptReplaySafety("run-1", {})
+      record(safety)
+      return safety.applyTo(new CursorTransportError("drop", { transient: true, replaySafe: true }))
+    }
+    const exec = (safety: AttemptReplaySafety, id: number | undefined, answer?: ProviderAnswer) => {
+      safety.markBarrier("non-control-exec", id)
+      safety.recordExec(id)
+      if (answer) safety.recordProviderAnswer(id!, answer)
+    }
+    const spilled = verdict((safety) => exec(safety, 80, "spill-write"))
+    expect(spilled).toMatchObject({ replaySafe: false, replayBarrier: "stateful", replayBarrierRebuildable: true })
+    for (const record of [
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, 81) },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, 50, "terminal-read") },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); exec(safety, undefined) },
+      (safety: AttemptReplaySafety) => { exec(safety, 80, "spill-write"); safety.markBarrier("visible-text") },
+    ]) expect(verdict(record).replayBarrierRebuildable).toBeUndefined()
+  })
+
   for (const answer of ["edit-handshake", "task-attachment"] as const) {
     it(`needs the host result of the call a ${answer} read belongs to`, () => {
       const state = run((safety) => {
@@ -1225,6 +1287,7 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
   const update = (field: number, body: number[], extra: number[] = startedAt): number[] =>
     lengthDelimited(1, Uint8Array.from([...lengthDelimited(field, Uint8Array.from(body)), ...extra]))
   const ttft = lengthDelimited(8, Uint8Array.from([...fixed64(1), ...fixed64(2), ...fixed64(3), ...fixed64(4)]))
+  const messageId = lengthDelimited(3, new TextEncoder().encode("7f1c1d0e-5a52-4c39-9d0b-0c6f1f3f2a11"))
   const callId = lengthDelimited(1, new TextEncoder().encode("call-1"))
   const nested = lengthDelimited(2, Uint8Array.from(lengthDelimited(1, new TextEncoder().encode("x"))))
 
@@ -1234,6 +1297,10 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
     ["1:2{4:2{1:2,2:0},25:0}", update(4, [...text, ...varint(2 << 3), 1]), { thinking_delta: { text: "hm" } }],
     ["1:2{5:2{1:0},25:0}", update(5, [...varint(1 << 3), 42]), {}],
     ["1:2{1:2{1:2},25:0}", update(1, text), { text_delta: { text: "hm" } }],
+    // Message id #3 on text deltas, with and without the timing metrics (#330).
+    ["1:2{1:2{1:2,3:2},25:0}", update(1, [...text, ...messageId]), { text_delta: { text: "hm" } }],
+    ["1:2{1:2{1:2,3:2},25:0},8:2{1:1,2:1,3:1,4:1,8:1}", [...update(1, [...text, ...messageId]), ...lengthDelimited(8, Uint8Array.from(
+      [1, 2, 3, 4, 8].flatMap(fixed64)))], { text_delta: { text: "hm" } }],
     ["1:2{27:2{1:0}}", update(27, [...varint(1 << 3), 2], []), {}],
     ["1:2{7:2{1:2,2:2,4:2},25:0}", update(7, [...callId, ...nested, ...lengthDelimited(4, new TextEncoder().encode("m"))]), { partial_tool_call: {} }],
     ["1:2{15:2{1:2,2:2,3:2},25:0}", update(15, [...callId, ...nested, ...lengthDelimited(3, new TextEncoder().encode("m"))]), {}],
@@ -1248,6 +1315,28 @@ describe("Cursor CLI 2026.09.28 frame shapes", () => {
       expect(analyzeReplayFrame(frame, { interactionUpdate }).barrier).toBeUndefined()
     })
   }
+
+  it("accepts a message id only on a text delta, once and length-delimited", () => {
+    const flag = [...varint(2 << 3), 0]
+    const barrier = (field: number, body: number[]) => analyzeReplayFrame(Uint8Array.from(update(field, body)), {
+      interactionUpdate: { [field === 1 ? "text_delta" : "thinking_delta"]: { text: "hm" } },
+    }).barrier
+    expect(barrier(1, [...text, ...flag, ...messageId])).toBeUndefined()
+    expect(barrier(1, [...messageId, ...text])).toBeUndefined()
+    for (const [name, field, body] of [
+      ["repeated id", 1, [...text, ...messageId, ...messageId]],
+      ["varint id", 1, [...text, ...varint(3 << 3), 1]],
+      ["truncated id", 1, [...text, ...messageId.slice(0, -1)]],
+      ["repeated text", 1, [...text, ...messageId, ...text]],
+      ["repeated notice", 1, [...text, ...flag, ...messageId, ...flag]],
+      ["mistyped notice", 1, [...text, ...lengthDelimited(2), ...messageId]],
+      ["another field beside the id", 1, [...text, ...messageId, ...lengthDelimited(4, Uint8Array.of(1))]],
+      ["id without text", 1, messageId],
+      ["thinking delta", 4, [...text, ...messageId]],
+    ] as const) {
+      expect(barrier(field, [...body]), name).toBe("unknown-or-malformed-frame")
+    }
+  })
 
   it("decodes an injection state update as status without a barrier", () => {
     const frame = encodeMessage("AgentServerMessage", {
@@ -1306,5 +1395,54 @@ describe("display calls bridged to host tools", () => {
     const attempt = new AttemptReplaySafety("run", state)
     attempt.recordToolLifecycle(undefined)
     expect(state.historyRebaseUnsafe).toBe(true)
+  })
+})
+
+describe("exec server control aborts", () => {
+  // Independent wire bytes from live captures (#286): AgentServerMessage #5 ->
+  // ExecServerControlMessage.abort #1 -> ExecServerAbort.id #1 (uint32, omitted for 0).
+  const abortZeroOmitted = Uint8Array.of(0x2a, 0x02, 0x0a, 0x00)
+  const abortZeroExplicit = Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x00)
+  const abortThree = Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x08, 0x03)
+  const abortMaxUint32 = Uint8Array.of(0x2a, 0x08, 0x0a, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0x0f)
+
+  it("treats exact exec abort frames as control frames with no replay barrier", () => {
+    expect(describeFrameLayout(abortZeroOmitted)).toBe("5:2{1:2}")
+    expect(describeFrameLayout(abortZeroExplicit)).toBe("5:2{1:2{1:0}}")
+    expect(describeFrameLayout(abortThree)).toBe("5:2{1:2{1:0}}")
+
+    for (const [frame, expectedId] of [
+      [abortZeroOmitted, 0],
+      [abortZeroExplicit, 0],
+      [abortThree, 3],
+      [abortMaxUint32, 0xffff_ffff],
+    ] as const) {
+      const decoded = decodeMessage<{ exec_server_control_message: Record<string, unknown> }>("AgentServerMessage", frame)
+      expect(decoded.exec_server_control_message).toEqual({ abort: { id: expectedId } })
+      expect(analyzeReplayFrame(frame, { execControl: decoded.exec_server_control_message })).toEqual({ barrier: undefined })
+    }
+    expect(analyzeReplayFrame(abortZeroOmitted, { execControl: { abort: {} } })).toEqual({ barrier: undefined })
+  })
+
+  it.each([
+    ["empty control message", Uint8Array.of(0x2a, 0x00), {}],
+    ["unknown control member", Uint8Array.of(0x2a, 0x02, 0x12, 0x00), {}],
+    ["extra field beside abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x00, 0x10, 0x01), { abort: { id: 0 } }],
+    ["repeated abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x00, 0x0a, 0x00), { abort: { id: 0 } }],
+    ["non-length-delimited abort", Uint8Array.of(0x2a, 0x02, 0x08, 0x01), {}],
+    ["extra field inside abort", Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x02, 0x10, 0x00), { abort: { id: 2 } }],
+    ["repeated id inside abort", Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x08, 0x02), { abort: { id: 2 } }],
+    ["non-varint id inside abort", Uint8Array.of(0x2a, 0x04, 0x0a, 0x02, 0x0a, 0x00), { abort: { id: 0 } }],
+    ["id overflowing uint32", Uint8Array.of(0x2a, 0x08, 0x0a, 0x06, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10), { abort: { id: 0 } }],
+    ["second top-level oneof member", Uint8Array.from([...abortZeroOmitted, ...updateFrame(13, [])]), { abort: { id: 0 } }],
+    ["unknown top-level field beside abort", Uint8Array.from([...abortZeroOmitted, 0xa2, 0x06, 0x00]), { abort: { id: 0 } }],
+    ["decoded control missing abort", abortZeroOmitted, {}],
+    ["decoded abort id mismatch", abortThree, { abort: { id: 1 } }],
+  ] as const)("keeps %s as unknown-or-malformed-frame", (_name, frame, execControl) => {
+    expect(analyzeReplayFrame(frame, { execControl }).barrier).toBe("unknown-or-malformed-frame")
+  })
+
+  it("keeps a field-5 frame without decoded execControl as unknown-or-malformed-frame", () => {
+    expect(analyzeReplayFrame(abortZeroOmitted, {}).barrier).toBe("unknown-or-malformed-frame")
   })
 })

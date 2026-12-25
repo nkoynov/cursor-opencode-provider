@@ -40,6 +40,7 @@ import {
 } from "../src/host-agent-mode.js"
 import { reapBackgroundSpawn } from "./background-spawn.js"
 import { withTempHostCache } from "./host-cache.js"
+import { posixOnly } from "./platform.js"
 import { withHostShellExitNotice } from "../src/shell-timeout.js"
 
 // Characters safeLabel must remove from emitted names/keys (issue #2).
@@ -153,6 +154,36 @@ describe("package root exports", () => {
     expect(await writer([next])).toBeUndefined()
   })
 
+  it("lists the calls the host stopped in the prompt that follows", async () => {
+    const hooks = await CursorPlugin({} as any)
+    const info = { sessionID: "ses_1", role: "assistant", providerID: "cursor" }
+    const next = { info: { sessionID: "ses_1", role: "user" }, parts: [{ type: "text", text: "Go on" }] }
+    const tool = (callID: string, state: Record<string, unknown>) => ({ type: "tool", tool: "bash", callID, state: { input: {}, ...state } })
+    const stopped = [
+      tool("cursor_a_1", { status: "error", error: "Tool execution aborted", metadata: { interrupted: true } }),
+      tool("cursor_a_2", { status: "completed", metadata: { exit: null },
+        output: "partial\n\n<shell_metadata>\nUser aborted the command\n</shell_metadata>" }),
+    ]
+    const rest = [
+      tool("cursor_a_3", { status: "completed", output: "done", metadata: { exit: 0 } }),
+      tool("cursor_a_4", { status: "error", error: "ENOENT", metadata: {} }),
+      tool("toolu_5", { status: "error", error: "Tool execution aborted", metadata: { interrupted: true } }),
+    ]
+    const listed = async (parts: unknown[] | undefined, agent = "build", sessionID = "ses_1") => {
+      if (parts) await hooks["experimental.chat.messages.transform"]!({}, { messages: [{ info, parts }, next] } as any)
+      const params = { options: { opencodeInterruptedCalls: ["earlier"] } as Record<string, unknown> }
+      await hooks["chat.params"]!({ sessionID, model: { providerID: "cursor" }, agent } as any, params as any)
+      return params.options.opencodeInterruptedCalls
+    }
+    expect(await listed([...stopped, ...rest])).toEqual(["cursor_a_1", "cursor_a_2"])
+    expect(await listed(undefined, "compaction")).toBeUndefined()
+    expect(await listed(undefined, "build", "ses_2")).toBeUndefined()
+    expect(await listed(rest)).toBeUndefined()
+    await listed(stopped)
+    await hooks.event!({ event: { type: "session.deleted", properties: { info: { id: "ses_1" } } } } as any)
+    expect(await listed(undefined)).toBeUndefined()
+  })
+
   it("leaves a switch a compaction hands over for the end of the turn the host continues", async () => {
     resetHostAgentModeSwitchForTests()
     const calls: unknown[] = []
@@ -207,7 +238,7 @@ describe("package root exports", () => {
       await hooks["chat.params"]!({ sessionID: "s", model: { providerID: "cursor" }, agent: "build" } as any, params as any)
       await hooks["chat.params"]!({ sessionID: "s", model: { providerID: "cursor" }, agent: "plan" } as any, params as any)
       expect(seen).toEqual([{ worktree: "/repo", vcs: true, created: 17, slug: "calm-wizard" }])
-      expect(hostPlanFileFor("s")).toBe("/repo/.host/plans/17-calm-wizard.md")
+      expect(hostPlanFileFor("s")).toBe(path.resolve("/repo/.host/plans/17-calm-wizard.md"))
     } finally {
       if (previous === undefined) delete (globalThis as Record<PropertyKey, unknown>)[HOST_PATH_BRIDGE]
       else (globalThis as Record<PropertyKey, unknown>)[HOST_PATH_BRIDGE] = previous
@@ -858,6 +889,7 @@ describe("CursorPlugin shell result hooks", () => {
     const stored = { info: { role: "assistant", providerID: "cursor" }, parts: [
       row("failed", { status: "error", error: "Cursor's edit of a.ts failed" }), text,
       row("done", { status: "completed", output: "Cursor finished" }),
+      row("pruned", { status: "completed", output: "Old edit detail", time: { start: 1, end: 2, compacted: 3 } }),
       row("cut", { status: "running" }), bound, hosted,
     ] }
     const saved = structuredClone(stored)
@@ -874,6 +906,7 @@ describe("CursorPlugin shell result hooks", () => {
     expect(parts).toEqual([
       history("failed", { type: "error", value: "Cursor's edit of a.ts failed" }), text,
       history("done", { type: "text", value: "Cursor finished" }),
+      history("pruned", { type: "text", value: "[Old tool result content cleared]" }),
       history("cut", { type: "error", value: "[Tool execution was interrupted]" }), bound, hosted,
     ])
     expect(await send("cursor")).toEqual(saved.parts)
@@ -905,7 +938,7 @@ describe("CursorPlugin shell result hooks", () => {
     ])
   })
 
-  it("releases an unstarted reservation on persisted error state without an after hook or continuation", async () => {
+  it.skipIf(posixOnly)("releases an unstarted reservation on persisted error state without an after hook or continuation", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "cursor-classic-rejected-"))
     try {
       const plugin = await CursorPlugin({ directory: root } as never)
@@ -1051,7 +1084,7 @@ describe("CursorPlugin shell result hooks", () => {
     expect(injector).toContain("exec /bin/sh")
   }))
 
-  it("replaces background fallback with a short wrapper command for sh", () => withTempHostCache(async () => {
+  it.skipIf(posixOnly)("replaces background fallback with a short wrapper command for sh", () => withTempHostCache(async () => {
     const plugin = await CursorPlugin({ directory: process.cwd() } as never)
     await plugin.config?.({ shell: "/bin/sh" } as never)
     const callID = "cursor_hook_bg_spawn_sh"
@@ -1908,6 +1941,24 @@ describe("chat.params on a compaction turn", () => {
       .toEqual([{ text: "Continue", attempted: false }])
     expect(await pending(asked("msg_2", [text("Open")]), reply("msg_c", { summary: true, finish: "error", error: { name: "APIError" } })))
       .toEqual([{ text: "Open", attempted: false }])
+  })
+
+  it("does not take a host reminder for a request with no text of its own", async () => {
+    // 1.19.6 session/reminders.ts stores these on the latest user message.
+    const reminder = { type: "text", synthetic: true,
+      text: "<system-reminder>\nYour operational mode has changed from plan to build.\n</system-reminder>\n\nA plan file exists at /plans/a.md." }
+    const image = { type: "file", mime: "image/png", url: "data:image/png;base64,AQID" }
+    const pending = async (...parts: unknown[]) => (await compactionParams(async () =>
+      ({ data: [{ info: { id: "msg_1", role: "user" }, parts }] }))).opencodeCompactionPending
+
+    expect(await pending(image, reminder)).toBeUndefined()
+    expect(await pending({ type: "text", text: "Build it" }, reminder))
+      .toEqual([{ text: `Build it\n${reminder.text}`, attempted: false }])
+    // Other text the host or the user put there is still sent.
+    expect(await pending({ type: "text", synthetic: true, text: "FILE TEXT" }, reminder))
+      .toEqual([{ text: `FILE TEXT\n${reminder.text}`, attempted: false }])
+    const typed = "<system-reminder>mine</system-reminder>"
+    expect(await pending({ type: "text", text: typed })).toEqual([{ text: typed, attempted: false }])
   })
 
   it("passes the latest Cursor step's tool results, as OpenCode 1.x gives them to the model", async () => {

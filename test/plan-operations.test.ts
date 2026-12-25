@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { directoryLinkType } from "./platform.js"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
@@ -14,6 +15,7 @@ import {
 } from "../src/protocol/plan-operations.js"
 import { resetTurnStateForTests } from "../src/language-model.js"
 import { CURSOR_COMPACTION_OPTION } from "../src/shared.js"
+import { hostReader } from "./host-reader.js"
 
 afterEach(() => resetPlanOperationsForTests())
 
@@ -57,7 +59,7 @@ describe("CreatePlan restart receipts", () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         const { stream } = await model.doStream(call)
         const parts: LanguageModelV3StreamPart[] = []
-        const reader = stream.getReader()
+        const reader = hostReader(stream)
         for (;;) {
           const { done, value } = await reader.read()
           if (done) break
@@ -154,7 +156,7 @@ describe("CreatePlan restart receipts", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-module-graph-"))
     try {
       fs.cpSync(path.join(import.meta.dir, "../src"), path.join(root, "src"), { recursive: true })
-      fs.symlinkSync(path.join(import.meta.dir, "../node_modules"), path.join(root, "node_modules"), "dir")
+      fs.symlinkSync(path.join(import.meta.dir, "../node_modules"), path.join(root, "node_modules"), directoryLinkType)
       const copy: typeof import("../src/protocol/plan-operations.js") = await import(pathToFileURL(path.join(root, "src/protocol/plan-operations.ts")).href)
       expect(copy.recordPlanOperation).not.toBe(recordPlanOperation)
       expect(recordPlanOperation("shared-plan", receipt()).ok).toBe(true)

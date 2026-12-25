@@ -59,6 +59,7 @@ import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
+import { hostReader } from "./host-reader.js"
 
 beforeAll(() => setMinSummaryCharsForTests(1))
 afterAll(() => setMinSummaryCharsForTests())
@@ -332,6 +333,7 @@ describe("stopping a Run at the first switched step", () => {
         write(data: Uint8Array) { writes.push(data); return true },
         end() {},
         destroy() {},
+        isClosed: () => false,
         frames: () => ({ [Symbol.asyncIterator]: () => frames }),
       } as any,
       frames,
@@ -764,7 +766,7 @@ describe("the turn after a stop", () => {
         tools: [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
         ...extra,
       } as LanguageModelV3CallOptions)
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       let text = ""
       while (true) {
         const { done, value } = await reader.read()
@@ -943,7 +945,7 @@ describe("the turn after a stop", () => {
         headers: { "x-opencode-session-id": sessionKey },
         tools: [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
       } as LanguageModelV3CallOptions)
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       const parts: any[] = []
       while (true) {
         const { done, value } = await reader.read()

@@ -76,6 +76,8 @@ All prices are per million tokens:
 
 * Claude Opus 5.5 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
 
+* Amazon Ergo (Amazon): input $1.1/M, cache write -, cache read $0.033/M, output $3.3/M
+
 * Claude Opus 5.6 (Anthropic): input $4/M, cache write $5/M, cache read $0.2/M, output $20/M
 
 * Claude Sonnet 5.5 (Anthropic): input $2/M, cache write $2.5/M, cache read $0.1/M, output $10/M
@@ -101,6 +103,8 @@ All prices are per million tokens:
 * Gemini 4 Hydrogen (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
 
 * Gemini 4 Neon (Google): input $3/M, cache write -, cache read $0.15/M, output $15/M
+
+* Gemini Helium (Google): input $1.5/M, cache write -, cache read $0.075/M, output $7.5/M
 
 * Muse Ember 1.1 (Meta): input free, cache write -, cache read free, output free
 

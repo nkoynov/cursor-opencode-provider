@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from "bun:test"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { sessionManager, type CursorSession } from "../src/session.js"
@@ -166,7 +167,7 @@ async function hostNoteAfterRestart(root: string, sessionKey: string): Promise<s
 }
 
 function tempRoot(): string {
-  return fs.mkdtempSync(path.join("/tmp", "cursor-host-notes-"))
+  return fs.mkdtempSync(path.join(os.tmpdir(), "cursor-host-notes-"))
 }
 
 afterEach(() => {
@@ -577,13 +578,13 @@ describe("host notes on held-Run results", () => {
       toolResult(live, 18, "write", "Wrote file successfully."),
       hostNote(NOTE),
       { role: "system", content: laterNote } as Prompt[number],
-    ), { preserveTrailingUser: true, toolResults: "trailing" })
+    ), { preserveTrailingUser: true, toolResults: "all" })
 
     expect(JSON.stringify(history)).toContain("Wrote file successfully.")
     expect(history.at(-1)).toEqual({ role: "user", content: NOTE })
   })
 
-  it("keeps trailing tool results when a background-result notice follows", () => {
+  it("keeps the tool results when a background-result notice follows", () => {
     const live = liveSession([])
     const notice = formatShellCompletionNote({
       shellId: "9", command: "echo done", state: "completed", text: "done\n\nExit code: 0",
@@ -591,7 +592,7 @@ describe("host notes on held-Run results", () => {
     const history = extractPromptHistory(step(
       toolResult(live, 9, "shell", "Started in the background."),
       hostNote(notice),
-    ), { preserveTrailingUser: true, toolResults: "trailing" })
+    ), { preserveTrailingUser: true, toolResults: "all" })
     expect(JSON.stringify(history)).toContain("Started in the background.")
     expect(history.at(-1)).toEqual({ role: "user", content: notice })
   })

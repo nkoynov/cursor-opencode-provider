@@ -18,6 +18,7 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
+import { hostReader } from "./host-reader.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ScriptedFrame = Record<string, unknown> | { endStreamError: string }
@@ -146,7 +147,7 @@ describe("a turn whose Run failed before Cursor checkpointed the request", () =>
         headers: { "x-opencode-session-id": sessionKey },
         tools: [{ type: "function", name: "write", description: "Write a file", inputSchema: { type: "object", properties: {} } }],
       } as LanguageModelV3CallOptions)
-      const reader = result.stream.getReader()
+      const reader = hostReader(result.stream)
       while (true) {
         const { done, value } = await reader.read()
         if (done) break

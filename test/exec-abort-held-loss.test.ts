@@ -16,6 +16,7 @@ import { resetConversationBindingsForTests } from "../src/protocol/conversation-
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { seedText } from "./seed-text.js"
+import { hostReader } from "./host-reader.js"
 
 const ORIGIN = "https://agentn.exec-abort-held-loss.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -100,7 +101,7 @@ function harness(key: string) {
     const parts: LanguageModelV3StreamPart[] = []
     await connect()
     const { stream } = await model.doStream({ prompt, tools, headers: { "x-opencode-session-id": key } })
-    const reader = stream.getReader()
+    const reader = hostReader(stream)
     for (;;) {
       const { done, value } = await reader.read()
       if (done) return parts

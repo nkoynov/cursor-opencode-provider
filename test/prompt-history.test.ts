@@ -307,11 +307,16 @@ describe("buildOpenCodeInteractionGuidance", () => {
     expect(executeOnly).toContain("Do not pass `command` to `execute`")
     expect(executeOnly).not.toContain("Cursor Shell")
     expect(executeOnly).toContain("host Code Mode catalog")
+    expect(executeOnly).toContain("GetDynamicTools")
+    expect(executeOnly).toContain('"namespace":"opencode","toolName":"execute"')
+    expect(executeOnly).toContain('"arguments":{"code":')
+    expect(executeOnly).toContain("return search(")
 
     const withoutExecute = buildOpenCodeInteractionGuidance([
       { name: "shell" },
     ], false, "/workspace/project")
     expect(withoutExecute).not.toContain("host Code Mode catalog")
+    expect(withoutExecute).not.toContain('"toolName":"execute"')
   })
 
   it("prefers edit and write over shell file mutation", () => {
@@ -577,15 +582,12 @@ describe("extractPromptHistory", () => {
     expect(history[2]?.content).not.toContain("Tool result")
   })
 
-  it("keeps only trailing tool results for interrupted continuation recovery", () => {
-    const prompt = [
-      ...toolHistoryPrompt.slice(0, -1),
-      { role: "user", content: "Run one more check" },
+  it("keeps the results of every step when an interrupted continuation is rebuilt", () => {
+    const history = extractPromptHistory([
+      ...toolHistoryPrompt,
       {
         role: "assistant",
-        content: [
-          { type: "tool-call", toolCallId: "3", toolName: "read", input: "{}" },
-        ],
+        content: [{ type: "tool-call", toolCallId: "3", toolName: "read", input: "{}" }],
       },
       {
         role: "tool",
@@ -593,19 +595,15 @@ describe("extractPromptHistory", () => {
           { type: "tool-result", toolCallId: "3", toolName: "read", output: { type: "text", value: "LATEST FILE" } },
         ],
       },
-    ] as LanguageModelV3CallOptions["prompt"]
-
-    const history = extractPromptHistory(prompt, {
-      preserveTrailingUser: true,
-      toolResults: "trailing",
-    })
-    expect(JSON.stringify(history)).not.toContain("ACTUAL DEBUG LOG OUTPUT")
-    expect(JSON.stringify(history)).toContain("LATEST FILE")
+    ] as LanguageModelV3CallOptions["prompt"], { preserveTrailingUser: true, toolResults: "all" })
+    const text = JSON.stringify(history)
+    for (const result of ["ACTUAL DEBUG LOG OUTPUT", "ACTUAL GREP ERROR", "LATEST FILE"]) {
+      expect(text.split(result)).toHaveLength(2)
+    }
+    // Fork: the call has an assistant entry of its own, between the request and its result.
     expect(history.at(-1)).toEqual({
       role: "user",
-      content:
-        "Run one more check\n\n" +
-        'OpenCode host observation {"source":"opencode-tool","tool":"read","callId":"3","status":"completed"}:\nLATEST FILE',
+      content: 'OpenCode host observation {"source":"opencode-tool","tool":"read","callId":"3","status":"completed"}:\nLATEST FILE',
     })
   })
 

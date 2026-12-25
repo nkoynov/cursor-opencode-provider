@@ -18,7 +18,6 @@ import {
   modelsToCatalogModelMap,
 } from "../src/opencode2/catalog.js"
 import { applyCursorIntegration } from "../src/opencode2/integration.js"
-import { exposeDirectMcpTools, rememberDirectMcpNamespaces } from "../src/opencode2/mcp-direct.js"
 import { assertToolPermission } from "../src/opencode2/permissions.js"
 import { registerCursorImageSaveTool } from "../src/opencode2/image-save-tool.js"
 import { registerTodoTools } from "../src/opencode2/todo-tools.js"
@@ -86,11 +85,6 @@ void (() =>
   ctx.tool.transform((hostEditor) => {
     registerTodoTools(hostEditor, ctx)
     registerCursorImageSaveTool(hostEditor, ctx)
-    exposeDirectMcpTools(hostEditor, new Set(["github"]))
-  }))
-void (() =>
-  ctx.mcp.transform((hostEditor) => {
-    rememberDirectMcpNamespaces(new Set(), hostEditor.list())
   }))
 void (async () => {
   const listed = await ctx.skill.list()
@@ -179,7 +173,10 @@ void (async () => {
   usage?.executionEnded("s")
   usage?.credentialChanged()
   await usage?.dispose()
-  const registration = await ctx.rpc.register(cursorUsageRpc, { get: async () => ({ snapshot: null }) })
+  const registration = await ctx.rpc.register(cursorUsageRpc, {
+    get: async () => ({ snapshot: null }),
+    setEnabled: async () => ({ snapshot: null, disabled: true }),
+  })
   await registration.events.emit("changed", { snapshot: null })
   await registration.dispose()
 })

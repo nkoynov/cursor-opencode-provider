@@ -41,6 +41,7 @@ Host guides: [OpenCode clones](https://github.com/oakimov/opencode-plugin-compat
 - Live model discovery with local cache; OpenCode 2.x refreshes an expired catalog on host activity without reloading the Location
 - Streaming Runs with HTTP/2 health checks, held-tool continuations, and checkpoint-based recovery
 - Tools from the advertised OpenCode catalog (Task → `task` / `subagent`; OCP translates other host vocabularies)
+- [OpenCode 2.x MCP tools](docs/opencode-2.md#mcp-tools) follow the host's Code Mode settings. Set `codemode: false` on a server to expose its tools individually.
 - Native Cursor compaction (`summarize_action`) for Cursor models; image input only where live probes recorded a positive result
 - Reasoning deltas, plan/todo display bridges, and priced Fast / long-context catalog entries
 - OpenCode 2.x: Cursor plan usage (lanes, pace, reset, 7-day spend, extra usage) in the TUI sidebar and prompt footer, as a desktop app composer pill, and as the `cursor.usage` RPC ([guide](docs/opencode-2.md#usage-limits))
@@ -78,6 +79,11 @@ OpenCode 2.x (prefer a dedicated `OPENCODE_CONFIG_DIR`):
 }
 ```
 
+`@latest` updates by itself; with the bare name, run `opencode2 plugin update`.
+OpenCode Desktop (2.6+) then asks you to enable the plugin and its `server-rpc`
+capability, which the Cursor usage pill needs. It asks again when an update
+changes the plugin's desktop files. See [usage limits](docs/opencode-2.md#usage-limits).
+
 ```bash
 npm install cursor-opencode-provider   # or: bun add cursor-opencode-provider
 # pin if desired: cursor-opencode-provider@0.10.0
@@ -107,7 +113,7 @@ Resolved in order: `createCursor({ cacheDir })` → structural host path bridge 
 | Kind | Default (OpenCode) |
 |------|--------------------|
 | Model / conversation cache | `~/.cache/opencode/` |
-| Cursor usage (one file per account, no token) | `~/.cache/opencode/cursor-usage/` |
+| Cursor usage (one file per account, no token) and its display switch | `~/.cache/opencode/cursor-usage/` |
 | Project metadata (`agent-tools`, terminals, …) | `~/.cache/opencode/projects/<slug>/` |
 | Auth (`auth.json`) | `~/.local/share/opencode/` (`$XDG_DATA_HOME/opencode/` when set) |
 | Config | `~/.config/opencode/` |
@@ -136,7 +142,7 @@ Context limits prefer live `AvailableModels`, then the generated Cursor docs tab
 
 #### Image input and Max mode
 
-Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. Attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
+Image input is advertised only for models with a positive probe in [`src/image-input-data.ts`](src/image-input-data.ts). Probe with `bun run generate:images`; check coverage with `bun run generate:images:check`. For optional [original images, PDFs and videos on OpenCode 2.x](docs/opencode-2.md#original-images-pdfs-and-videos), configure the plugin entry. Video questions run without tools, including after a reconnect. Ordinary image attachments go through Cursor's selected-images path; generated / copied images save via `cursor_image_save` under host write permissions.
 
 While one or more GenerateImage calls are open, an image write without a call id is protected even if its bytes match an attachment. For example, if two different images target `assets/sample.png`:
 
@@ -155,6 +161,11 @@ When Cursor is the compaction model, OpenCode uses Cursor's own `summarize_actio
 
 A history import follows the provider's Run retry policy. Its reply is discarded.
 
+#### Side questions and warming
+
+OpenCode 2.x [side questions and warming](docs/opencode-2.md#side-questions-and-warming)
+can read the session's context without running tools or replacing its checkpoint.
+
 ### Progress notes
 
 On OpenCode 1.x and 2.x, a progress note appears as ordinary assistant text
@@ -162,12 +173,13 @@ even with reasoning hidden. This works across models. Cursor can mark a note
 only at the end of a thinking block, so on tool-enabled turns thinking appears
 one block at a time. An explicit `narration: false` keeps the block in reasoning.
 
-When the marker is absent, the provider infers a note only from a pair of
-completed, nonempty default-style blocks just before a tool, question, answer
-or turn end. The second can still be a reasoning summary. Other unmarked
-styles and incomplete blocks stay in reasoning. Tool-free titles and summaries
-never promote thinking. As with other text, a visible note can enter assistant
-history when a conversation is rebuilt.
+When ordinary assistant text follows a thinking block, only an explicit
+`narration: true` makes the block visible. Without a marker, the provider
+infers a note only from the second of two completed, nonempty default-style
+blocks immediately before a tool, question or turn end. That guess can still
+mistake a reasoning summary for a note. Other unmarked styles and incomplete
+blocks stay in reasoning. Tool-free titles and summaries never promote thinking.
+As with other text, a visible note can enter assistant history on a rebuild.
 
 ### apply_patch / patch on GPT models
 
@@ -220,6 +232,7 @@ Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCod
 | `CURSOR_PROVIDER_TOOL_NICE` | 2.x, Linux / macOS: nice increment for tool-call shells (default 10, at most 19, `0` off), so a busy test suite can't starve the OpenCode server; on Linux they also get OOM score 1000 |
 | `CURSOR_PROVIDER_CACHE_TTL_MS` | Snapshot retention ms (default `86400000`). Same value in every process that shares the cache |
 | `CURSOR_AGENT_TRANSCRIPTS_FOLDER` | Existing directory advertised as past-chat transcripts; frozen per conversation |
+| `CURSOR_USAGE_UI` | OpenCode 2.x: `0` hides Cursor usage in the TUI and desktop app, `1` (default) shows it. `/cursor-usage` flips it ([guide](docs/opencode-2.md#usage-limits)) |
 | `CURSOR_OPENCODE2_DEV_ENTRY` | Absolute built entry for local 2.x (`aisdk:file://…`); set before `opencode2 service start` |
 | `CURSOR_OPENCODE2_USE_LOCAL_DIST` | Local 2.x build publishes its `dist/index.js` unless `0`; `DEV_ENTRY` wins |
 | `CURSOR_OPENCODE2_NATIVE_COMPACTION` | `1` / `true` keeps Cursor sessions on Cursor when the 2.x compaction agent uses another provider |
@@ -268,7 +281,7 @@ Module ownership and invariants live in [AGENTS.md](AGENTS.md). Cache / token / 
 | `./plugin/opencode2` / `./server` | OpenCode 2.x plugin. An npm install loads `./server`, which also re-exports classic for the 1.18 loader |
 | `./tui` | OpenCode 2.x TUI plugin: Cursor usage in the sidebar and prompt footer |
 | `./rpc` | `cursorUsageRpc` definition for `client.rpc(...)` callers |
-| `./gui-experimental` | OpenCode 2.x desktop app plugin (experimental host API): Cursor usage as a composer pill |
+| `./gui-experimental` | OpenCode 2.6+ desktop app plugin (experimental host API, `plugin.toml`): Cursor usage as a composer pill |
 | `./errors`, `./models`, `./pricing`, `./auth`, `./image-save` | Subpath APIs |
 
 ## Troubleshooting
@@ -292,7 +305,7 @@ Trust model and reporting: [SECURITY.md](SECURITY.md). Disclaimer: [DISCLAIMER.m
 - Title / compaction helper turns (`allowTools=false`) do not continue that way
 - Auto stays unpriced when billing can vary by route; priced catalog rows use Cursor's published rates (including Fast and long-context)
 - Conversation bindings survive restarts via private snapshots, saved at each turn end and once a Run has waited a second on host tools (a `question`, a permission prompt, a long shell); a failed save invalidates the prior snapshot for that session
-- Direct PDF / audio / video attachments are unsupported; tool-result images use Cursor's image fields within a 20 MiB continuation budget
+- Direct PDFs and videos require [native media on OpenCode 2.x](docs/opencode-2.md#original-images-pdfs-and-videos). Standalone audio is unsupported. Tool-result images share a 20 MiB continuation budget.
 - **A safety-filter model switch stops the turn** — Cursor's safety filter can answer with another model (Claude Opus 4.8 for Opus 5.5) and marks the step it stores (a `fallback` block). The provider stops the turn at the first marked step, ends it with a message naming both models, what already ran and the two choices, and moves the session to a fresh conversation from the checkpoint before that step. Rephrase to try the requested model again, or reply exactly `continue with opus 4.8` to resend the request and accept the other model for that turn. `CURSOR_ALLOW_MODEL_FALLBACK=1` turns the stop off. Limits:
   - Cursor stores a step only after its tool results, so the first switched step's tool calls have already run; the message lists them and the next request is told.
   - The switched step's text stays visible above the message, though it is not kept.

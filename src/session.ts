@@ -5,6 +5,7 @@ import { releaseUnstartedTerminal } from "./terminal-runner.js"
 import { CursorProtocolError, type CursorProviderError } from "./errors.js"
 import { StreamWriteDrainError, writeStreamMessage } from "./stream-write.js"
 import { RUNNING_TOOL_CAP_MS, sessionActivity, type SessionActivitySource } from "./activity.js"
+import { rememberLostRunCalls } from "./lost-run-calls.js"
 import { processShared } from "./process-shared.js"
 import { ASK_QUESTION_RESULT_FIELD } from "./protocol/ask-question.js"
 import { CREATE_PLAN_RESULT_FIELD } from "./protocol/create-plan.js"
@@ -214,6 +215,21 @@ export type SessionCloseReason =
   | "turn-ended"
   | "initial-write-failed"
 
+/**
+ * Reasons that lose a Run while the host still runs its calls. In the others
+ * the turn ended or never opened, the host stopped it, a newer Run took over
+ * after settling it, or this process is going away with its tools.
+ */
+const LOST_RUN_REASONS: ReadonlySet<SessionCloseReason> = new Set([
+  "hard-cap-expired",
+  "remote-clean-close",
+  "remote-error",
+  "result-write-failed",
+  "ambiguous-partial-write",
+  "heartbeat-write-failed",
+  "reply-write-failed",
+])
+
 export type ContinuationClaim = {
   session: CursorSession
   execId: number
@@ -245,6 +261,8 @@ export type CursorSession = {
    * (Cursor resets them per stream) can't cross-deliver results.
    */
   sessionId: string
+  /** Bound to the user action, whose id survives resume Runs. */
+  videoTurn?: { messageId: string; hashes: readonly string[] }
   /**
    * Cursor conversation_id for this Run — used to store/echo
    * conversation_checkpoint_update (CLI parity).
@@ -273,7 +291,7 @@ export type CursorSession = {
   announcedCallIds?: Set<string>
   /** History images `resumeCheckpoint` holds: the Run's own and those sent before it arrived. */
   resumeCheckpointImages?: string[]
-  /** An answered step's result was delivered; the next pump plays what Cursor queued meanwhile. */
+  /** Cursor has the reply (input copy or completed plan operation). The next pump drains its queued frames. */
   answeredContinuation?: boolean
   /**
    * This Run sent a user message or tool result after its last checkpoint:
@@ -294,8 +312,8 @@ export type CursorSession = {
   injections?: RunInjection[]
   /** A delivered plan result refused execution; terminate this Run without continuing. */
   planReviewDeclined?: boolean
-  /** The host completed the CreatePlan write during this turn. */
-  planSaved?: boolean
+  /** Delivered CreatePlan write outcome, separate from approval to implement. */
+  planWrite?: { saved: true } | { saved: false; reason?: string }
   /** Execs delivered by the host, promoted only on a terminal finish. */
   deliveredExecIds?: Set<number>
   /** Fingerprints of host notes already handled beside this Run's tool results. */
@@ -363,6 +381,12 @@ export type CursorSession = {
     createPlanInTurn?: boolean
     switchModeInTurn?: boolean
   }
+  /**
+   * Non-mutating `session.generate` Run (OpenCode 2 `warming` / `/btw`):
+   * may read from the sticky conversation's checkpoint and blobs for prompt-cache
+   * continuity, but must never overwrite its stored checkpoint or blob store.
+   */
+  readOnlyConversation?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
   /** OpenCode session whose Stop cancels this Run, also for a helper isolated from it. */
@@ -572,15 +596,14 @@ type SettledToolTurn = {
 
 export type LostRun = {
   sessionId: string
-  conversationId: string
   replaySafety?: ReplaySafetyState
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
   heldFrames: Frame[]
   /** Fork: the exec ids the host still owed a result for when the Run closed. */
   owedExecIds: ReadonlySet<number>
-  /** Fork: those and the interactions (a question, a plan) it still waited on: Cursor has none of their results. */
-  undeliveredExecIds: ReadonlySet<number>
+  /** Fork: where Cursor's own files are, to tell a queued spill write from a host write. */
+  requestContext: Record<string, unknown>
   /**
    * What the Run received that nothing read before it closed, in order after `heldFrames`: the held reader's read
    * still in flight, then the frames the stream still buffered. Cursor's end-of-stream verdict is often among them.
@@ -1119,11 +1142,9 @@ export class SessionManager {
   }
 
   /**
-   * Cursor can finish its turn and close the Run cleanly while the host still
-   * runs steps whose replies Cursor already has (copies of input images, which
-   * Cursor never waits for). Its last frames are queued for the next pump, so
-   * keep the Run: the step's result then plays them instead of rebuilding a Run
-   * from host history, which would send the images again.
+   * Cursor can close the Run cleanly while the host finishes an input copy
+   * or clears a plan receipt after replying. Keep its final frames for the
+   * next pump so the host need not rebuild the Run and repeat the work.
    */
   private holdsOnlyAnsweredWork(session: CursorSession): boolean {
     if (session.hostInterrupted) return false
@@ -1217,12 +1238,11 @@ export class SessionManager {
       this.lostRuns.delete(session.sessionId)
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
-        conversationId: session.conversationId,
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
         owedExecIds: new Set([...session.pending].flatMap(([id, pending]) => isOwedCursorExec(pending) ? [id] : [])),
-        undeliveredExecIds: new Set([...session.pending].flatMap(([id, pending]) => pending.bridged || pending.answered ? [] : [id])),
+        requestContext: session.requestContext,
         unread: { read: session.queuedFrame, buffered: session.stream.takeBufferedFrames?.() ?? [] },
         ...(reason === "ambiguous-partial-write" ? { ambiguousDelivery: true as const } : {}),
         verdictAt: Date.now(),
@@ -1234,6 +1254,12 @@ export class SessionManager {
         if (oldest === undefined) break
         this.lostRuns.delete(oldest)
       }
+    }
+    if (session.openCodeSessionId && !session.readOnlyConversation && LOST_RUN_REASONS.has(reason)) {
+      // Calls Cursor still waited for. The host runs them on, so their results miss every checkpoint.
+      const owed = [...session.pending].filter(([, pending]) => !pending.bridged && !pending.answered && !pending.aborted)
+      rememberLostRunCalls(session.openCodeSessionId, session.conversationId,
+        owed.map(([id]) => this.key(session.sessionId, id)))
     }
     for (const [id, pending] of session.pending) {
       const directory = pending.resultMetadata?.managed_job_directory

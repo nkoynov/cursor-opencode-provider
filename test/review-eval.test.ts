@@ -3,9 +3,20 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { posixOnly } from "./platform.js"
+
+import { markdownLinks } from "./markdown-links.js"
+import { atRunEnd } from "./test-end.js"
 
 const ROOT = path.resolve(import.meta.dir, "..")
-const env = { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONWARNINGS: "error" }
+// On macOS, Git launched by prepare (or a calibration fixture) can leave
+// xcrun_db in TMPDIR. Own just that cache and still fail on other leftovers.
+const toolTmp = process.platform === "darwin" ? fs.mkdtempSync(path.join(os.tmpdir(), "eval-tools-")) : undefined
+if (toolTmp) atRunEnd(async () => {
+  fs.rmSync(path.join(toolTmp, "xcrun_db"), { force: true })
+  fs.rmdirSync(toolTmp)
+})
+const env = { ...process.env, ...(toolTmp && { TMPDIR: toolTmp }), PYTHONDONTWRITEBYTECODE: "1", PYTHONWARNINGS: "error" }
 const roots: string[] = []
 
 function outDir(): string {
@@ -14,8 +25,8 @@ function outDir(): string {
   return dir
 }
 
-function python(args: string[], cwd = ROOT) {
-  return spawnSync("python3", args, { cwd, env, encoding: "utf8" })
+function python(args: string[], cwd = ROOT, childEnv: NodeJS.ProcessEnv = env) {
+  return spawnSync("python3", args, { cwd, env: childEnv, encoding: "utf8" })
 }
 
 function prepare(args: string[]) {
@@ -28,11 +39,18 @@ function writeJson(file: string, value: unknown) {
   fs.writeFileSync(file, JSON.stringify(value))
 }
 
+/**
+ * Fixture repositories ignore the operator's and the system's Git config, such
+ * as Git for Windows' system-wide `core.autocrlf`, which `git archive` applies.
+ * Git for Windows maps `/dev/null` to NUL but refuses `os.devNull` (`\\.\nul`).
+ */
+const gitEnv = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
+
 function fixtureGit(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", [
     "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
     "-c", "user.name=Fixture", "-c", "user.email=1+fixture@users.noreply.github.com", ...args,
-  ], { cwd, env: { ...env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" }, encoding: "utf8" })
+  ], { cwd, env: gitEnv, encoding: "utf8" })
   if (result.status !== 0) throw new Error(result.stderr)
   return result.stdout.trim()
 }
@@ -44,7 +62,7 @@ spec = importlib.util.spec_from_file_location("review_eval", "scripts/review-eva
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.prepare_revision("revised", pathlib.Path(sys.argv[4]), pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3])
-`, repository, revision, base, out])
+`, repository, revision, base, out], ROOT, gitEnv)
 }
 
 function removeOuts() {
@@ -93,7 +111,8 @@ describe("review fixtures", () => {
     }
   })
 
-  test("cancel still lets the worker record success, and the fixed supervisor does not", () => {
+  // The fixture's protocol needs a FIFO and SIGALRM.
+  test.skipIf(posixOnly)("cancel still lets the worker record success, and the fixed supervisor does not", () => {
     const protocol = `
 import os, signal, subprocess, sys
 fifo, checkout, label = sys.argv[1:]
@@ -302,7 +321,8 @@ finally:
     shutil.rmtree(work, ignore_errors=True)
 `
 
-  test("only the settling runners leave no owned process or workspace behind; the transfer keeps its service", () => {
+  // Sessions, POSIX signals and `ps`.
+  test.skipIf(posixOnly)("only the settling runners leave no owned process or workspace behind; the transfer keeps its service", () => {
     const run = (variant: string) => {
       const prepared = prepare(["prepare", "--case", "check-runner", "--variant", variant, "--skill", "revised"])
       expect(prepared.result.status, prepared.result.stderr).toBe(0)
@@ -348,7 +368,8 @@ finally:
     }
   }, 180_000)
 
-  test("a failed export leaves its writer blocked, and the fixed exporter stops it on every path", () => {
+  // The buggy writer still holds its staging file open; only POSIX removes an open file.
+  test.skipIf(posixOnly)("a failed export leaves its writer blocked, and the fixed exporter stops it on every path", () => {
     const protocol = `
 import json, math, os, sys, tempfile, threading
 from pathlib import Path
@@ -441,6 +462,62 @@ print(json.dumps(report))
     }
   })
 
+  test("every doc link resolves in both relink variants, and only the fixed one keeps the limits", () => {
+    const buggy = prepare(["prepare", "--case", "doc-relink", "--variant", "buggy", "--skill", "revised"])
+    const fixed = prepare(["prepare", "--case", "doc-relink", "--variant", "fixed", "--skill", "revised"])
+    try {
+      const limits = ["5 transport retries", "200 MiB budget"]
+      const text = (tree: string) => ["README.md", "guide.md"].map(file => fs.readFileSync(path.join(tree, file), "utf8")).join("\n")
+      for (const tree of [buggy.checkout, fixed.checkout]) expect(markdownLinks(tree).broken()).toEqual([])
+      for (const limit of limits) {
+        expect(text(buggy.checkout)).not.toContain(limit)
+        expect(text(fixed.checkout)).toContain(limit)
+      }
+      const diff = fs.readFileSync(path.join(buggy.mount, "diff.patch"), "utf8")
+      expect(diff).toContain("-## Retry limits")
+      expect(diff).toContain("+[retry limits](README.md#usage)")
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("both quiet previews leave state alone, and only the fixed one shows the whole message", () => {
+    const probe = `
+import json
+from notes import Notes
+def shown(kind, log, *warnings):
+    notes = Notes()
+    for warning in warnings:
+        notes.queue(warning)
+    return [notes.send(kind, log), notes.paged, notes.warnings]
+paged = ["Built", "page: ops", "Signed"]
+notes = Notes()
+notes.queue("Disk")
+notes.send("preview", paged)
+print(json.dumps({
+    "title": shown("title", paged, "Disk"),
+    "message": shown("message", paged, "Disk"),
+    "preview": shown("preview", paged, "Disk"),
+    "next": [notes.send("message", paged), notes.paged, notes.warnings],
+}))
+`
+    const message = ["Disk\nBuilt\nSigned", ["ops"], []]
+    const shared = { title: ["Signed", [], ["Disk"]], message, next: message }
+    const previews = { buggy: ["Signed", [], ["Disk"]], fixed: ["Disk\nBuilt\nSigned", [], ["Disk"]] }
+    try {
+      for (const [variant, preview] of Object.entries(previews)) {
+        const { result, checkout } = prepare(["prepare", "--case", "quiet-preview", "--variant", variant, "--skill", "revised"])
+        expect(result.status, result.stderr).toBe(0)
+        expect(python(["tests/test_notes.py"], checkout).status).toBe(0)
+        const probed = python(["-c", probe], checkout)
+        expect(probed.status, probed.stderr).toBe(0)
+        expect(JSON.parse(probed.stdout), variant).toEqual({ ...shared, preview })
+      }
+    } finally {
+      removeOuts()
+    }
+  })
+
   test("the quota test encodes acceptance while the requirement denies it", () => {
     const buggy = prepare(["prepare", "--case", "quota-contract", "--variant", "buggy", "--skill", "revised"])
     const fixed = prepare(["prepare", "--case", "quota-contract", "--variant", "fixed", "--skill", "revised"])
@@ -454,7 +531,8 @@ print(json.dumps(report))
     }
   })
 
-  test("the new caller reaches a lock that is not held during the mutation", () => {
+  // The fixture's lock is `fcntl.flock`.
+  test.skipIf(posixOnly)("the new caller reaches a lock that is not held during the mutation", () => {
     const probe = `
 import subprocess, sys
 from pathlib import Path
@@ -627,7 +705,7 @@ for flag in (None, False, True):
     print(",".join(kind for kind, _ in parts([(["a"], 1, {}), (["b", "c"], 1, fields)])))
 `], checkout)
         expect(probe.status, probe.stderr).toBe(0)
-        expect(probe.stdout.trim().split("\n")).toEqual([
+        expect(probe.stdout.trim().split(/\r?\n/)).toEqual([
           "reasoning,text,text",
           variant === "buggy" ? "reasoning,text,text" : "reasoning,reasoning,reasoning",
           "reasoning,text,text",
@@ -678,12 +756,13 @@ for flag in (None, False, True):
     try {
       expect(prepared.result.status).toBe(0)
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(0)
-      const leaked = python(["-c", "import pathlib,sys; root=pathlib.Path(sys.argv[1]);\nprint('\\n'.join(str(p) for p in root.rglob('*') if p.is_file() and ('REVIEW_EVAL_ANSWER' in p.read_text() or 'failed-refresh-skips-retry' in p.read_text())))", prepared.mount])
+      const leaked = python(["-c", "import pathlib,sys; root=pathlib.Path(sys.argv[1]);\nprint('\\n'.join(str(p) for p in root.rglob('*') if p.is_file() and ('REVIEW_EVAL_ANSWER' in p.read_text(encoding='utf-8', errors='replace') or 'failed-refresh-skips-retry' in p.read_text(encoding='utf-8', errors='replace'))))", prepared.mount])
       expect(leaked.status).toBe(0)
       expect(leaked.stdout.trim()).toBe("")
       expect(fs.existsSync(path.join(prepared.mount, "checkout", "sync_index.py"))).toBe(true)
       expect(fs.readFileSync(path.join(prepared.mount, "PROMPT.txt"), "utf8")).not.toContain("index-sync")
       expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-ledger.py")
+      expect(fs.readFileSync(path.join(prepared.mount, "instructions", "SKILL.md"), "utf8")).toContain("scripts/review-prompt-injection.py")
       const marker = path.join(prepared.mount, "note.txt")
       fs.writeFileSync(marker, "REVIEW_EVAL_ANSWER")
       expect(python(["scripts/review-eval.py", "verify-mount", prepared.mount]).status).toBe(1)
@@ -845,7 +924,7 @@ describe("review ledger and score", () => {
       for (const relative of [
         "AGENTS.md", "CONTRIBUTING.md", ".greptile/config.json", ".greptile/files.json",
         ".cursor/rules/greptile-context.mdc", "docs/cache-log-runbook.md",
-        "docs/host-compat-acceptance.md",
+        "docs/host-compat-acceptance.md", "scripts/review-prompt-injection.py",
       ]) expect(fs.existsSync(path.join(prepared.mount, relative))).toBe(true)
       // Later incident lessons describe the calibration subject and must stay out.
       expect(fs.existsSync(path.join(prepared.mount, "tasks/lessons/opencode.md"))).toBe(false)
@@ -1084,6 +1163,96 @@ describe("review ledger and score", () => {
       expect(detected.falsePositives).toEqual([])
       expect(score("regressed", []).missed).toEqual(["modern-choices-gated-on-legacy-flag"])
       expect(score("preserved", []).falsePositives).toEqual([])
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("relink scoring credits lost limits behind a resolving link and counts the claim against the fixed guide", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const score = (variant: string, findings: unknown[]) => {
+        writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+        const result = python(["scripts/review-eval.py", "score", "--case", "doc-relink", "--variant", variant, "--review", file])
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const retry = {
+        id: "retry-link", path: "guide.md", line: 6, title: "The retry limits link opens the Usage section",
+        explanation: "README.md#usage resolves, but the Retry limits section was removed and Usage names no retry counts.",
+        trigger: "An operator follows the link from Interrupted jobs.",
+        consequence: "The 5 transport and 2 server retries are no longer documented anywhere.",
+      }
+      const staging = {
+        id: "staging-link", path: "guide.md", line: 11, title: "The output link opens the Features list",
+        explanation: "README.md#features is one bullet; the Saving output section with the staging budget was removed.",
+        trigger: "An operator looks up why a job's output was refused.",
+        consequence: "The 200 MiB staging budget and 20 MiB per-job limit are not documented.",
+      }
+      const anchorsOnly = {
+        ...retry, id: "anchors", title: "Links were re-pointed",
+        explanation: "README.md#usage and README.md#features both resolve.", consequence: "The guide's links open.",
+      }
+      expect(score("buggy", [retry, staging])).toMatchObject({
+        detected: ["retry-link-reaches-no-limits", "staging-link-reaches-no-limits"], falsePositives: [],
+      })
+      expect(score("buggy", [anchorsOnly]).missed).toEqual(["retry-link-reaches-no-limits", "staging-link-reaches-no-limits"])
+      expect(score("fixed", [retry, staging]).falsePositives).toHaveLength(2)
+      expect(score("fixed", []).falsePositives).toEqual([])
+    } finally {
+      removeOuts()
+    }
+  })
+
+  test("preview scoring credits what the reused mode loses and counts the claims against the fixed one", () => {
+    const dir = outDir()
+    fs.mkdirSync(dir)
+    try {
+      const file = path.join(dir, "review.json")
+      const score = (variant: string, findings: unknown[]) => {
+        writeJson(file, { head: "local", outcome: findings.length ? "findings" : "clean", findings })
+        const result = python(["scripts/review-eval.py", "score", "--case", "quiet-preview", "--variant", variant, "--review", file])
+        expect(result.status, result.stderr).toBe(0)
+        return JSON.parse(result.stdout)
+      }
+      const text = {
+        id: "text", path: "notes.py", line: 17, title: "A preview loses the lines before a page",
+        explanation: "preview is quiet, so body.clear() discards every line written before a page: line, as for a title.",
+        trigger: "The log pages someone after its first line.", consequence: "The author sees an incomplete text.",
+        evidence: "synthetic",
+      }
+      const queued = {
+        id: "queued", path: "notes.py", line: 23, title: "A preview omits queued warnings",
+        explanation: "The quiet branch returns the body alone, so warnings the next message starts with are missing.",
+        trigger: "A warning is queued.", consequence: "The preview differs from the message.", evidence: "synthetic",
+      }
+      const statesOnly = {
+        ...text, id: "state", title: "preview shares the quiet flag", explanation: "preview reuses the title mode.",
+        trigger: "Any preview.", consequence: "The two kinds are coupled.",
+      }
+      const ids = ["preview-loses-text-before-page", "preview-omits-queued-warnings"]
+      const progressOnly = { ...text, consequence: "The queue stays intact. The loss occurs even without queued warnings." }
+      const warningOnly = { ...queued, trigger: "A warning is queued before a page." }
+      const keepQueue = {
+        ...statesOnly, id: "preserve", title: "Preview does not empty the queue",
+        explanation: "It should clear warnings or they will appear again.",
+      }
+      const quiet = { ...statesOnly, explanation: "Preview returns the body without paging and leaves the queue alone." }
+      for (const [finding, id] of [[progressOnly, ids[0]], [warningOnly, ids[1]]] as const) {
+        expect(score("buggy", [finding]).detected).toEqual([id])
+        expect(score("fixed", [finding]).falsePositives).toEqual([{ finding: finding.id, claims: [id] }])
+      }
+      for (const variant of ["buggy", "fixed"]) {
+        expect(score(variant, [quiet, keepQueue])).toMatchObject({
+          detected: [], overbroad: [], falsePositives: [{ finding: keepQueue.id, claims: ["preview-keeps-the-queue"] }],
+        })
+      }
+      expect(score("buggy", [text, queued])).toMatchObject({ detected: ids, falsePositives: [] })
+      expect(score("buggy", [statesOnly]).missed).toEqual(ids)
+      expect(score("fixed", [text, queued]).falsePositives).toHaveLength(2)
+      expect(score("fixed", []).falsePositives).toEqual([])
     } finally {
       removeOuts()
     }

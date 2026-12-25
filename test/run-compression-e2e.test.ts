@@ -24,6 +24,7 @@ import {
   resetRunCompressionForTests,
   routeHttp2ConnectionsForTests,
 } from "../src/transport/connect.js"
+import { hostReader } from "./host-reader.js"
 
 const ORIGIN = "https://agentn.gzip-refusal-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -125,7 +126,7 @@ async function turn(text: string, sessionKey: string): Promise<LanguageModelV3St
     headers: { "x-opencode-session-id": sessionKey },
   } as LanguageModelV3CallOptions)
   const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
+  const reader = hostReader(stream)
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break

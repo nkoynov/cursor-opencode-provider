@@ -8,6 +8,7 @@ import {
   CURSOR_COMPACTION_OPTION,
   CURSOR_DROPPED_VARIANT_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_INTERRUPTED_CALLS_OPTION,
   CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_PROVIDER_ID,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
@@ -24,7 +25,7 @@ import {
 } from "./auth-renewal.js"
 import { CursorAuthError } from "./errors.js"
 import { errorMessage, trace } from "./debug.js"
-import { normalizeClassicInterruptedResults, replayClassicCursorRows } from "./classic-tool-results.js"
+import { classicInterruptedCalls, normalizeClassicInterruptedResults, replayClassicCursorRows } from "./classic-tool-results.js"
 import { readCache, discoverModels, isCacheFresh } from "./models.js"
 import { modelsToConfig } from "./model-config.js"
 import { loadClassicTools } from "./classic-tools.js"
@@ -47,6 +48,7 @@ import { dispatchHostEventBridge } from "./host-event-bridge.js"
 import { noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { createPromptHostAgentModeSwitch, setHostAgentModeSwitch } from "./host-agent-mode.js"
 import { isHostPlanFileResolved, resolveHostPlanFile } from "./host-plan-file.js"
+import { SYSTEM_REMINDER_OPEN } from "./protocol/host-tail-note.js"
 import { loadSessionForPermissions, permissionsFromSession, sessionRulesDenyEdits } from "./protocol/session-edits.js"
 import { forgetShellCompletions, restoreClassicShellWatches, setShellCompletionIdleDeliver } from "./shell-completion.js"
 
@@ -116,8 +118,8 @@ function isModelAnswer({ info, parts }: ClassicMessage): boolean {
 }
 
 /** The user messages after the latest answer or finished summary, with the text 1.19.6 gives the model. */
-function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string; attempted: boolean }> {
-  const pending: Array<{ text: string; attempted: boolean }> = []
+function pendingUserMessages(messages: readonly unknown[]) {
+  const pending: Array<{ text: string; attempted: boolean; parts?: string[] }> = []
   const attempted = new Set<unknown>()
   for (const message of [...messages].reverse() as Array<ClassicMessage | undefined>) {
     const info = message?.info
@@ -129,9 +131,17 @@ function pendingUserMessages(messages: readonly unknown[]): Array<{ text: string
       if (isModelAnswer(message!)) break
       attempted.add(info.parentID)
     } else if (info?.role === "user" && Array.isArray(message!.parts)) {
-      const text = message!.parts.flatMap((part) =>
-        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text ? [part.text as string] : []).join("\n")
-      if (text) pending.unshift({ text, attempted: attempted.has(info.id) })
+      const texts = message!.parts.filter((part) =>
+        part?.type === "text" && !part.ignored && typeof part.text === "string" && part.text)
+      // 1.19.6 `session/reminders.ts` stores its reminder on the latest user message. On one with
+      // no other text (an image) that is no request. Its build switch can go on after the closing tag.
+      if (texts.every((part) => part.synthetic && part.text.startsWith(SYSTEM_REMINDER_OPEN))) continue
+      const parts = texts.map((part) => part.text as string)
+      const asked = attempted.has(info.id)
+      pending.unshift({
+        text: parts.join("\n"), attempted: asked,
+        ...(asked && parts.length > 1 ? { parts } : {}),
+      })
     }
   }
   return pending
@@ -307,11 +317,16 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
 
   /** Who wrote the last answer of each session's current prompt; its `chat.params` follows. */
   const promptAnswers = new Map<string, "cursor" | "other">()
+  /** The Cursor calls OpenCode stopped in each session's current prompt, read before the prompt hides it. */
+  const promptInterruptedCalls = new Map<string, string[]>()
   const recordPromptAnswer = (messages: readonly unknown[]): void => {
     const entries = messages as ClassicMessage[]
     const sessionID = entries.at(-1)?.info?.sessionID
     if (typeof sessionID !== "string") return
     promptAnswers.delete(sessionID)
+    promptInterruptedCalls.delete(sessionID)
+    const interrupted = classicInterruptedCalls(messages)
+    if (interrupted.length > 0) promptInterruptedCalls.set(sessionID, interrupted)
     for (const entry of [...entries].reverse()) {
       if (entry.info?.role !== "assistant" || !isModelAnswer(entry)) continue
       promptAnswers.set(sessionID, entry.info.providerID === CURSOR_PROVIDER_ID ? "cursor" : "other")
@@ -545,6 +560,7 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
           forgetShellCompletions(event.properties.info.id)
           summaryProviders.delete(event.properties.info.id)
           promptAnswers.delete(event.properties.info.id)
+          promptInterruptedCalls.delete(event.properties.info.id)
           sessionActivity.removeSession(event.properties.info.id)
           break
         case "session.compacted":
@@ -630,6 +646,9 @@ export async function CursorPlugin(input: PluginInput): Promise<Hooks> {
       const latestAnswer = promptAnswers.get(hookInput.sessionID)
       if (latestAnswer === undefined || hookInput.agent === "compaction") delete output.options[CURSOR_LATEST_ANSWER_OPTION]
       else output.options[CURSOR_LATEST_ANSWER_OPTION] = latestAnswer
+      const interrupted = promptInterruptedCalls.get(hookInput.sessionID)
+      if (interrupted === undefined || hookInput.agent === "compaction") delete output.options[CURSOR_INTERRUPTED_CALLS_OPTION]
+      else output.options[CURSOR_INTERRUPTED_CALLS_OPTION] = interrupted
       const dropped = droppedVariant(hookInput)
       if (dropped === undefined) delete output.options[CURSOR_DROPPED_VARIANT_OPTION]
       else output.options[CURSOR_DROPPED_VARIANT_OPTION] = dropped
