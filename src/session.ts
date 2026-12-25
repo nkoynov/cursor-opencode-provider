@@ -387,6 +387,8 @@ export type CursorSession = {
    * continuity, but must never overwrite its stored checkpoint or blob store.
    */
   readOnlyConversation?: boolean
+  /** Fork: a title, summary or other helper request beside the session's turns. A Run that replaces it is one too. */
+  sideRun?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
   /** OpenCode session whose Stop cancels this Run, also for a helper isolated from it. */
@@ -596,6 +598,8 @@ type SettledToolTurn = {
 
 export type LostRun = {
   sessionId: string
+  /** Fork: see `CursorSession.sideRun`. */
+  sideRun?: boolean
   replaySafety?: ReplaySafetyState
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
@@ -1238,6 +1242,7 @@ export class SessionManager {
       this.lostRuns.delete(session.sessionId)
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
+        ...(session.sideRun ? { sideRun: true } : {}),
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],

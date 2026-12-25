@@ -272,6 +272,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Fork: a zero-tool Run (title, plugin `generate`) opens its user turn with that
   prompt as the task and the host message as `<input>`; as a rule alone it
   loses to Cursor's agent prompt.
+- Fork: such a Run and a helper with fewer tools than the held Run are side
+  Runs (`CursorSession.sideRun`). Every Run that replaces one keeps a
+  conversation of its own and never binds, saves or clears the session's.
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved

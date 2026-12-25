@@ -2961,7 +2961,10 @@ async function doStreamImpl(
         forgetLostRunVerdict(run)
       }
       keepLostRunNotes()
-      session = await openSession({ recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) } })
+      session = await openSession({
+        recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) },
+        ...(lostRuns.length > 0 && lostRuns.every((run) => run.sideRun) ? { isolate: true } : {}),
+      })
       // The seed holds OpenCode's copy of any promoted steer. A host retry finds the lost Run again, but no record of it.
       for (const run of new Set(trailingToolResults.map((result) => result.sessionId))) handOverEarlySteers(sessionKey, run, undefined)
       for (const { replaySafety } of lostRuns) {
@@ -3116,7 +3119,7 @@ async function doStreamImpl(
                   `refused=${answers.refusal ?? 0} spillWrites=${answers["spill-write"] ?? 0} results=${completed.size} pending=${failed.pending.size}`)
                 return reason === "completed-tool-results"
               },
-              recover: (recovery) => openSession({ recovery }),
+              recover: (recovery) => openSession({ recovery, ...(activeSession.sideRun ? { isolate: true } : {}) }),
               onSession: (next) => { activeSession = next },
               ...(steeredPrompt ? { steer: true } : {}),
               renewRejectedCredential: credential.renewRejected,
@@ -4191,7 +4194,7 @@ async function startSession(
   let resumeRecovery = recovery?.kind === "resume" ? recovery : undefined
   let resuming = !!resumeRecovery
   const lifecycle = !toolState.allowTools && !isCompaction && !sessionGenerate
-    && (!recovery || unfinishedPriorRun)
+    && (!recovery || unfinishedPriorRun || isolateHelper)
   // Isolated helpers and non-mutating `session.generate` Runs must not own the
   // parent's openCodeSessionId or mutate its sticky conversation: registerSession
   // would otherwise supersede a held Run and turn provenance would advance past
@@ -4298,10 +4301,10 @@ async function startSession(
   const useUnsentWaiting = !!unsentWaiting && hasLiveUserMessage && !summaryAnsweredInPrompt
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
-    && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+    && !isCompaction && !sessionGenerate && !lifecycle && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
   // Fork: also when a user message follows the lost Run's results. The record stays until the turn ends.
-  const interruptedTurnRequest = continueInterruptedTurn
-    || (unfinishedPriorRun && !isCompaction && !ephemeralRun && !useUnsentWaiting)
+  const interruptedTurnRequest = !ephemeralRun
+    && (continueInterruptedTurn || (unfinishedPriorRun && !isCompaction && !useUnsentWaiting))
     ? missingCompactionTurnRequest(sessionKey, prompt)
     : undefined
   if (sessionKey && !ephemeralRun && !isCompaction) {
@@ -4509,7 +4512,7 @@ async function startSession(
     } else {
       trace(`lost request: kept out of a Run whose prompt does not hold it sessionKey=${sessionKey}`)
     }
-  } else if (sessionKey && !isCompaction && !sessionGenerate && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
+  } else if (sessionKey && !isCompaction && !ephemeralRun && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
     dropLostRequest(sessionKey)
   }
   if (lifecycle) userText = textOnlyTurnText(baseSystemPrompt, userText)
@@ -4952,6 +4955,7 @@ async function startSession(
     openCodeSessionId: ephemeralRun || isCompaction ? undefined : sessionKey,
     stoppedWithSessionId: lifecycle || sessionGenerate ? undefined : sessionKey,
     ...(sessionGenerate ? { readOnlyConversation: true } : {}),
+    ...(lifecycle || isolateHelper ? { sideRun: true } : {}),
     checkpointRebaseEligible: (!ephemeralRun || warmGenerate) && !resuming && !recovery && !!conversationState,
     hostAgent: isCompaction && sessionKey ? promptIdentityBySession.get(sessionKey)?.hostAgent : hostAgent,
     ...(sessionEditsDenied ? { sessionEditsDenied: true } : {}),
