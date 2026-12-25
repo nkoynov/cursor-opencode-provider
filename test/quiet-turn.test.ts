@@ -103,6 +103,7 @@ describe("the finish of a turn without a reply", () => {
   const thinking = update({ thinking_delta: { text: "Nothing to report.", thinking_style: 1 } })
   const ended = (input_tokens: number) => update({ turn_ended: { input_tokens, output_tokens: 10 } })
   let seq = 0
+  let shown: Record<"text-delta" | "reasoning-delta", string>
 
   async function finish(frames: Frame[], init: Partial<CursorSession> = {}, steer?: { delivered: boolean; checkpointed: boolean }) {
     const queue = [...frames]
@@ -136,18 +137,33 @@ describe("the finish of a turn without a reply", () => {
     } as unknown as CursorSession
     sessionManager.registerSession(session)
     if (steer) recordEarlySteer({ sessionID: `ses-quiet-${seq}`, inboxID: "msg_1", text: "what broke?", injectionId: "inj_1", run: session.sessionId, answered: false, ...steer })
-    const parts: Array<{ type: string; finishReason?: { unified: string } }> = []
+    const parts: Array<{ type: string; delta?: string; finishReason?: { unified: string } }> = []
     const controller = {
       enqueue: (part: never) => { parts.push(part) },
       error(error: Error) { throw error },
     } as unknown as ReadableStreamDefaultController<never>
     await pump(session, controller, { textId: "text", reasoningId: "reasoning" })
     forgetEarlySteers(`ses-quiet-${seq}`)
+    const joined = (type: string) => parts.flatMap((part) => part.type === type ? [part.delta] : []).join("")
+    shown = { "text-delta": joined("text-delta"), "reasoning-delta": joined("reasoning-delta") }
     return parts.at(-1)?.finishReason?.unified
   }
 
   it("ends quietly once Cursor has asked again", async () => {
     expect(await finish([thinking, context(1000), ended(1990)])).toBe("tool-calls")
+  })
+
+  it("keeps the thinking of both requests in reasoning when neither brought a reply", async () => {
+    const done = (narration?: boolean) => update({ thinking_completed: { thinking_duration_ms: 1200, narration } })
+    const again = update({ thinking_delta: { text: "Still nothing.", thinking_style: 1 } })
+    const twice = (narration?: boolean) => [thinking, done(), context(1000), again, done(narration), context(1000), ended(1990)]
+    expect(await finish(twice())).toBe("tool-calls")
+    expect(shown).toEqual({ "text-delta": "", "reasoning-delta": "Nothing to report.Still nothing." })
+    // A note Cursor marks, and one in a turn that needs a reply, stay visible.
+    expect(await finish(twice(true))).toBe("stop")
+    expect(shown["text-delta"]).toBe("Still nothing.")
+    expect(await finish(twice(), { mayEndQuietly: false })).toBe("stop")
+    expect(shown["text-delta"]).toBe("Still nothing.")
   })
 
   it("stays a normal stop when Cursor did not ask again", async () => {

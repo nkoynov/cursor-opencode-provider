@@ -9381,7 +9381,8 @@ export async function pump(
       thinking.boundary()
     } else if (iu?.partial_tool_call || iu?.tool_call_started || iu?.tool_call_delta
       || iu?.tool_requests_listed || iu?.turn_ended || interactionQuery || newExec) {
-      thinking.boundary(true)
+      // Fork: Cursor asks again after an empty reply, so a quiet turn can end on two blocks of plain thinking.
+      thinking.boundary(!(iu?.turn_ended && session.mayEndQuietly))
     }
     if (iu?.text_delta && !session.planReviewDeclined) {
       const delta = iu.text_delta as Record<string, unknown>

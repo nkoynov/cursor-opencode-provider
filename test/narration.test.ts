@@ -279,6 +279,24 @@ describe("progress update streamed as a thinking block", () => {
     expectSeparateSpans(parts)
   })
 
+  it("keeps the thinking of Cursor's second request after an empty reply out of the answer", async () => {
+    const parts = await pass([
+      thinking("Is an empty reply allowed?\n\nIt counts as a complete turn.\n\n"),
+      thinkingDone,
+      checkpoint,
+      thinking("Reply with a short line or nothing?\n\nOne short line.\n\n"),
+      thinkingDone,
+      text("The report is already shared."),
+      checkpoint,
+      ended,
+    ])
+    expect(joined(parts, "reasoning-delta")).toBe(
+      "Is an empty reply allowed?\n\nIt counts as a complete turn.\n\nReply with a short line or nothing?\n\nOne short line.\n\n",
+    )
+    expect(joined(parts, "text-delta")).toBe("The report is already shared.")
+    expectSeparateSpans(parts)
+  })
+
   it("breaks the paragraph between a marked note and the answer", async () => {
     const parts = await pass([
       thinking("Check the totals."),
