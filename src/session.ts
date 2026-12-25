@@ -598,8 +598,6 @@ type SettledToolTurn = {
 
 export type LostRun = {
   sessionId: string
-  /** Fork: see `CursorSession.sideRun`. */
-  sideRun?: boolean
   replaySafety?: ReplaySafetyState
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
@@ -658,6 +656,8 @@ export class SessionManager {
   private tombstones = new Map<string, Tombstone>()
   /** Fork: what a Run Cursor ended while host calls ran leaves for the rebuild from their results. */
   private lostRuns = new Map<string, LostRun>()
+  /** Fork: ids of side Runs with tools, kept after they close, since a result can come back to one that is gone. */
+  private sideRuns = new Set<string>()
   /** Early-row tool call id → the exec that bound it. Bounded like the tombstones. */
   private toolCallRoutes = new Map<string, { sessionId: string; execId: number }>()
   private readonly now: () => number
@@ -691,6 +691,10 @@ export class SessionManager {
   }
 
   registerSession(session: CursorSession): void {
+    if (session.sideRun && session.allowTools) {
+      this.sideRuns.add(session.sessionId)
+      if (this.sideRuns.size > this.tombstoneLimit) this.sideRuns.delete(this.sideRuns.values().next().value!)
+    }
     if (session.closed) throw new CursorProtocolError("Cannot register a closed Cursor session")
     if (this.sessions.has(session)) return
     session.closed ??= false
@@ -1242,7 +1246,6 @@ export class SessionManager {
       this.lostRuns.delete(session.sessionId)
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
-        ...(session.sideRun ? { sideRun: true } : {}),
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
@@ -1433,6 +1436,10 @@ export class SessionManager {
     session.hardDeadlineTimer = timer
     const unref = (timer as unknown as { unref?: () => void }).unref
     if (typeof unref === "function") unref.call(timer)
+  }
+
+  isSideRun(sessionId: string): boolean {
+    return this.sideRuns.has(sessionId)
   }
 
   lostRun(sessionId: string): LostRun | undefined {

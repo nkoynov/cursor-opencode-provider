@@ -2963,7 +2963,7 @@ async function doStreamImpl(
       keepLostRunNotes()
       session = await openSession({
         recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) },
-        ...(lostRuns.length > 0 && lostRuns.every((run) => run.sideRun) ? { isolate: true } : {}),
+        ...(trailingToolResults.every((result) => sessionManager.isSideRun(result.sessionId)) ? { isolate: true } : {}),
       })
       // The seed holds OpenCode's copy of any promoted steer. A host retry finds the lost Run again, but no record of it.
       for (const run of new Set(trailingToolResults.map((result) => result.sessionId))) handOverEarlySteers(sessionKey, run, undefined)
@@ -4301,7 +4301,8 @@ async function startSession(
   const useUnsentWaiting = !!unsentWaiting && hasLiveUserMessage && !summaryAnsweredInPrompt
   // An import retry seeds the same transcript and keeps the acknowledgment as its action.
   const continueInterruptedTurn = recovery?.kind === "rebase"
-    && !isCompaction && !sessionGenerate && !lifecycle && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+    && !isCompaction && !sessionGenerate && !checkpointUnusable && !unfinishedPriorRun && !useUnsentWaiting
+    && (!lifecycle || extractTrailingToolResults(prompt).length > 0)
   // Fork: also when a user message follows the lost Run's results. The record stays until the turn ends.
   const interruptedTurnRequest = !ephemeralRun
     && (continueInterruptedTurn || (unfinishedPriorRun && !isCompaction && !useUnsentWaiting))
@@ -4515,7 +4516,7 @@ async function startSession(
   } else if (sessionKey && !isCompaction && !ephemeralRun && recovery?.kind === "rebase" && !hasCompactionTurnRequest(sessionKey)) {
     dropLostRequest(sessionKey)
   }
-  if (lifecycle) userText = textOnlyTurnText(baseSystemPrompt, userText)
+  if (lifecycle && !continueInterruptedTurn) userText = textOnlyTurnText(baseSystemPrompt, userText)
   // After an approved SwitchMode, inject the Cursor CLI-shaped mode reminder
   // (same <system_reminder> contract the CLI uses after flipping unifiedMode).
   if (startedWithCheckpoint && !sessionGenerate) {

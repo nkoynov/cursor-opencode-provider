@@ -278,30 +278,36 @@ describe("a side request whose Run is replaced", () => {
     }
   }
 
-  it("keeps a helper's rebuilt Run apart when its Run was lost while the host ran its tool", () => inTempRoot(async (root) => {
-    let helper: http2.ServerHttp2Stream | undefined
-    script = (run, message, send, stream) => {
-      if (run === 1) return parentRun(message, send, stream)
-      if (run !== 2 || !message.run_request) return false
-      helper = stream
-      send({ exec_server_message: { id: 1, shell_args: { command: "ls", tool_call_id: "call-ls" } } })
-      return true
-    }
-    const prompt: LanguageModelV3Prompt = [user("Run make")]
-    const toolCallId = callOf(await streamParts(root, { prompt, tools: parentTools }))
-    const parent = sessionManager.findOpenByOpenCodeSessionId(SESSION)
-    const helperPrompt: LanguageModelV3Prompt = [user("List the files")]
-    const helperCall = callOf(await streamParts(root, { prompt: helperPrompt, tools: [tool("bash")] }))
-    helper!.end()
-    await Bun.sleep(50)
-    await streamParts(root, { prompt: withResult(helperPrompt, helperCall, "FILES-4"), tools: [tool("bash")] })
-    expect(requests).toHaveLength(3)
-    expect(seedText(requests[2]!.action.user_message_action)).toContain("FILES-4")
-    expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
-    expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBe(parent)
-    expect(textOf(await streamParts(root, { prompt: withResult(prompt, toolCallId, "RESULT-9"), tools: parentTools }))).toBe("Built.")
-    expect(requests).toHaveLength(3)
-  }), 30_000)
+  for (const [closed, lastStepTools] of [
+    ["was cut", [tool("bash")]], ["was cut", []], ["reached its hard cap", [tool("bash")]],
+  ] as const) {
+    it(`keeps a helper's rebuilt Run apart when its Run ${closed} while the host ran its tool (${lastStepTools.length} tools left)`, () => inTempRoot(async (root) => {
+      let helper: http2.ServerHttp2Stream | undefined
+      script = (run, message, send, stream) => {
+        if (run === 1) return parentRun(message, send, stream)
+        if (run !== 2 || !message.run_request) return false
+        helper = stream
+        send({ exec_server_message: { id: 1, shell_args: { command: "ls", tool_call_id: "call-ls" } } })
+        return true
+      }
+      const prompt: LanguageModelV3Prompt = [user("Run make")]
+      const toolCallId = callOf(await streamParts(root, { prompt, tools: parentTools }))
+      const parent = sessionManager.findOpenByOpenCodeSessionId(SESSION)
+      const helperPrompt: LanguageModelV3Prompt = [user("List the files")]
+      const helperCall = callOf(await streamParts(root, { prompt: helperPrompt, tools: [tool("bash")] }))
+      if (closed === "was cut") helper!.end()
+      else sessionManager.close(sessionManager.findByExecIds(helperCall.split("_")[1]!, [1])!, "hard-cap-expired")
+      await Bun.sleep(50)
+      await streamParts(root, { prompt: withResult(helperPrompt, helperCall, "FILES-4"), tools: [...lastStepTools] })
+      expect(requests).toHaveLength(3)
+      expect(seedText(requests[2]!.action.user_message_action)).toContain("List the files")
+      expect(seedText(requests[2]!.action.user_message_action)).toContain("FILES-4")
+      expect(peekConversationId(SESSION)).toBe(requests[0]!.conversation_id)
+      expect(sessionManager.findOpenByOpenCodeSessionId(SESSION)).toBe(parent)
+      expect(textOf(await streamParts(root, { prompt: withResult(prompt, toolCallId, "RESULT-9"), tools: parentTools }))).toBe("Built.")
+      expect(requests).toHaveLength(3)
+    }), 30_000)
+  }
 
   it("keeps the request a later turn of the session still has to carry", () => inTempRoot(async (root) => {
     script = (run, message, _send, stream) => {
