@@ -1002,23 +1002,26 @@ describe("checkpoint eligibility across host results", () => {
     }, 30_000)
   }
 
-  // Fork: Cursor polls a running shell's terminal record until its AwaitShell ends, and is cut meanwhile. The wait starts beside
-  // the step's host call, as in the live cuts (2026-12-25), or in the interrupted step itself.
+  // Fork: Cursor polls a running shell's terminal record until its AwaitShell ends, and is cut meanwhile. As in the live cuts
+  // (2026-12-25), the wait and its first poll belong to the host step before the cut one, beside that step's call;
+  // `after-text` and `sleep` start it in the cut step.
   const RUNNING = "---\npid: 4242\nstatus: running  \n---\nbuilding\n"
   const ENDED = "---\npid: 4242\nstatus: succeeded\n---\nbuilding\n\n---\nexit_code: 0\nended_at: 2026-12-25T09:03:00Z\n---\n"
   for (const scenario of [
     "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later",
-    "ended", "woken", "own-read", "missing-result", "call-beside-wait",
+    "ended", "woken", "own-read", "own-mcp-read", "missing-result", "call-beside-wait",
   ] as const) {
-    const refused = ["ended", "woken", "own-read", "missing-result"].includes(scenario)
+    const refused = ["ended", "woken", "own-read", "own-mcp-read", "missing-result"].includes(scenario)
     it(`${refused ? "refuses" : "rebuilds"} a Run cut during a Cursor-side wait (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-cut-wait-"))
       const laterStep = scenario === "cut-later-step" || scenario === "notice-later"
+      const besideCall = scenario !== "after-text" && scenario !== "sleep"
       const key = `ses_cut_wait_${scenario}`
       type RunRequest = { conversation_id: string; action: { resume_action?: unknown
         user_message_action?: { user_message: { text: string } } } }
       const requests: RunRequest[] = []
       const injected: string[] = []
+      const polled: number[] = []
       const record = () => {
         const env = sessionManager.findOpenByOpenCodeSessionId(key)!.requestContext.env as { project_folder: string }
         return path.join(env.project_folder, "terminals", "7.txt")
@@ -1031,6 +1034,12 @@ describe("checkpoint eligibility across host results", () => {
         const run = requests.length
         const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
         const cut = () => stream.end()
+        const finish = () => {
+          send({ interaction_update: { text_delta: { text: "The build is done." } } })
+          send({ interaction_update: { turn_ended: {} } })
+          stream.end()
+        }
+        const listed = (count: number) => send({ interaction_update: { tool_requests_listed: { call_count: count } } })
         const shell = (id: number, callId: string) => {
           const args = { command: `echo ${callId}`, tool_call_id: callId }
           send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: { shell_tool_call: { args } } } } })
@@ -1054,6 +1063,8 @@ describe("checkpoint eligibility across host results", () => {
           requests.push(message.run_request as RunRequest)
           if (requests.length === 1) {
             send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+            // Before the call: the provider keeps a step open past a host call only once it has seen Cursor list one.
+            listed(1)
             shell(1, "first")
           } else if (requests.length === 2 && scenario === "cut-again") {
             store(RUNNING)
@@ -1062,54 +1073,59 @@ describe("checkpoint eligibility across host results", () => {
           } else if (requests.length === 2 && laterStep) {
             store(RUNNING)
             shell(1, "third")
-            if (scenario === "cut-later-step") wait("again")
-          } else {
-            send({ interaction_update: { text_delta: { text: "The build is done." } } })
-            send({ interaction_update: { turn_ended: {} } })
-            stream.end()
-          }
+            listed(scenario === "cut-later-step" ? 2 : 1)
+            if (scenario === "cut-later-step") {
+              wait("again")
+              poll(50, "again")
+            }
+          } else finish()
           return
         }
         const note = (message.conversation_action as { inject_context_action?: { user_context: { user_message: { text: string } } } } | undefined)
           ?.inject_context_action
-        if (note) injected.push(note.user_context.user_message.text)
-        const reply = message.exec_client_message as { id: number; shell_stream?: { exit?: unknown }; read_result?: unknown } | undefined
-        if (!reply) return
-        if (reply.shell_stream?.exit && run === 2) {
-          completed("third")
-          if (scenario === "cut-later-step") poll(50, "again")
-          else {
-            send({ interaction_update: { text_delta: { text: "The build is done." } } })
-            send({ interaction_update: { turn_ended: {} } })
-            setTimeout(() => stream.end(), 50)
-          }
-        } else if (reply.shell_stream?.exit && reply.id === 1) {
+        if (note) {
+          injected.push(note.user_context.user_message.text)
+          finish()
+          return
+        }
+        // The last frame of each answer, so a cut never meets a write of the provider's.
+        const id = (message.exec_client_control_message as { stream_close?: { id: number } } | undefined)?.stream_close?.id
+        if (id === undefined) return
+        if (id >= 50) polled.push(id)
+        if (run === 2) {
+          if (id === 1) {
+            completed("third")
+            if (scenario === "cut-later-step") poll(51, "again")
+          } else if (id === (scenario === "cut-again" ? 50 : 51)) cut()
+        } else if (id === 1) {
           completed("first")
           store(RUNNING)
           shell(2, "second")
-          if (scenario !== "after-text" && scenario !== "sleep") {
-            wait()
-            poll(50)
-          } else if (scenario === "sleep") wait()
-          if (scenario === "call-beside-wait") setTimeout(cut, 50)
-        } else if (reply.shell_stream?.exit && reply.id === 2) {
+          listed(besideCall ? 2 : 1)
+          if (besideCall) wait()
+          // Unpolled, so nothing but the open wait itself accounts for its call.
+          if (scenario === "call-beside-wait") cut()
+          else if (besideCall) poll(50)
+        } else if (id === 2) {
           completed("second")
-          if (scenario === "sleep") { setTimeout(cut, 50); return }
-          if (scenario === "after-text") {
-            send({ interaction_update: { text_delta: { text: "Waiting for the build." } } })
-            wait()
-          }
+          if (scenario === "after-text") send({ interaction_update: { text_delta: { text: "Waiting for the build." } } })
+          if (!besideCall) wait()
+          if (scenario === "sleep") return void cut()
           if (scenario === "ended") store(ENDED)
           poll(51)
-        } else if (reply.read_result && run === 2 && reply.id === 50) cut()
-        else if (reply.read_result && reply.id === 51) {
-          if (scenario === "woken") waitEnded("regex_match")
-          if (scenario === "timed-out") waitEnded()
+        } else if (id === 51) {
           if (scenario === "own-read") {
             send({ interaction_update: { tool_call_started: { call_id: "look", tool_call: { read_tool_call: { args: { path: record() } } } } } })
             poll(52, "look")
-          } else setTimeout(cut, 50)
-        } else if (reply.read_result && reply.id === 52) cut()
+          } else if (scenario === "own-mcp-read") {
+            send({ exec_server_message: { id: 52, mcp_args: { name: "opencode-read", tool_name: "read", provider_identifier: "opencode",
+              args: mcpArgs({ filePath: record() }), tool_call_id: "look" } } })
+          } else {
+            if (scenario === "woken") waitEnded("regex_match")
+            if (scenario === "timed-out") waitEnded()
+            cut()
+          }
+        } else if (id === 52) cut()
       }
       cacheHttp2SessionForTests(ORIGIN, client)
       try {
@@ -1118,11 +1134,18 @@ describe("checkpoint eligibility across host results", () => {
         const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Build it" }] }]
         const options = { prompt, headers: { "x-opencode-session-id": key }, tools: [
           { type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+          { type: "function" as const, name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } },
         ] }
         const notice = '<background-result kind="shell" id="sh_7" state="completed" command="make">\nbuild finished\n</background-result>'
         trackNativeShellNotice({ sessionKey: key, shellId: 7, command: "make", hostShellId: "sh_7" })
         appendResult(prompt, await readParts(model, options), "first completed")
-        appendResult(prompt, await readParts(model, options), "second completed")
+        const second = await readParts(model, options)
+        const lost = scenario === "call-beside-wait"
+        for (let i = 0; i < 500 && (lost ? sessionManager.findOpenByOpenCodeSessionId(key) : besideCall && !polled.length); i++) await Bun.sleep(10)
+        // The step before the cut one answered the wait's first poll, or lost its Run while the host ran its call.
+        expect(polled).toEqual(besideCall && !lost ? [50] : [])
+        if (lost) expect(sessionManager.findOpenByOpenCodeSessionId(key)).toBeUndefined()
+        appendResult(prompt, second, "second completed")
         if (scenario === "missing-result") prompt.splice(1, 2)
         const result = await readParts(model, options).catch((error: unknown) => error)
         if (refused || scenario === "cut-again") {
