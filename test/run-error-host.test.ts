@@ -1008,7 +1008,7 @@ describe("checkpoint eligibility across host results", () => {
   const RUNNING = "---\npid: 4242\nstatus: running  \n---\nbuilding\n"
   const ENDED = "---\npid: 4242\nstatus: succeeded\n---\nbuilding\n\n---\nexit_code: 0\nended_at: 2026-12-25T09:03:00Z\n---\n"
   for (const scenario of [
-    "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later",
+    "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later", "cut-at-poll",
     "ended", "woken", "own-read", "own-mcp-read", "missing-result", "call-beside-wait",
   ] as const) {
     const refused = ["ended", "woken", "own-read", "own-mcp-read", "missing-result"].includes(scenario)
@@ -1113,6 +1113,8 @@ describe("checkpoint eligibility across host results", () => {
           if (scenario === "sleep") return void cut()
           if (scenario === "ended") store(ENDED)
           poll(51)
+          // The provider reads this poll from a connection that no longer takes its answer.
+          if (scenario === "cut-at-poll") cut()
         } else if (id === 51) {
           if (scenario === "own-read") {
             send({ interaction_update: { tool_call_started: { call_id: "look", tool_call: { read_tool_call: { args: { path: record() } } } } } })

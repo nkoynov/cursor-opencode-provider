@@ -9933,12 +9933,12 @@ export async function pump(
           }
           // Stored or refused, and also when this reply is lost: the model learns nothing from it.
           if (isSpillWrite(esm, session.requestContext)) replaySafety.recordProviderAnswer(esmId, "spill-write")
-          await writeExecFrames(runtimeMessages, `runtime metadata reply id=${esmId}`)
           if (isTerminalRecordRead(mcpRead ? { read_args: { path: opencodePathArg(parsed!.args) } } : esm, session.requestContext)) {
             replaySafety.recordProviderAnswer(esmId, "terminal-read", !completedTerminal)
-            const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
-            if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
           }
+          await writeExecFrames(runtimeMessages, `runtime metadata reply id=${esmId}`)
+          const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
+          if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
           if (displayCallId) session.displayToolCalls.delete(displayCallId)
           continue
         }
