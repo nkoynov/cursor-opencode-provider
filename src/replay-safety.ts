@@ -134,7 +134,7 @@ export type ReplaySafetyState = {
     unrebuildable?: string
     /** Fork: its own share of `appendedInjections`, the ones a lost held Run's check looks for in host history. */
     appendedInjections?: AppendedInjection[]
-    /** Fork: AwaitShell calls whose polls it answered while their shell ran. */
+    /** Fork: AwaitShell calls it got polls of while their shell ran. */
     polledWaits?: string[]
     /** Text the host already shows from it. */
     shownText?: string

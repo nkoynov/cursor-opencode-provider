@@ -10883,6 +10883,7 @@ export async function pump(
           continue
         }
         settleOpenEarlyRows()
+        closeOpenSpans()
         throw e
       }
       if (requiredChannel) {

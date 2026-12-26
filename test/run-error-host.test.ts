@@ -1008,14 +1008,16 @@ describe("checkpoint eligibility across host results", () => {
   const RUNNING = "---\npid: 4242\nstatus: running  \n---\nbuilding\n"
   const ENDED = "---\npid: 4242\nstatus: succeeded\n---\nbuilding\n\n---\nexit_code: 0\nended_at: 2026-12-25T09:03:00Z\n---\n"
   for (const scenario of [
-    "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later", "cut-at-poll",
+    "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later", "end-unanswered",
+    "cut-at-poll", "cut-at-poll-text", "cut-at-poll-reasoning",
     "ended", "woken", "own-read", "own-mcp-read", "missing-result", "call-beside-wait",
   ] as const) {
     const refused = ["ended", "woken", "own-read", "own-mcp-read", "missing-result"].includes(scenario)
     it(`${refused ? "refuses" : "rebuilds"} a Run cut during a Cursor-side wait (${scenario})`, async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-cut-wait-"))
-      const laterStep = scenario === "cut-later-step" || scenario === "notice-later"
+      const laterStep = scenario === "cut-later-step" || scenario === "notice-later" || scenario === "end-unanswered"
       const besideCall = scenario !== "after-text" && scenario !== "sleep"
+      const withText = scenario === "after-text" || scenario === "cut-at-poll-text"
       const key = `ses_cut_wait_${scenario}`
       type RunRequest = { conversation_id: string; action: { resume_action?: unknown
         user_message_action?: { user_message: { text: string } } } }
@@ -1096,25 +1098,30 @@ describe("checkpoint eligibility across host results", () => {
           if (id === 1) {
             completed("third")
             if (scenario === "cut-later-step") poll(51, "again")
+            // Without the note the turn ends all the same, so its absence fails the test at once.
+            else setTimeout(() => { if (!injected.length) finish() }, 5_000).unref()
           } else if (id === (scenario === "cut-again" ? 50 : 51)) cut()
         } else if (id === 1) {
           completed("first")
-          store(RUNNING)
+          store(scenario === "end-unanswered" ? ENDED : RUNNING)
           shell(2, "second")
           listed(besideCall ? 2 : 1)
           if (besideCall) wait()
           // Unpolled, so nothing but the open wait itself accounts for its call.
           if (scenario === "call-beside-wait") cut()
           else if (besideCall) poll(50)
+          // The model never got this poll's answer, so the shell's end is still news to it.
+          if (scenario === "end-unanswered") cut()
         } else if (id === 2) {
           completed("second")
-          if (scenario === "after-text") send({ interaction_update: { text_delta: { text: "Waiting for the build." } } })
+          if (withText) send({ interaction_update: { text_delta: { text: "Waiting for the build." } } })
+          if (scenario === "cut-at-poll-reasoning") send({ interaction_update: { thinking_delta: { text: "The build still runs." } } })
           if (!besideCall) wait()
           if (scenario === "sleep") return void cut()
           if (scenario === "ended") store(ENDED)
           poll(51)
           // The provider reads this poll from a connection that no longer takes its answer.
-          if (scenario === "cut-at-poll") cut()
+          if (scenario.startsWith("cut-at-poll")) cut()
         } else if (id === 51) {
           if (scenario === "own-read") {
             send({ interaction_update: { tool_call_started: { call_id: "look", tool_call: { read_tool_call: { args: { path: record() } } } } } })
@@ -1142,7 +1149,7 @@ describe("checkpoint eligibility across host results", () => {
         trackNativeShellNotice({ sessionKey: key, shellId: 7, command: "make", hostShellId: "sh_7" })
         appendResult(prompt, await readParts(model, options), "first completed")
         const second = await readParts(model, options)
-        const lost = scenario === "call-beside-wait"
+        const lost = scenario === "call-beside-wait" || scenario === "end-unanswered"
         for (let i = 0; i < 500 && (lost ? sessionManager.findOpenByOpenCodeSessionId(key) : besideCall && !polled.length); i++) await Bun.sleep(10)
         // The step before the cut one answered the wait's first poll, or lost its Run while the host ran its call.
         expect(polled).toEqual(besideCall && !lost ? [50] : [])
@@ -1157,6 +1164,10 @@ describe("checkpoint eligibility across host results", () => {
           expect(requests).toHaveLength(scenario === "cut-again" ? 2 : 1)
         } else {
           let parts = result as LanguageModelV3StreamPart[]
+          const spans = (edge: "start" | "end") => parts.flatMap(part =>
+            part.type === `text-${edge}` || part.type === `reasoning-${edge}` ? [(part as { id: string }).id] : [])
+          expect(spans("end").sort()).toEqual(spans("start").sort())
+          if (scenario === "cut-at-poll-reasoning") expect(parts.some(part => part.type === "reasoning-start")).toBe(true)
           if (laterStep) {
             expect(requests).toHaveLength(2)
             // The shell ended after the cut: OpenCode adds its notice at the next step boundary.
@@ -1172,7 +1183,7 @@ describe("checkpoint eligibility across host results", () => {
           expect(request.action.resume_action).toBeUndefined()
           const text = seedText(request.action.user_message_action)
           for (const output of ["first completed", "second completed"]) expect(text.split(output)).toHaveLength(2)
-          expect(text.includes("<interrupted_reply>\nWaiting for the build.\n</interrupted_reply>")).toBe(scenario === "after-text")
+          expect(text.includes("<interrupted_reply>\nWaiting for the build.\n</interrupted_reply>")).toBe(withText)
         }
         if (laterStep) {
           // Once either way: in the second rebuild's history, or injected into the first.

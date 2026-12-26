@@ -442,7 +442,7 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   instead (`historyCoverage`). Other answers still need a result (fork: except
   refusals, below), and any answer in the cut attempt stays a barrier but a spill
   write or, fork, an open AwaitShell's own poll (it names the wait's call) that did
-  not show the shell's end (`polledWaits`). The rebuilt Run has no host result of
+  not read the shell's end (`polledWaits`). The rebuilt Run has no host result of
   its own yet, so one step is rebuilt this way once. Include all
   completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
@@ -461,7 +461,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   (`recordHostCall`: mirrored display calls, AskQuestion, SwitchMode,
   CreatePlan), needs a result in history by its exec id (`historyCoverage`),
   except execs the provider answered itself, by the kind recorded when it
-  answered (#174, `recordProviderAnswer`): terminal-record polls (#164,
+  answered, or for a spill write or terminal-record read just before, so a lost
+  reply counts too (#174, `recordProviderAnswer`): terminal-record polls (#164,
   `terminal-read`, fork: also through the canonical MCP `read`) and missing
   read targets (`missing-read`) need none; a new file's empty edit handshake
   (`edit-handshake`) and a Task's attachment read (`task-attachment`) need the
