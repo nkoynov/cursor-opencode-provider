@@ -434,11 +434,14 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   spilled output (`agent-tools/`). A spill write never claims its call, and a
   read of the spilled file still refuses: history lacks those bytes. A
   Cursor-run AwaitShell is accounted for only when its started and completed
-  frames strictly match a timed-out wait or a full-length sleep (`cursorWait`). A new
+  frames strictly match a timed-out wait or a full-length sleep (`cursorWait`), or,
+  fork, while it is still open: the model learns only how a wait ends. A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Other answers still need a result (fork: except
-  refusals, below), and any answer but a spill write in the cut attempt stays a
-  barrier. Include all
+  refusals, below), and any answer in the cut attempt stays a barrier but a spill
+  write or, fork, an open AwaitShell's own poll (it names the wait's call) that did
+  not show the shell's end (`polledWaits`). The rebuilt Run has no host result of
+  its own yet, so one step is rebuilt this way once. Include all
   completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
   steer or host note (its `message_id` and text, nothing else) stays a stateful
@@ -467,8 +470,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   a recorded answer kind need their own result.
   The interrupted pump pass (`ReplaySafetyState.attempt`) does not bar the
   rebuild with its output or its announced calls nothing claimed or completed;
-  it does with any exec (any provider answer but a spill write included), a bridge or a stateful
-  or unknown frame. A lost held Run (`lostRunUnrebuildable`) never runs the
+  it does with any exec (any provider answer included but a spill write or an open wait's poll), a bridge or
+  a stateful or unknown frame. A lost held Run (`lostRunUnrebuildable`) never runs the
   history check, so it applies the same rule itself (`uncoveredExecs`), also
   to the answers of its interrupted pass: they came before that pass's host
   results, as earlier answers did (a missing read right before a long shell

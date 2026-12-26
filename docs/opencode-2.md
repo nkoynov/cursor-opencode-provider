@@ -611,9 +611,10 @@ history, a new file's empty edit read and a Task's attachment read (#174);
 nor do the provider's refusals of a call (fork), its bare-status refusal of
 Cursor's request to move a running shell or subagent to the background, or an
 AwaitShell Cursor ran that slept its whole length or timed out with the shell
-still running. Missing results, any other exec the provider answered, any
-provider answer or host tool in the interrupted step, or unrepresented
-activity remain final. A Run whose request upload is cut off is sent again.
+still running, or that was still waiting when the connection dropped. Missing
+results, any other exec the provider answered, any provider answer (but that
+wait's polls of a running shell) or host tool in the interrupted step, or
+unrepresented activity remain final. A Run whose request upload is cut off is sent again.
 An early steer or host note Cursor took into that Run does not block the
 rebuild when host history holds it: a steer once OpenCode has added its copy,
 a note while its text is still in history.

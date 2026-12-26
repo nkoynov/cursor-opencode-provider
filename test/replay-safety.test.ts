@@ -199,7 +199,7 @@ describe("Cursor-side waits", () => {
     const state: ReplaySafetyState = {}
     const safety = new AttemptReplaySafety("run", state)
     safety.recordToolLifecycle(analyze(false, [...args]))
-    expect(announcedCallsClaimed(state)).toBe(false)
+    expect(announcedCallsClaimed(state)).toBe(true)
     safety.recordToolLifecycle(analyze(true, [...args], [...result]))
     expect(state.historyRebaseUnsafe).toBeUndefined()
     expect(announcedCallsClaimed(state)).toBe(true)
@@ -277,7 +277,8 @@ describe("Cursor-side waits", () => {
     const unfinished: ReplaySafetyState = {}
     new AttemptReplaySafety("run", unfinished).recordToolLifecycle(analyze(false, sleepArgs))
     expect(unfinished.historyRebaseUnsafe).toBeUndefined()
-    expect(announcedCallsClaimed(unfinished)).toBe(false)
+    // Fork: an open wait told the model nothing yet, whichever step started it.
+    expect(announcedCallsClaimed(unfinished)).toBe(true)
   })
 
   it("leaves a wait its terminal polls claimed to the host-exec rule", () => {
@@ -292,6 +293,31 @@ describe("Cursor-side waits", () => {
     expect(state.historyRebaseUnsafe).toBeUndefined()
     expect(state.waitCalls).toEqual({ wait: { args: expect.any(String) } })
     expect(announcedCallsClaimed(state)).toBe(true)
+  })
+
+  it("holds the interrupted pass only to what its wait's polls or end told the model", () => {
+    const pass = (record: (safety: AttemptReplaySafety) => void, state: ReplaySafetyState = {}) => {
+      const safety = new AttemptReplaySafety("run", state)
+      record(safety)
+      return !state.attempt?.unrepresentable && announcedCallsClaimed(state, state.attempt?.announcedCalls)
+    }
+    const poll = (safety: AttemptReplaySafety, shellRuns: boolean, callId?: string) => {
+      safety.recordExec(50, callId)
+      safety.recordProviderAnswer(50, "terminal-read", shellRuns)
+    }
+    const started = (safety: AttemptReplaySafety) => safety.recordToolLifecycle(analyze(false, taskArgs))
+    const finished = bytes(4, bytes(1, [...task, ...number(7, 0)]))
+    expect(pass((safety) => { started(safety); poll(safety, true, "wait") })).toBe(true)
+    expect(pass((safety) => { started(safety); poll(safety, true, "wait"); safety.recordToolLifecycle(analyze(true, taskArgs, timedOut)) })).toBe(true)
+    // The shell's end, how the wait ended, and a read no wait made are all news to the model.
+    expect(pass((safety) => { started(safety); poll(safety, false, "wait") })).toBe(false)
+    expect(pass((safety) => { started(safety); poll(safety, true, "wait"); safety.recordToolLifecycle(analyze(true, taskArgs, finished)) })).toBe(false)
+    expect(pass((safety) => { started(safety); poll(safety, true, "look") })).toBe(false)
+    expect(pass((safety) => { started(safety); poll(safety, true) })).toBe(false)
+    // A wait the pass before the last host result started.
+    const state: ReplaySafetyState = {}
+    pass(started, state)
+    expect(pass((safety) => poll(safety, true, "wait"), state)).toBe(true)
   })
 
   it("does not account for a completion whose args changed since the start", () => {
@@ -758,8 +784,8 @@ describe("display tool lifecycle", () => {
     const step = new AttemptReplaySafety("run-1", state)
     expect(heldRunLossRebuildable(state)).toBe(true)
     step.recordToolLifecycle(analyzeTool(2, "unknown", wait(args)).toolLifecycle)
-    // Fork: a wait the interrupted step started is Cursor's own work, so it is not left out as an unfinished call.
-    expect(heldRunLossRebuildable(state)).toBe(false)
+    // Fork: a wait still open told the model nothing.
+    expect(heldRunLossRebuildable(state)).toBe(true)
     step.recordToolLifecycle(analyzeTool(3, "unknown", wait(args, success(running(lengthDelimited(7, text("regex_match")))))).toolLifecycle)
     expect(heldRunLossRebuildable(state)).toBe(false)
   })

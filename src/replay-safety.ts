@@ -134,6 +134,8 @@ export type ReplaySafetyState = {
     unrebuildable?: string
     /** Fork: its own share of `appendedInjections`, the ones a lost held Run's check looks for in host history. */
     appendedInjections?: AppendedInjection[]
+    /** Fork: AwaitShell calls whose polls it answered while their shell ran. */
+    polledWaits?: string[]
     /** Text the host already shows from it. */
     shownText?: string
   }
@@ -156,9 +158,9 @@ export function heldRunLossRebuildable(state: ReplaySafetyState | undefined): bo
 
 /**
  * Every display call Cursor announced must be represented by a host exec, a bridge to a host tool, a
- * completed inline catalog lookup, or a Cursor-side wait that ended telling the model nothing history lacks.
- * `unfinished`: calls of the interrupted step that nothing ran, which a rebuild may leave out. A started
- * catalog lookup or wait is Cursor's own work, so only its validated completion counts.
+ * completed inline catalog lookup, or a Cursor-side wait that told the model nothing history lacks: one that ended so,
+ * or (fork) one still open, whichever step started it. `unfinished`: calls of the interrupted step that nothing ran,
+ * which a rebuild may leave out. A started catalog lookup is Cursor's own work, so only its validated completion counts.
  */
 export function announcedCallsClaimed(state: ReplaySafetyState | undefined, unfinished: readonly string[] = []): boolean {
   const bridged = new Set(state?.bridgedCalls)
@@ -167,9 +169,8 @@ export function announcedCallsClaimed(state: ReplaySafetyState | undefined, unfi
     ...bridged,
     ...state?.execs?.flatMap((exec) => exec.callId && claimsCall(exec, exec.callId) ? [exec.callId] : []) ?? [],
     ...Object.entries(state?.catalogCalls ?? {}).flatMap(([callId, stage]) => stage === "completed" ? [callId] : []),
-    ...Object.entries(state?.waitCalls ?? {}).flatMap(([callId, wait]) => wait.completed ? [callId] : []),
-    ...unfinished.filter((callId) => !completed.has(callId) && !state?.catalogCalls?.[callId]
-      && !state?.waitCalls?.[callId]),
+    ...Object.keys(state?.waitCalls ?? {}),
+    ...unfinished.filter((callId) => !completed.has(callId) && !state?.catalogCalls?.[callId]),
   ])
   return (state?.announcedCalls ?? []).every((callId) => claimed.has(callId))
     && (state?.completedCalls ?? []).every((callId) => bridged.has(callId))
@@ -339,6 +340,9 @@ export class AttemptReplaySafety {
     const claimed = !!lifecycle && (!!this.state.execs?.some((exec) => claimsCall(exec, lifecycle.callId))
       || !!this.state.bridgedCalls?.includes(lifecycle.callId))
     if (lifecycle?.kind === "completed" && claimed) {
+      const polled = this.state.attempt!.polledWaits?.includes(lifecycle.callId)
+      // Any end but a timeout told the model something history lacks.
+      if (polled && this.state.waitCalls?.[lifecycle.callId]?.args !== lifecycle.waitArgs) this.state.attempt!.unrepresentable = true
       trace(`replay: display completion of claimed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
       return
     }
@@ -456,9 +460,10 @@ export class AttemptReplaySafety {
    * The provider answered this exec itself; nothing ran on the host.
    * Fork: a post-result rebuild cannot account for one in the interrupted pass. In a Run lost while the host runs
    * the pass's calls, the answer came before those calls' results, so `uncoveredExecs` judges it as an earlier one.
-   * A runtime write leaves nothing to account for.
+   * A runtime write leaves nothing to account for, nor does an AwaitShell's own poll of a shell that still runs
+   * (`shellRuns`): the model learns only how the wait ends.
    */
-  recordProviderAnswer(id: number, answer: ProviderAnswer): void {
+  recordProviderAnswer(id: number, answer: ProviderAnswer, shellRuns = false): void {
     const exec = this.state.execs?.find(exec => exec.sessionId === this.sessionId && exec.id === id)
     if (exec) {
       exec.answer = answer
@@ -471,6 +476,11 @@ export class AttemptReplaySafety {
     }
     if (exec?.callId && OWNED_ANSWERS.has(answer)) {
       ((this.state.sinceCheckpoint ??= {}).ownedAnswers ??= []).push(`${this.sessionId}:${id}`)
+    }
+    if (shellRuns && exec?.callId && this.state.waitCalls?.[exec.callId]) {
+      const polled = this.state.attempt!.polledWaits ??= []
+      if (!polled.includes(exec.callId)) polled.push(exec.callId)
+      return
     }
     this.state.attempt!.unrepresentable = true
   }

@@ -18,6 +18,7 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests, CursorRunI
 import { resetAgentUrlCache } from "../src/agent-url.js"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { sessionManager } from "../src/session.js"
+import { resetShellCompletionsForTests, trackNativeShellNotice } from "../src/shell-completion.js"
 import {
   releaseHostNoteInjectionsForTests, resetTurnStateForTests, restorePersistedHostNotes, settleRunSavesForTests,
 } from "../src/language-model.js"
@@ -995,6 +996,168 @@ describe("checkpoint eligibility across host results", () => {
       } finally {
         sessionManager.dispose()
         await settleRunSavesForTests()
+        setHostCacheDirOverride(undefined)
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    }, 30_000)
+  }
+
+  // Fork: Cursor polls a running shell's terminal record until its AwaitShell ends, and is cut meanwhile. The wait starts beside
+  // the step's host call, as in the live cuts (2026-12-25), or in the interrupted step itself.
+  const RUNNING = "---\npid: 4242\nstatus: running  \n---\nbuilding\n"
+  const ENDED = "---\npid: 4242\nstatus: succeeded\n---\nbuilding\n\n---\nexit_code: 0\nended_at: 2026-12-25T09:03:00Z\n---\n"
+  for (const scenario of [
+    "beside-call", "after-text", "sleep", "timed-out", "cut-again", "cut-later-step", "notice-later",
+    "ended", "woken", "own-read", "missing-result", "call-beside-wait",
+  ] as const) {
+    const refused = ["ended", "woken", "own-read", "missing-result"].includes(scenario)
+    it(`${refused ? "refuses" : "rebuilds"} a Run cut during a Cursor-side wait (${scenario})`, async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-cut-wait-"))
+      const laterStep = scenario === "cut-later-step" || scenario === "notice-later"
+      const key = `ses_cut_wait_${scenario}`
+      type RunRequest = { conversation_id: string; action: { resume_action?: unknown
+        user_message_action?: { user_message: { text: string } } } }
+      const requests: RunRequest[] = []
+      const injected: string[] = []
+      const record = () => {
+        const env = sessionManager.findOpenByOpenCodeSessionId(key)!.requestContext.env as { project_folder: string }
+        return path.join(env.project_folder, "terminals", "7.txt")
+      }
+      const store = (text: string) => {
+        fs.mkdirSync(path.dirname(record()), { recursive: true })
+        fs.writeFileSync(record(), text)
+      }
+      scripted = (stream, message) => {
+        const run = requests.length
+        const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+        const cut = () => stream.end()
+        const shell = (id: number, callId: string) => {
+          const args = { command: `echo ${callId}`, tool_call_id: callId }
+          send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: { shell_tool_call: { args } } } } })
+          send({ exec_server_message: { id, shell_stream_args: args } })
+        }
+        const completed = (callId: string) =>
+          send({ interaction_update: { tool_call_completed: { call_id: callId, tool_call: { shell_tool_call: { args: { command: `echo ${callId}` } } } } } })
+        const args = scenario === "sleep" ? { block_until_ms: 300_000 } : { task_id: "7", block_until_ms: 300_000 }
+        const wait = (callId = "wait") => send({ interaction_update: { tool_call_started: { call_id: callId, tool_call: { await_tool_call: { args } } } } })
+        const poll = (id: number, callId = "wait") => send({ exec_server_message: { id, read_args: { path: record(), tool_call_id: callId } } })
+        // Independent bytes, as in the matrix above: the schema has no AwaitToolCall.result.
+        const waitEnded = (wakeReason?: string) => {
+          const bytes = (fn: number, value: number[]) => [...varint((fn << 3) | 2), ...varint(value.length), ...value]
+          const text = (fn: number, value: string) => bytes(fn, [...Buffer.from(value)])
+          const limit = [...varint(2 << 3), ...varint(300_000)]
+          const task = [...text(1, "7"), ...limit, ...wakeReason ? text(7, wakeReason) : []]
+          const tool = bytes(42, [...bytes(1, [...text(1, "7"), ...limit]), ...bytes(2, bytes(4, bytes(2, task)))])
+          stream.write(frame(Uint8Array.from(bytes(1, bytes(3, [...text(1, "wait"), ...bytes(2, tool)])))))
+        }
+        if (message.run_request) {
+          requests.push(message.run_request as RunRequest)
+          if (requests.length === 1) {
+            send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 7) })
+            shell(1, "first")
+          } else if (requests.length === 2 && scenario === "cut-again") {
+            store(RUNNING)
+            wait("again")
+            poll(50, "again")
+          } else if (requests.length === 2 && laterStep) {
+            store(RUNNING)
+            shell(1, "third")
+            if (scenario === "cut-later-step") wait("again")
+          } else {
+            send({ interaction_update: { text_delta: { text: "The build is done." } } })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          }
+          return
+        }
+        const note = (message.conversation_action as { inject_context_action?: { user_context: { user_message: { text: string } } } } | undefined)
+          ?.inject_context_action
+        if (note) injected.push(note.user_context.user_message.text)
+        const reply = message.exec_client_message as { id: number; shell_stream?: { exit?: unknown }; read_result?: unknown } | undefined
+        if (!reply) return
+        if (reply.shell_stream?.exit && run === 2) {
+          completed("third")
+          if (scenario === "cut-later-step") poll(50, "again")
+          else {
+            send({ interaction_update: { text_delta: { text: "The build is done." } } })
+            send({ interaction_update: { turn_ended: {} } })
+            setTimeout(() => stream.end(), 50)
+          }
+        } else if (reply.shell_stream?.exit && reply.id === 1) {
+          completed("first")
+          store(RUNNING)
+          shell(2, "second")
+          if (scenario !== "after-text" && scenario !== "sleep") {
+            wait()
+            poll(50)
+          } else if (scenario === "sleep") wait()
+          if (scenario === "call-beside-wait") setTimeout(cut, 50)
+        } else if (reply.shell_stream?.exit && reply.id === 2) {
+          completed("second")
+          if (scenario === "sleep") { setTimeout(cut, 50); return }
+          if (scenario === "after-text") {
+            send({ interaction_update: { text_delta: { text: "Waiting for the build." } } })
+            wait()
+          }
+          if (scenario === "ended") store(ENDED)
+          poll(51)
+        } else if (reply.read_result && run === 2 && reply.id === 50) cut()
+        else if (reply.read_result && reply.id === 51) {
+          if (scenario === "woken") waitEnded("regex_match")
+          if (scenario === "timed-out") waitEnded()
+          if (scenario === "own-read") {
+            send({ interaction_update: { tool_call_started: { call_id: "look", tool_call: { read_tool_call: { args: { path: record() } } } } } })
+            poll(52, "look")
+          } else setTimeout(cut, 50)
+        } else if (reply.read_result && reply.id === 52) cut()
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      try {
+        const model = createCursor({ name: "cursor", accessToken: "test-token", agentBaseURL: ORIGIN,
+          workspaceRoot: root, cacheDir: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+        const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "user", content: [{ type: "text", text: "Build it" }] }]
+        const options = { prompt, headers: { "x-opencode-session-id": key }, tools: [
+          { type: "function" as const, name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } },
+        ] }
+        const notice = '<background-result kind="shell" id="sh_7" state="completed" command="make">\nbuild finished\n</background-result>'
+        trackNativeShellNotice({ sessionKey: key, shellId: 7, command: "make", hostShellId: "sh_7" })
+        appendResult(prompt, await readParts(model, options), "first completed")
+        appendResult(prompt, await readParts(model, options), "second completed")
+        if (scenario === "missing-result") prompt.splice(1, 2)
+        const result = await readParts(model, options).catch((error: unknown) => error)
+        if (refused || scenario === "cut-again") {
+          expect(APICallError.isInstance(result)).toBe(true)
+          expect(result).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+          expect((result as Error).message).toContain('"continue"')
+          expect(requests).toHaveLength(scenario === "cut-again" ? 2 : 1)
+        } else {
+          let parts = result as LanguageModelV3StreamPart[]
+          if (laterStep) {
+            expect(requests).toHaveLength(2)
+            // The shell ended after the cut: OpenCode adds its notice at the next step boundary.
+            appendResult(prompt, parts, "third completed")
+            prompt.push({ role: "user", content: [{ type: "text", text: notice }] })
+            parts = await readParts(model, options)
+          }
+          expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+          expect(requests).toHaveLength(scenario === "cut-later-step" ? 3 : 2)
+        }
+        for (const [index, request] of requests.entries()) {
+          if (index === 0) continue
+          expect(request.action.resume_action).toBeUndefined()
+          const text = seedText(request.action.user_message_action)
+          for (const output of ["first completed", "second completed"]) expect(text.split(output)).toHaveLength(2)
+          expect(text.includes("<interrupted_reply>\nWaiting for the build.\n</interrupted_reply>")).toBe(scenario === "after-text")
+        }
+        if (laterStep) {
+          // Once either way: in the second rebuild's history, or injected into the first.
+          const seeded = requests.slice(1).filter((request) => seedText(request.action.user_message_action).split("build finished").length === 2)
+          expect([seeded.length, injected]).toEqual(scenario === "cut-later-step" ? [1, []] : [0, [notice]])
+        }
+      } finally {
+        sessionManager.dispose()
+        await settleRunSavesForTests()
+        resetShellCompletionsForTests()
         setHostCacheDirOverride(undefined)
         fs.rmSync(root, { recursive: true, force: true })
       }
