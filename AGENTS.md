@@ -436,7 +436,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   Cursor-run AwaitShell is accounted for only when its started and completed
   frames strictly match a timed-out wait or a full-length sleep (`cursorWait`), or,
   fork, while it is still open: the model learns only how a wait ends. One whose
-  polls name it is claimed by them, so its end bars only the attempt that saw it. A new
+  polls name it is claimed by them, so an end other than a timeout bars only an
+  attempt that also polled it. A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Other answers still need a result (fork: except
   refusals, below), and any answer in the cut attempt stays a barrier but a spill

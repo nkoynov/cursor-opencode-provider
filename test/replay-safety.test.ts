@@ -255,7 +255,7 @@ describe("Cursor-side waits", () => {
     expect(analyze(true, taskArgs)?.waitArgs).toBeUndefined()
   })
 
-  it("requires its own start, once, and keeps an unfinished wait unaccounted for", () => {
+  it("requires its own start, once, and accounts for a wait still open", () => {
     const unstarted: ReplaySafetyState = {}
     new AttemptReplaySafety("run", unstarted).recordToolLifecycle(analyze(true, taskArgs, timedOut))
     expect(unstarted.completedCalls).toEqual(["wait"])
@@ -312,12 +312,18 @@ describe("Cursor-side waits", () => {
     // The shell's end, how the wait ended, and a read no wait made are all news to the model.
     expect(pass((safety) => { started(safety); poll(safety, false, "wait") })).toBe(false)
     expect(pass((safety) => { started(safety); poll(safety, true, "wait"); safety.recordToolLifecycle(analyze(true, taskArgs, finished)) })).toBe(false)
+    // A timeout of a wait with other arguments than the one that started.
+    const other = analyze(true, [...text(1, "7"), ...number(2, 60_000)], timedOut)
+    expect(other?.waitArgs).toBeString()
+    expect(pass((safety) => { started(safety); poll(safety, true, "wait"); safety.recordToolLifecycle(other) })).toBe(false)
     expect(pass((safety) => { started(safety); poll(safety, true, "look") })).toBe(false)
     expect(pass((safety) => { started(safety); poll(safety, true) })).toBe(false)
     // A wait the pass before the last host result started.
     const state: ReplaySafetyState = {}
     pass(started, state)
     expect(pass((safety) => poll(safety, true, "wait"), state)).toBe(true)
+    // Fork: its end counts only where a poll does; here the last one came a pass earlier.
+    expect(pass((safety) => safety.recordToolLifecycle(analyze(true, taskArgs, finished)), state)).toBe(true)
   })
 
   it("does not account for a completion whose args changed since the start", () => {

@@ -614,9 +614,10 @@ AwaitShell Cursor ran that slept its whole length or timed out with the shell
 still running, or that was still waiting when the connection dropped. Missing
 results, any other exec the provider answered, any provider answer (but that
 wait's polls of a running shell) or host tool in the interrupted step, or
-unrepresented activity remain final. How a wait Cursor polled ended, the shell's
-end included, and a terminal record the model read itself count only in the
-interrupted step. A Run whose request upload is cut off is sent again.
+unrepresented activity remain final. A poll that showed the shell's end and a
+terminal record the model read itself count only in the interrupted step, and a
+polled wait that ended other than by timing out only if that step also polled it.
+A Run whose request upload is cut off is sent again.
 An early steer or host note Cursor took into that Run does not block the
 rebuild when host history holds it: a steer once OpenCode has added its copy,
 a note while its text is still in history.
