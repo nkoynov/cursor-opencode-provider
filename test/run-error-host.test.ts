@@ -3763,6 +3763,13 @@ describe("Run errors as the host sees them", () => {
     expect(opened).toBe(1)
   }, 30_000)
 
+  it("ends the turn on a refusal without a retry verdict behind a failed reply after text, as when it is read", async () => {
+    const { error, opened, shown } = await replyAfterClose("ses_reply_after_bare", { error: { code: "invalid_argument" } }, [TEXT])
+    expect(error).toBeInstanceOf(CursorServerError)
+    expect(error!.message).toBe("Cursor API error (code=invalid_argument)")
+    expect({ opened, shown }).toEqual({ opened: 1, shown: "Looking into it." })
+  }, 30_000)
+
   it.each([
     ["the stream ended without a verdict", undefined, [], false, []],
     ["the stream ended without a verdict after text", undefined, [TEXT], true, []],

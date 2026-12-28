@@ -11027,7 +11027,7 @@ export async function pump(
         settleOpenEarlyRows()
         closeOpenSpans()
         // Closing the spans can show buffered reasoning, which counts as output.
-        const refused = verdict && ((replaySafety.untouched && !unreadWork) || verdict.retryable === false || verdict.origin === "auth")
+        const refused = verdict && ((replaySafety.untouched && !unreadWork) || isFinalVerdict(verdict) || verdict.origin === "auth")
         if (!refused) throw cut
         trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
         throw finalizeFailure(verdict)
