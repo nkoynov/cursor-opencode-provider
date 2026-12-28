@@ -12,6 +12,7 @@
  */
 
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { sentMessageId, setHostMessageId } from "../host-message-ids.js"
 
 type Rec = Record<string, unknown>
 const rec = (value: unknown): Rec | undefined =>
@@ -57,7 +58,9 @@ function toolResult(part: Rec): Rec[] {
  * tool results carry over (tool results keep their `providerMetadata`, so a
  * recorded failure stays a failure). Media is not imported.
  */
-export function hookPrompt(system: readonly unknown[] | undefined, messages: readonly unknown[] | undefined): LanguageModelV3Prompt {
+export function hookPrompt(
+  system: readonly unknown[] | undefined, messages: readonly unknown[] | undefined, sessionID?: string,
+): LanguageModelV3Prompt {
   const prompt: Array<Record<string, unknown>> = []
   const systemText = (system ?? []).map((part) => textOf(rec(part)?.text ?? part)).filter(Boolean).join("\n\n")
   if (systemText) prompt.push({ role: "system", content: systemText })
@@ -73,7 +76,11 @@ export function hookPrompt(system: readonly unknown[] | undefined, messages: rea
       case "user": {
         const parts = content.filter((part) => part.type === "text" && typeof part.text === "string" && part.text)
           .map((part) => ({ type: "text", text: part.text }))
-        if (parts.length) prompt.push({ role: "user", content: parts })
+        if (parts.length) {
+          const user = { role: "user", content: parts }
+          setHostMessageId(user, sentMessageId(sessionID, message.id))
+          prompt.push(user)
+        }
         break
       }
       case "assistant": {

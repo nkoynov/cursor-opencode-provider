@@ -50,6 +50,8 @@ import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { RUNNING_TOOL_CAP_MS, sessionActivity } from "../src/activity.js"
 import { notifyHostInterrupt, onHostInterrupt } from "../src/host-interrupt.js"
+import { matchHostMessages, hostMessageId, sentMessageId, sentMessageSince, setHostMessageId } from "../src/host-message-ids.js"
+import { isStoppedMessage, missingStoppedMessages, noteTurnMessages, resetStoppedMessagesForTests, stopTurnMessages } from "../src/stopped-request.js"
 import { discardPendingCursorImage, stageCursorImage } from "../src/image-staging.js"
 import { hostPlansDir, opencode2PlanDir, opencodeProjectDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
 import { openChildTranscript } from "../src/runtime-files.js"
@@ -71,6 +73,7 @@ import type {
   PermissionAssertInput,
 } from "../src/opencode2/types.js"
 import type { ModelInfo } from "../src/models.js"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { withTempHostCache } from "./host-cache.js"
 import { heldTimers } from "./short-timers.js"
 import { settles, waitUntil } from "./wait-until.js"
@@ -892,11 +895,13 @@ function fakeContext(events: readonly unknown[] = []) {
     hook: async (name: string, callback: (input: any) => any, options?: { providerID?: string }) => {
       // Mirror the host's ModelHookOptions scoping: a scoped hook skips events
       // for any other provider (opencode `packages/core/src/plugin/hooks.ts`).
-      hooks.set(`${domain}.${name}`, (input: any) =>
+      // The host runs all of a name in the order they were registered.
+      const earlier = hooks.get(`${domain}.${name}`)
+      const run = (input: any) =>
         options?.providerID !== undefined && options.providerID !== input?.model?.providerID
           ? undefined
-          : callback(input),
-      )
+          : callback(input)
+      hooks.set(`${domain}.${name}`, earlier ? async (input: any) => { await earlier(input); return run(input) } : run)
       return registration(`${domain}.${name}`)
     },
   })
@@ -3060,6 +3065,108 @@ describe("opencode2 setup", () => {
       setHostCacheDirOverride(undefined)
       rmSync(cacheDir, { recursive: true, force: true })
     }
+  })
+
+  describe("OpenCode's message ids", () => {
+    const text = (value: string) => [{ type: "text", text: value }]
+    const model = { providerID: "cursor" }
+    const messages = [
+      { id: "msg_a", role: "user", content: text("Write the essay") },
+      { id: "msg_note", role: "user", content: text("The working directory has changed.") },
+      { id: "msg_b", role: "user", content: text("What is two plus two?") },
+    ]
+    const cursor = messages.map(({ role, content }) => ({ role, content })) as LanguageModelV3CallOptions["prompt"]
+    const known = (options: Record<string, unknown>) => {
+      const prompt = structuredClone(cursor)
+      matchHostMessages({ prompt, providerOptions: { cursor: options } } as LanguageModelV3CallOptions, "s-ids")
+      return prompt.map(hostMessageId)
+    }
+
+    test.each(["context", "generate"])("%s hands on those of the messages the user sent, and no other", async (name) => {
+      const { ctx, hooks } = fakeContext()
+      await setupPlugin(ctx)
+      for (const messageID of ["msg_a", "msg_b"]) await hooks.get("session.prompt")!({ sessionID: "s-ids", messageID, prompt: { text: "Write" } })
+      const event: any = { sessionID: "s-ids", agent: "build", model, system: [], tools: {}, messages: structuredClone(messages) }
+      await hooks.get(`session.${name}`)!(event)
+      expect(known(event.options)).toEqual(["msg_a", undefined, "msg_b"])
+      const other: any = { ...event, sessionID: "s-fork", messages: structuredClone(messages), options: {} }
+      await hooks.get(`session.${name}`)!(other)
+      expect(known(other.options)).toEqual([undefined, undefined, undefined])
+    })
+
+    test("an empty prompt resumes what the user stopped, and is no message", async () => {
+      const { ctx, hooks } = fakeContext()
+      await setupPlugin(ctx)
+      const send = (messageID: string, prompt: object, metadata?: object) => hooks.get("session.prompt")!({ sessionID: "s-ids", messageID, prompt, metadata })
+      await send("msg_a", { text: "Write the essay" })
+      const event: any = { sessionID: "s-ids", agent: "build", model, system: [], tools: {}, messages: structuredClone(messages) }
+      await hooks.get("session.context")!(event)
+      const prompt = structuredClone(cursor)
+      matchHostMessages({ prompt, providerOptions: { cursor: event.options } } as LanguageModelV3CallOptions, "s-ids")
+      try {
+        for (const [more, resumes] of [[{ files: [{ uri: "data:," }] }, false], [{ agents: [{ name: "plan" }] }, false], [{ skills: [{ id: "pdf" }] }, false],
+          [{ metadata: { attachments: [{ path: "/tmp/shot.png", name: "shot.png" }] } }, false], [{ metadata: { attachments: [] } }, true], [{}, true]] as const) {
+          const { metadata, ...lists } = more as { metadata?: object }
+          noteTurnMessages("s-ids", [prompt[0]!], { at: 10, checkpoint: undefined, goesOn: false })
+          stopTurnMessages("s-ids", Date.now() + 1)
+          const before = Date.now() - 1
+          await send(`msg_${JSON.stringify(more)}`, { text: "", ...lists }, metadata)
+          expect(isStoppedMessage("s-ids", "msg_a")).toBe(!resumes)
+          expect(sentMessageId("s-ids", `msg_${JSON.stringify(more)}`) !== undefined && sentMessageSince("s-ids", before)).toBe(!resumes)
+        }
+      } finally {
+        resetStoppedMessagesForTests()
+      }
+    })
+
+    test("a file sent alone is no Resume when native media takes it out of the prompt", async () => {
+      await withTempHostCache(async (cacheDir) => {
+        const id = "gemini-4-neon"
+        await writeCache(cacheDir, { models: [{ ...baseModel, id }], fetchedAt: Date.now(), schemaVersion: MODEL_CACHE_SCHEMA_VERSION })
+        const { ctx, hooks } = fakeContext()
+        ctx.options.nativeMedia = { originalImages: true }
+        ctx.session.get = async () => ({ id: "s-ids", model: { providerID: "cursor", id }, location: { directory: cacheDir } })
+        const cleanup = await setupPlugin(ctx)
+        const essay = structuredClone(cursor[0]!)
+        setHostMessageId(essay, "msg_a")
+        try {
+          noteTurnMessages("s-ids", [essay], { at: 10, checkpoint: undefined, goesOn: false })
+          stopTurnMessages("s-ids", Date.now() + 1)
+          const request = { sessionID: "s-ids", messageID: "msg_file", delivery: "steer", metadata: {},
+            prompt: { text: "", files: [{ name: "item.png", uri: "data:image/png;base64,iVBORw0KGgoB" }] } }
+          await hooks.get("session.prompt")!(request)
+          expect(request.prompt.files).toEqual([])
+          expect(isStoppedMessage("s-ids", "msg_a")).toBe(true)
+        } finally {
+          resetStoppedMessagesForTests()
+          await cleanup()
+        }
+      })
+    })
+
+    test("a turn that failed at Cursor is not the one stopped once another provider answers", async () => {
+      const { ctx, hooks } = fakeContext()
+      await setupPlugin(ctx)
+      await hooks.get("session.prompt")!({ sessionID: "s-ids", messageID: "msg_a", prompt: { text: "Write" } })
+      const event: any = { sessionID: "s-ids", agent: "build", model, system: [], tools: {}, messages: structuredClone(messages) }
+      await hooks.get("session.context")!(event)
+      const prompt = structuredClone(cursor)
+      matchHostMessages({ prompt, providerOptions: { cursor: event.options } } as LanguageModelV3CallOptions, "s-ids")
+      const start = { liveStart: 2, checkpoint: Uint8Array.of(1) }
+      const stopped = () => missingStoppedMessages("s-ids", prompt, start).map(({ message }) => prompt.indexOf(message))
+      const failed = () => noteTurnMessages("s-ids", [prompt[0]!], { at: 10, checkpoint: start.checkpoint, goesOn: false })
+      try {
+        failed()
+        await hooks.get("session.context")!({ ...event, model: { providerID: "openai" }, options: {} })
+        stopTurnMessages("s-ids", 20)
+        expect(stopped()).toEqual([])
+        failed()
+        stopTurnMessages("s-ids", 20)
+        expect(stopped()).toEqual([0])
+      } finally {
+        resetStoppedMessagesForTests()
+      }
+    })
   })
 
   test("the session context carries the active host agent into provider options", async () => {

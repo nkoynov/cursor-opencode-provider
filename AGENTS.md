@@ -565,9 +565,33 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   Runs.
 - Fork lost request: carry it only into a Run whose prompt still holds its live
   text (first text part), so a helper Run or a reverted message does not get it.
-  A Stop drops it also with no open Run (OpenCode's retry wait). A steer Cursor
+  A Stop drops it also with no open Run (OpenCode's retry wait); what the user asked
+  then goes on as a stopped request (below). A steer Cursor
   did not take, sent as a follow-up Run, and a model-fallback reply are recorded
   too; an override reply is not carried.
+- Fork: a request the user stopped (`src/stopped-request.ts`) is never sent live
+  again, also when the host lists it unanswered in front of the next message. When
+  Cursor's checkpoint lacks it, the user's next message tells the model once, in
+  `<stopped_request>`; a wake doesn't, and doesn't go on with a stopped tool step. A
+  history Cursor gets marks it in place, a compaction's import included. A message
+  Cursor took mid-turn is one too, also when Cursor then ends the stopped turn itself,
+  but only once the user has sent another: OpenCode's TUI stops with `resume`, and the
+  host then delivers what waited by itself. A request with nothing newer behind it goes
+  out again and is no longer stopped. An empty prompt is T3's Resume: OpenCode runs the
+  session for it but doesn't list it, so the `prompt` hook forgets all that was stopped
+  in the session, the turn in progress included. A request a wake left out since the
+  Stop is then in neither the checkpoint nor the live turn. A call that
+  waits for Cursor to end a stopped Run counts as the turn in progress; stopped too, it
+  ends without a Run. After a safety-filter rollback only what the restored checkpoint
+  lacks is told again.
+  Memory only, and never part of the remembered request: an older build would send
+  what a snapshot holds as a live request.
+- Fork: such a message is known by OpenCode 2's id alone, never by its text, place or
+  time. The AI SDK call drops the ids, so the `context` and `generate` hooks send them
+  as an option, as their last change to the messages, and `doStream` matches them
+  first (`src/host-message-ids.ts`). Only the `prompt` hook tells which messages the user
+  sent; OpenCode's own notes are user messages with an id too. A message without an
+  id or with an uncertain match (OpenCode 1.x) is handled as if nothing was stopped.
 - Host notes and detached media beside tool results continue that Run. Inject
   instructions as `user_context`, keep acknowledgements and ordered fallback,
   and reserve hook context for notices about a result. Never use `system_context`.

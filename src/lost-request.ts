@@ -95,7 +95,8 @@ export function carryLostRequest(input: {
   if (input.text === record.latest || input.text === ".") return record.text
   // The host already resends the lost text ahead of this one (OpenCode 1.x
   // merges user messages left without a reply into one live turn).
-  if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)
+  // It is further down when a wake that left out a stopped request failed, and the user then resumed.
+  if (input.text === record.text || `\n\n${input.text}\n\n`.includes(`\n\n${record.text}\n\n`)
     || input.text.startsWith(`${record.text}\n<system-reminder>`)) return input.text
   map.delete(input.sessionKey)
   return `${record.text}\n\n${input.text}`

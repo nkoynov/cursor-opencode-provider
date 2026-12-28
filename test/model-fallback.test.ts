@@ -60,6 +60,8 @@ import { markShellCompletionSeen, resetShellCompletionsForTests, trackNativeShel
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { ALREADY_ANSWERED } from "../src/protocol/quiet-turn.js"
+import { noteSentMessage, setHostMessageId } from "../src/host-message-ids.js"
+import { noteCheckpointedMessages, noteTurnMessages, stopTurnMessages } from "../src/stopped-request.js"
 import { hostReader } from "./host-reader.js"
 
 beforeAll(() => setMinSummaryCharsForTests(1))
@@ -1128,6 +1130,44 @@ describe("the turn after a stop", () => {
       await run([...history, user(reply), assistant("ok"), user("And now?")])
       expect(runText(cursor.runs[2])).toStartWith("And now?")
       for (const report of [REPORT, second]) expect(runText(cursor.runs[2])).not.toContain(report)
+    } finally {
+      cursor.restore()
+    }
+  })
+
+  it.each([true, false].flatMap((held) => ["continue with opus 4.8", "Fix it in src/app.ts instead"].map((reply) => ({ held, reply }))))(
+    "tells of a request the user stopped before that turn as Cursor's checkpoint needs it (held: $held), then takes \"$reply\"", async ({ held, reply }) => {
+    const cursor = fakeCursorRuns([stoppedInReadStep(), cleanTurn("ok"), cleanTurn("done")])
+    try {
+      const { sessionKey, base } = checkpointedSession()
+      const sent = (text: string) => {
+        const message = user(text)
+        noteSentMessage(sessionKey, text)
+        setHostMessageId(message, text)
+        return message
+      }
+      const essay = sent("Write the essay")
+      noteTurnMessages(sessionKey, [essay] as Prompt, { at: 1, checkpoint: undefined, goesOn: false })
+      if (held) noteCheckpointedMessages(sessionKey, base)
+      stopTurnMessages(sessionKey, 2)
+      const run = (prompt: unknown[]) => stepParts(sessionKey, prompt.map((message) => message === asked ? essay : message) as Prompt, { "x-opencode-session": sessionKey })
+      const asked = user("Write the essay")
+      const stopped = await stoppedHistory((prompt) => run([...prompt.slice(0, -1), asked, prompt.at(-1)]))
+      const history = [...stopped.slice(0, 3), asked, ...stopped.slice(3)]
+      const settled = await run(history)
+      expect(cursor.runs).toHaveLength(1)
+      const left = { role: "assistant", content: settled.flatMap((part) => part.type === "reasoning-delta" ? [{ type: "reasoning", text: part.delta }] : []) }
+      expect(left.content).toHaveLength(1)
+
+      await run([...history, left, sent(reply)])
+      const request = reply.startsWith("continue") ? "Read README.md" : reply
+      for (const [index, text] of [[0, "Read README.md"], [1, request]] as const) {
+        expect(runText(cursor.runs[index])).toMatch(held ? /^(?!<stopped_request>)/ : /^<stopped_request>/)
+        expect(runText(cursor.runs[index]).replace(/^<stopped_request>[^]*<\/stopped_request>\s+/, "")).toStartWith(text)
+        expect(runText(cursor.runs[index]).split("Write the essay")).toHaveLength(held ? 1 : 2)
+      }
+      await run([...history, left, sent(reply), assistant("ok"), sent("And now?")])
+      expect(runText(cursor.runs[2])).toStartWith("And now?")
     } finally {
       cursor.restore()
     }
