@@ -2328,7 +2328,7 @@ describe("host calls still running when the Run dies", () => {
     ["held", "clean-close", undefined, "cursor-run-call"], ["held", "clean-close", undefined, "appended-user"],
     ["held", "clean-close", undefined, "unknown-frame"], ["held", "clean-close", undefined, "catalog-started"],
     ["held", "clean-close", undefined, "catalog-invalid"], ["held", "final", undefined, "appended-user"],
-    ["held", "kv-final", undefined, undefined], ["held", "none", undefined, undefined],
+    ["held", "kv-final", undefined, undefined], ["open", "kv-final", undefined, undefined], ["held", "none", undefined, undefined],
     ["held", "null-error", undefined, undefined], ["open", "null-error", undefined, undefined],
     ["held", "reset", "provider-exec", undefined], ["ordered", "reset", "provider-exec", undefined],
     ["held", "reset", "handshake-without-write", undefined], ["held", "clean-close", undefined, "host-exec-abort"],
@@ -2352,7 +2352,10 @@ describe("host calls still running when the Run dies", () => {
           expect(error).toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
         }
         // Cursor's own final error wins over the provider's refusal.
-        if (cut === "final" || cut === "kv-final") expect((error as APICallError).message).not.toContain("continue")
+        if (cut === "final" || cut === "kv-final") {
+          expect(error).toMatchObject({ statusCode: 403 })
+          expect((error as APICallError).message).toContain("permission_denied")
+        }
         else if (cut !== "invalid-argument" && cut !== "null-error") expect((error as APICallError).message).toContain("continue")
         const why = { "provider-exec": "provider-answered-exec id=90", "handshake-without-write": "provider-answered-exec id=90" }
         if (before && before in why) expect((error as APICallError).message).toContain(why[before as keyof typeof why])
@@ -2393,6 +2396,9 @@ describe("host calls still running when the Run dies", () => {
         if (outcome === "continue") {
           expect((error as APICallError).message).toContain("continue")
           expect((error as APICallError).message).not.toContain("on-demand")
+        } else if (cut === "free") {
+          expect(error).toMatchObject({ statusCode: 400 })
+          expect((error as APICallError).message).toStartWith("Cursor treats this account as Free")
         } else if (cut === "limit") {
           expect(error).toMatchObject({ statusCode: 429 })
           expect((error as APICallError).message).toContain("on-demand limit by $800 per month")
@@ -3136,6 +3142,78 @@ describe("a Run lost while the host ran its call", () => {
       }))
   }
 
+  for (const when of ["after the result", "while the tool runs", "while the tool runs and the reply drains"] as const) {
+    it(`shows a refusal hidden behind a failed reply ${when}, and gives the next message the finished result`, async () => {
+      await withTempHostCache(async (root) => {
+        const key = `ses_hidden_refusal_${when}`
+        const requests: Request[] = []
+        let first!: http2.ServerHttp2Stream
+        const refuse = () => {
+          first.write(frame(encodeMessage("AgentServerMessage", {
+            kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })))
+          const end = frame(Buffer.from(JSON.stringify({ error: FREE_ACCOUNT_ERROR })), 2)
+          // The drain can fail before the stream reports its end.
+          if (when === "while the tool runs and the reply drains") first.write(end)
+          else first.end(end)
+        }
+        scripted = (stream, message) => {
+          const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+          if ((message.exec_client_message as { shell_result?: unknown } | undefined)?.shell_result) return refuse()
+          if (!message.run_request) return
+          requests.push(message.run_request as Request)
+          if (requests.length === 1) {
+            first = stream
+            send({ conversation_checkpoint_update: checkpointOf(1) })
+            send({ exec_server_message: { id: 1, shell_args: { command: "echo first", tool_call_id: "first" } } })
+            return
+          }
+          send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+          send({ interaction_update: { turn_ended: {} } })
+          stream.end()
+        }
+        cacheHttp2SessionForTests(ORIGIN, client)
+        const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+          workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+        const prompt: Prompt = [user("Run the command")]
+        const options: LanguageModelV3CallOptions = { prompt, headers: { "x-opencode-session-id": key },
+          tools: [{ type: "function", name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }] }
+        const parts = await read(model, options)
+        const held = sessionManager.findOpenByOpenCodeSessionId(key)!
+        const transport = held.stream
+        const write = transport.write.bind(transport)
+        transport.waitForDrain = async () => {
+          await Bun.sleep(20)
+          throw new Error("stream reset while draining")
+        }
+        transport.write = (bytes) => decodeMessage<{ kv_client_message?: unknown }>("AgentClientMessage", bytes).kv_client_message
+          ? when === "while the tool runs and the reply drains" ? false : (async () => {
+            while (!transport.isClosed()) await Bun.sleep(1)
+            return await write(bytes) !== false
+          })()
+          : write(bytes)
+        if (when !== "after the result") {
+          refuse()
+          await waitUntil(() => held.closed)
+        }
+        append(prompt, parts, "first completed")
+        const error = await read(model, options).catch((caught: unknown) => caught)
+        expect(APICallError.isInstance(error)).toBe(true)
+        expect(error).toMatchObject({ statusCode: 400, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+        expect((error as Error).message).toStartWith("Cursor treats this account as Free")
+        expect(requests).toHaveLength(1)
+
+        prompt.push(user("Is it back?"))
+        await read(model, options)
+        expect(requests).toHaveLength(2)
+        expect(requests[1]!.conversation_state?.length ?? 0).toBe(0)
+        const seed = seedText(requests[1]!.action.user_message_action)
+        expect(seed.match(/first completed/g)).toHaveLength(1)
+        expect(seed).toContain("Is it back?")
+        await settleRunSavesForTests()
+      })
+    }, 30_000)
+  }
+
   it("resumes the checkpoint when the host interrupted the lost call, or history has no result for it", () =>
     withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
       await lose()
@@ -3543,8 +3621,10 @@ describe("Run errors as the host sees them", () => {
     })
   })
 
+  const OPAQUE = { tool_call_started: { call_id: "own", tool_call: { web_search_tool_call: { args: { search_term: "tides" } } } } }
   /** One Run whose KV request is followed at once by `end`; the reply meets the stream only after Cursor closed it. */
-  const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, shown?: string) => {
+  const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, before: Record<string, unknown>[] = []) => {
+    const parts: LanguageModelV3StreamPart[] = []
     let opened = 0
     let runError: unknown
     await withTempHostCache(async (root) => {
@@ -3558,7 +3638,7 @@ describe("Run errors as the host sees them", () => {
           run.end()
           return
         }
-        if (shown) send({ interaction_update: { text_delta: { text: shown } } })
+        for (const update of before) send({ interaction_update: update })
         send({ kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })
         run.end(end ? frame(Buffer.from(JSON.stringify(end)), 2) : undefined)
       }
@@ -3577,14 +3657,16 @@ describe("Run errors as the host sees them", () => {
         return await write(bytes) !== false
       }
       try {
-        for (const reader = hostReader(stream); !(await reader.read()).done;) { /* drain */ }
+        const reader = hostReader(stream)
+        for (let step = await reader.read(); !step.done; step = await reader.read()) parts.push(step.value)
       } catch (error) {
         runError = error
       } finally {
         await settleRunSavesForTests()
       }
     })
-    return { error: runError as APICallError | undefined, opened }
+    const shown = parts.flatMap(part => part.type === "text-delta" || part.type === "reasoning-delta" ? [part.delta] : []).join("")
+    return { error: runError as APICallError | undefined, opened, shown }
   }
 
   it.each([
@@ -3601,18 +3683,91 @@ describe("Run errors as the host sees them", () => {
     expect(opened).toBe(1)
   }, 30_000)
 
+  const HIGH_LOAD = { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails",
+    value: Buffer.from([0x08, 41, 0x12, 13, 0x0a, 9, ...Buffer.from("High Load"), 0x20, 0x01]).toString("base64") }] }
+  it.each([
+    ["an account on Free", FREE_ACCOUNT_ERROR, "Cursor treats this account as Free", 2],
+    ["High Load", HIGH_LOAD, "Cursor has no capacity", 3],
+  ])("shows a refusal of %s behind a failed reply also on a Run resumed after a cut", async (label, refusal, text, runsOpened) => {
+    await withTempHostCache(async (root) => {
+      const key = `ses_resumed_refusal_${label}`
+      let opened = 0
+      const patched = new Set<unknown>()
+      scripted = (run, message) => {
+        if (!message.run_request) return
+        const send = (value: Record<string, unknown>) => run.write(frame(encodeMessage("AgentServerMessage", value)))
+        if (++opened === 1) {
+          send({ interaction_update: OPAQUE })
+          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 9) })
+          run.end(frame(Buffer.from('{"error":{"code":"unavailable"}}'), 2))
+          return
+        }
+        void (async () => {
+          const current = () => sessionManager.findOpenByOpenCodeSessionId(key)?.stream
+          await waitUntil(() => !!current() && !patched.has(current()))
+          const transport = current()!
+          patched.add(transport)
+          const write = transport.write.bind(transport)
+          transport.write = async (bytes) => {
+            while (!transport.isClosed()) await Bun.sleep(1)
+            return await write(bytes) !== false
+          }
+          send({ kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })
+          run.end(frame(Buffer.from(JSON.stringify({ error: refusal })), 2))
+        })()
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+        workspaceRoot: root, retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
+        headers: { "x-opencode-session-id": key },
+      })
+      patched.add(sessionManager.findOpenByOpenCodeSessionId(key)!.stream)
+      const error = await (async () => {
+        for (const reader = hostReader(stream); !(await reader.read()).done;) { /* drain */ }
+      })().catch((caught: unknown) => caught)
+      await settleRunSavesForTests()
+      expect(APICallError.isInstance(error)).toBe(true)
+      expect(error).toMatchObject({ statusCode: 400, isRetryable: false })
+      expect((error as Error).message).toStartWith(text)
+      expect(opened).toBe(runsOpened)
+    })
+  }, 30_000)
+
   it("retries a refusal Cursor calls temporary, though a reply met the closed stream", async () => {
     const { error, opened } = await replyAfterClose("ses_reply_after_temporary", { error: { code: "unavailable" } })
     expect(error).toBeUndefined()
     expect(opened).toBe(2)
   }, 30_000)
 
+  const TEXT = { text_delta: { text: "Looking into it." } }
+  const THINKING = { thinking_delta: { text: "Looking into it." } }
+  const LOGGED_OUT = { code: "unauthenticated" }
   it.each([
-    ["the stream ended without a verdict", undefined, undefined],
-    ["the Run had already answered", { error: FREE_ACCOUNT_ERROR }, "Looking into it."],
-  ])("keeps the write error when %s", async (label, end, shown) => {
-    const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, shown)
+    ["an account on Free", "text", FREE_ACCOUNT_ERROR, [TEXT], 400, "Cursor treats this account as Free"],
+    ["a team spend limit", "text", JSON.parse(TEAM_LIMIT_END).error, [TEXT], 429, "Your team has reached its usage limit"],
+    ["a rejected login", "text", LOGGED_OUT, [TEXT], 401, "Cursor authentication failed"],
+    ["an account on Free", "reasoning", FREE_ACCOUNT_ERROR, [THINKING], 400, "Cursor treats this account as Free"],
+  ])("shows Cursor's refusal of %s behind a failed reply after %s, which stays", async (label, kind, refusal, before, statusCode, text) => {
+    const { error, opened, shown } = await replyAfterClose(`ses_reply_after_${kind}_${label}`, { error: refusal }, before)
+    expect(error).toMatchObject({ statusCode, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect(error!.message).toContain(text)
+    expect(shown).toBe("Looking into it.")
+    expect(opened).toBe(1)
+  }, 30_000)
+
+  it.each([
+    ["the stream ended without a verdict", undefined, [], false],
+    ["the stream ended without a verdict after text", undefined, [TEXT], true],
+    ["a temporary refusal follows text", { error: { code: "unavailable" } }, [TEXT], true],
+    ["a temporary refusal follows reasoning", { error: { code: "unavailable" } }, [THINKING], false],
+    ["a temporary refusal follows Cursor's own work", { error: { code: "unavailable" } }, [OPAQUE], false],
+  ])("handles the Run as cut off when %s", async (label, end, before, hostRetries) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, before)
     expect(error!.message).toContain("no longer writable")
+    expect(error!.isRetryable).toBe(hostRetries)
     expect(opened).toBe(1)
   }, 30_000)
 

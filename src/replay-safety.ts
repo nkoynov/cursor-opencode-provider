@@ -540,13 +540,13 @@ export class AttemptReplaySafety {
     trace(`replay barrier: reason=${reason} sessionId=${this.sessionId}`)
   }
 
-  /** The Run has shown and done nothing yet. */
+  /** This attempt has shown and done nothing yet, whatever the Run it resumes did. */
   get untouched(): boolean {
-    return this.barrierReason === undefined && !this.stateful
+    return this.barrierReason === undefined
   }
 
   applyTo(failure: CursorProviderError): CursorProviderError {
-    failure.replaySafe = this.untouched && failure.replaySafe
+    failure.replaySafe = this.untouched && !this.stateful && failure.replaySafe
     if (this.barrierReason) {
       failure.replayBarrier = this.stateful ? "stateful" : "output-only"
       if (!this.otherBarrier && this.barrierExecs.size === 0) failure.replayBarrierRebuildable = true

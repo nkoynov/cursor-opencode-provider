@@ -250,9 +250,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   the title alone: the same enum carries spend limits. Among
   named enums only High Load is a capacity refusal (`isCapacityFailure`); other
   enums keep the Connect code's status and the normal retry budget.
-- Fork: when a reply fails because Cursor closed the stream, and the Run has
-  shown and done nothing (`AttemptReplaySafety.untouched`), the pump reads on to
-  the end frame and reports Cursor's refusal instead of the write error.
+- Fork: when a reply fails because Cursor closed the stream, the pump reads on to
+  the end frame and reports Cursor's refusal instead of the write error. Once the
+  attempt has shown or done something (`AttemptReplaySafety.untouched`) only a final
+  refusal counts; a temporary one is still handled as a cut Run.
 - Fork: a capacity refusal without a final verdict (`isCapacityFailure`) gets six
   attempts per turn with a longer backoff, counted apart from the shared CLI retry
   budget, before it ends as final; an explicit `retry.maxAttempts` caps both

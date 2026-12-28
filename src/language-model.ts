@@ -1646,7 +1646,7 @@ export function createCursorLanguageModel(
           reserveRetry(retryBudget, failure, retryPolicy.maxAttempts)
           throw hostRetryError(failure, true)
         } catch (terminal) {
-          throw hostFacingError(terminal)
+          throw hostFacingError(terminal, { modelId })
         }
       }
     }
@@ -2946,10 +2946,9 @@ async function doStreamImpl(
         .flatMap((sessionId) => sessionManager.lostRun(sessionId) ?? [])
       for (const run of lostRuns) await settleLostRunFrames(run)
       const now = Date.now()
-      const verdicts = [
-        ...lostRuns.map((run) => ({ run, failure: run.closeError })),
-        ...lostRuns.map((run) => ({ run, failure: queuedFinalVerdict(run) })),
-      ].flatMap(({ run, failure }) => failure && isFinalVerdict(failure) ? [{ run, failure }] : [])
+      // Cursor's own verdict before the error of a write that failed on the stream it had closed.
+      const verdicts = lostRuns.map((run) => ({ run, failure: queuedFinalVerdict(run) ?? run.closeError }))
+        .flatMap(({ run, failure }) => failure && isFinalVerdict(failure) ? [{ run, failure }] : [])
       const finalVerdict = verdicts.find(({ run, failure }) => !staleLimitVerdict(run, failure, now))?.failure
       if (finalVerdict) throw hostFacingError(finalVerdict, { modelId })
       const staleLimits = [...new Set(verdicts.map(({ run }) => run))]
@@ -10993,16 +10992,20 @@ export async function pump(
           trace(`pump: reply failed while host calls run (${e.message}); reading the Run's end`)
           continue
         }
-        // Cursor's refusal can lie unread when the reply meets the stream it closed.
-        const refusal = e.origin === "transport" && replaySafety.untouched && !session.hostInterrupted
+        // Cursor's refusal can lie unread when the reply meets the stream it closed. After output or work only
+        // a final one counts: a temporary one leaves the Run cut off, which repeats nothing.
+        const verdict = e.origin === "transport" && !session.hostInterrupted && !abortSignal?.aborted && !planTurnCancellationRequested
           ? await endStreamVerdict({ next: () => readSessionFrame(session) })
           : undefined
-        if (refusal) trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${refusal.message}`)
         // A failed reply must not hide what this attempt already showed or did.
-        const failure = finalizeFailure(refusal ?? e)
+        const cut = finalizeFailure(e)
         settleOpenEarlyRows()
         closeOpenSpans()
-        throw failure
+        // Closing the spans can show buffered reasoning, which counts as output.
+        const refused = verdict && (replaySafety.untouched || verdict.retryable === false || verdict.origin === "auth")
+        if (!refused) throw cut
+        trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
+        throw finalizeFailure(verdict)
       }
       if (requiredChannel) {
         failRunProtocol(`Cursor ${requiredChannel} request could not be handled`, RUN_REQUEST_UNSUPPORTED)

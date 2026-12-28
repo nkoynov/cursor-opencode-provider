@@ -30,6 +30,9 @@ import { settles, waitUntil } from "./wait-until.js"
 
 // Adapted from the throttling-relay tests in #77 (by @nkoynov).
 
+// ErrorDetails{error:ERROR_RATE_LIMITED_CHANGEABLE, details{title:"Model unavailable on Free", is_retryable:false}}
+const FREE_ACCOUNT_ERROR = { code: "resource_exhausted", details: [{ type: "aiserver.v1.ErrorDetails",
+  value: Buffer.from([0x08, 51, 0x12, 29, 0x0a, 25, ...Buffer.from("Model unavailable on Free"), 0x20, 0x00]).toString("base64") }] }
 const ORIGIN = "https://agentn.drain-test.cursor.sh"
 
 /**
@@ -43,7 +46,7 @@ async function startSlowCursor(
     endWithoutReading?: boolean | number
     refuseGzip?: boolean
     /** A Connect error code for every Run, or per Run index (undefined accepts that Run). */
-    refuseWith?: string | ((index: number) => string | undefined)
+    refuseWith?: string | Record<string, unknown> | ((index: number) => string | undefined)
   } = {},
 ) {
   const received: number[] = []
@@ -70,7 +73,7 @@ async function startSlowCursor(
     // A Connect error in an HTTP 200 body while the request is still uploading.
     const refuseCode = typeof options.refuseWith === "function" ? options.refuseWith(index) : options.refuseWith
     if (refuseCode) {
-      const refusal = encodeFrame(0x02, new TextEncoder().encode(JSON.stringify({ error: { code: refuseCode } })))
+      const refusal = encodeFrame(0x02, new TextEncoder().encode(JSON.stringify({ error: typeof refuseCode === "string" ? { code: refuseCode } : refuseCode })))
       return void setTimeout(() => stream.end(refusal), 100)
     }
     // A number ends only that many first Runs.
@@ -289,10 +292,11 @@ describe("Run write drain", () => {
   }, 15_000)
 
   it.each([
-    ["permission_denied", false],
-    ["unavailable", true],
-  ] as const)("keeps Cursor's own verdict for a Run it refuses in the body during the upload (%s)", async (code, retryable) => {
-    fake = await startSlowCursor(200_000, { refuseWith: code })
+    ["permission_denied", false, undefined],
+    ["unavailable", true, undefined],
+    ["Free and refuses composer-2.5", false, FREE_ACCOUNT_ERROR],
+  ] as const)("keeps Cursor's own verdict for a Run it refuses in the body during the upload (%s)", async (code, retryable, refusal) => {
+    fake = await startSlowCursor(200_000, { refuseWith: refusal ?? code })
     const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-upload-refused-"))
     const previousCache = getHostCacheDirOverride()
     try {
