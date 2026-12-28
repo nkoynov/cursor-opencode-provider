@@ -929,6 +929,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       if (sameModels(shared.models, catalog.models)) {
         loadedCatalog = shared
         sharedCacheStamp = stamp
+        catalogNeedsRecheck = false
         resetRefreshBackoff()
         return
       }
@@ -941,6 +942,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (!await publishModels(shared.models, live) || !live()) return
           loadedCatalog = shared
           sharedCacheStamp = stamp
+          catalogNeedsRecheck = false
           resetRefreshBackoff()
           trace(`opencode2 models: adopted a newer shared catalog count=${shared.models.length}`)
         },

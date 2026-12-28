@@ -7989,7 +7989,7 @@ async function nextFrameWithSemanticDeadline(
       { transient: true, replaySafe: true, code: HEARTBEAT_ONLY_TIMEOUT },
     )
   }
-  const note = heartbeatOnlySilenceNote(session)
+  const note = session.childWaits?.size ? undefined : heartbeatOnlySilenceNote(session)
   if (note) trace(note)
   holdSemanticDeadlineForUpload(session)
   // This process may have been the slow one (a held write, a suspended laptop).

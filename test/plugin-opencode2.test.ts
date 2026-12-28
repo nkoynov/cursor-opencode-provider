@@ -2532,6 +2532,33 @@ describe("opencode2 setup", () => {
       })
     })
 
+    test("adopting a newer shared cache settles a failed activation recheck", async () => {
+      await withTempHostCache(async (cacheDir) => {
+        await seed(cacheDir, before, Date.now() - 60_000)
+        const bus = fakeEventBus()
+        const host = connectedContext()
+        host.ctx.event.subscribe = bus.subscribe
+        let requests = 0
+        await withFetch((url) => {
+          if (!url.endsWith("/AvailableModels")) return Response.json({})
+          requests++
+          return new Response("unavailable", { status: 400 })
+        }, async () => {
+          const cleanup = await setupPlugin(host.ctx)
+          try {
+            await waitUntil(() => requests > 0)
+            await Bun.sleep(20)
+            const rechecks = requests
+            await seed(cacheDir, after, Date.now())
+            await turn({ ...host, bus, cacheDir })
+            await waitUntil(() => host.inventory.models.has("cursor/gemini-4-neon-1m"))
+            await Bun.sleep(20)
+            expect(requests).toBe(rechecks)
+          } finally { await cleanup() }
+        })
+      })
+    })
+
     test("the first turn after expiry keeps a pick the shared cache already replaced", async () => {
       const discovery = deferred()
       let requests = 0
