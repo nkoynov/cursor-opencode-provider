@@ -1330,6 +1330,36 @@ function queuedFinalVerdict(run: LostRun): CursorProviderError | undefined {
   return undefined
 }
 
+/** A frame no pump handled, judged as the pump would; undefined when it cannot be decoded. */
+function analyzeUnreadFrame(payload: Uint8Array) {
+  let asm: Record<string, unknown>
+  try {
+    asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
+  } catch {
+    return undefined
+  }
+  const esm = asm.exec_server_message as Record<string, unknown> | undefined
+  const analysis = analyzeReplayFrame(payload, {
+    interactionUpdate: asm.interaction_update as Record<string, unknown> | undefined,
+    exec: esm,
+    kv: asm.kv_server_message as Record<string, unknown> | undefined,
+    execControl: asm.exec_server_control_message as Record<string, unknown> | undefined,
+    interactionQuery: asm.interaction_query as Record<string, unknown> | undefined,
+  })
+  return { esm, analysis }
+}
+
+/** Whether an unread frame tells of output or work that sending the Run again would repeat. */
+function unreadFrameBarsReplay(frame: Frame): boolean {
+  if (frame.flags & 0x02) return false
+  try {
+    const read = analyzeUnreadFrame(decodeFramePayload(frame))
+    return !read || !!read.analysis.barrier
+  } catch {
+    return true
+  }
+}
+
 /**
  * Fork: whether a lost held Run can go on from host history: its interrupted pass, continued by the frames the held
  * reader queued unread, recorded on a copy of its replay state as the pump would have recorded them, so the same rules
@@ -1359,20 +1389,9 @@ export function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string
       if (run.owedExecIds.has(abortId)) return "aborted-host-exec"
       continue
     }
-    let asm: Record<string, unknown>
-    try {
-      asm = decodeMessage<Record<string, unknown>>("AgentServerMessage", payload)
-    } catch {
-      return "unknown-or-malformed-frame"
-    }
-    const esm = asm.exec_server_message as Record<string, unknown> | undefined
-    const analysis = analyzeReplayFrame(payload, {
-      interactionUpdate: asm.interaction_update as Record<string, unknown> | undefined,
-      exec: esm,
-      kv: asm.kv_server_message as Record<string, unknown> | undefined,
-      execControl: asm.exec_server_control_message as Record<string, unknown> | undefined,
-      interactionQuery: asm.interaction_query as Record<string, unknown> | undefined,
-    })
+    const read = analyzeUnreadFrame(payload)
+    if (!read) return "unknown-or-malformed-frame"
+    const { esm, analysis } = read
     if (analysis.barrier === "display-tool-lifecycle") pass.recordToolLifecycle(analysis.toolLifecycle)
     else if (analysis.barrier) pass.markBarrier(analysis.barrier)
     if (analysis.barrier === "non-control-exec") pass.recordExec(esm?.id, esm ? extractExecDisplayCallId(esm) : undefined)
@@ -10994,15 +11013,21 @@ export async function pump(
         }
         // Cursor's refusal can lie unread when the reply meets the stream it closed. After output or work only
         // a final one counts: a temporary one leaves the Run cut off, which repeats nothing.
+        let unreadWork = false
+        const nextUnread = async () => {
+          const read = await readSessionFrame(session)
+          if (!read.done && unreadFrameBarsReplay(read.value)) unreadWork = true
+          return read
+        }
         const verdict = e.origin === "transport" && !session.hostInterrupted && !abortSignal?.aborted && !planTurnCancellationRequested
-          ? await endStreamVerdict({ next: () => readSessionFrame(session) })
+          ? await endStreamVerdict({ next: nextUnread })
           : undefined
         // A failed reply must not hide what this attempt already showed or did.
         const cut = finalizeFailure(e)
         settleOpenEarlyRows()
         closeOpenSpans()
         // Closing the spans can show buffered reasoning, which counts as output.
-        const refused = verdict && (replaySafety.untouched || verdict.retryable === false || verdict.origin === "auth")
+        const refused = verdict && ((replaySafety.untouched && !unreadWork) || verdict.retryable === false || verdict.origin === "auth")
         if (!refused) throw cut
         trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
         throw finalizeFailure(verdict)

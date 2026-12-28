@@ -3623,7 +3623,8 @@ describe("Run errors as the host sees them", () => {
 
   const OPAQUE = { tool_call_started: { call_id: "own", tool_call: { web_search_tool_call: { args: { search_term: "tides" } } } } }
   /** One Run whose KV request is followed at once by `end`; the reply meets the stream only after Cursor closed it. */
-  const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, before: Record<string, unknown>[] = []) => {
+  const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, before: Record<string, unknown>[] = [],
+    unread: Record<string, unknown>[] = []) => {
     const parts: LanguageModelV3StreamPart[] = []
     let opened = 0
     let runError: unknown
@@ -3640,6 +3641,7 @@ describe("Run errors as the host sees them", () => {
         }
         for (const update of before) send({ interaction_update: update })
         send({ kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })
+        for (const message of unread) send(message)
         run.end(end ? frame(Buffer.from(JSON.stringify(end)), 2) : undefined)
       }
       cacheHttp2SessionForTests(ORIGIN, client)
@@ -3736,8 +3738,11 @@ describe("Run errors as the host sees them", () => {
     })
   }, 30_000)
 
-  it("retries a refusal Cursor calls temporary, though a reply met the closed stream", async () => {
-    const { error, opened } = await replyAfterClose("ses_reply_after_temporary", { error: { code: "unavailable" } })
+  it.each([
+    ["alone", []],
+    ["behind a context probe nobody read", [{ exec_server_message: { id: 7, request_context_args: {} } }]],
+  ])("retries a refusal Cursor calls temporary, though a reply met the closed stream (%s)", async (label, unread) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_after_temporary_${label}`, { error: { code: "unavailable" } }, [], unread)
     expect(error).toBeUndefined()
     expect(opened).toBe(2)
   }, 30_000)
@@ -3759,13 +3764,14 @@ describe("Run errors as the host sees them", () => {
   }, 30_000)
 
   it.each([
-    ["the stream ended without a verdict", undefined, [], false],
-    ["the stream ended without a verdict after text", undefined, [TEXT], true],
-    ["a temporary refusal follows text", { error: { code: "unavailable" } }, [TEXT], true],
-    ["a temporary refusal follows reasoning", { error: { code: "unavailable" } }, [THINKING], false],
-    ["a temporary refusal follows Cursor's own work", { error: { code: "unavailable" } }, [OPAQUE], false],
-  ])("handles the Run as cut off when %s", async (label, end, before, hostRetries) => {
-    const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, before)
+    ["the stream ended without a verdict", undefined, [], false, []],
+    ["the stream ended without a verdict after text", undefined, [TEXT], true, []],
+    ["a temporary refusal follows text", { error: { code: "unavailable" } }, [TEXT], true, []],
+    ["a temporary refusal follows reasoning", { error: { code: "unavailable" } }, [THINKING], false, []],
+    ["a temporary refusal follows Cursor's own work", { error: { code: "unavailable" } }, [OPAQUE], false, []],
+    ["a temporary refusal follows Cursor's own work, unread as well", { error: { code: "unavailable" } }, [], false, [{ interaction_update: OPAQUE }]],
+  ])("handles the Run as cut off when %s", async (label, end, before, hostRetries, unread) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, before, unread)
     expect(error!.message).toContain("no longer writable")
     expect(error!.isRetryable).toBe(hostRetries)
     expect(opened).toBe(1)
