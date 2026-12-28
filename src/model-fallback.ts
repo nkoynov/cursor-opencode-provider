@@ -183,7 +183,7 @@ export function modelFallbackStopMessage(input: {
   if (input.toolsSwitched.length) {
     ran.push(`${input.toolsSwitched.map(describeToolRun).join(", ")} (by ${served}, before Cursor marked the switch)`)
   }
-  if (ran.length) lines.push(`Already ran in this turn: ${ran.join("; ")}.`)
+  if (ran.length) lines.push(`Already ran in this turn: ${ran.join("; ")}. Anything these calls saved or changed stays.`)
   lines.push(
     `Rephrase the request to try ${requested} again, or reply \`${fallbackOverridePhrase(input.servedModel)}\` `
       + `to let ${served} answer it this once.`,

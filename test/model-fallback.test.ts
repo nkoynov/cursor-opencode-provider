@@ -169,7 +169,7 @@ describe("accepting the other model once", () => {
     })
     expect(message).toContain("Cursor's safety filter switched this request from Claude Opus 5.5 to Claude Opus 4.8")
     expect(message).toContain("Nothing Claude Opus 4.8 wrote is kept in the conversation")
-    expect(message).toContain("Already ran in this turn: read `src/app.ts`; shell `npm test` (by Claude Opus 4.8, before Cursor marked the switch).")
+    expect(message).toContain("Already ran in this turn: read `src/app.ts`; shell `npm test` (by Claude Opus 4.8, before Cursor marked the switch). Anything these calls saved or changed stays.")
     expect(message).toContain("Rephrase the request to try Claude Opus 5.5 again, or reply `continue with opus 4.8`")
     const plain = modelFallbackStopMessage({ requestedModel: "claude-opus-5-5", servedModel: "Claude Opus 4.8", toolsKept: [], toolsSwitched: [] })
     expect(plain).not.toContain("Already ran")
