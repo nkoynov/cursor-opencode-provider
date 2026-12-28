@@ -46,7 +46,9 @@ let injected = 0
 let modelId = "composer-2.5"
 /** The held Run ends without taking what is injected. */
 let leavesSteers = false
-let ending: "eof" | "checkpoint" | "echo" | "ended" | "checkpoint+ended" = "eof"
+/** The held Run reads once more after what is injected, and is lost. */
+let readsAgain = false
+let ending: "eof" | "checkpoint" | "echo" | "ended" | "checkpoint+ended" | "echo+ended" = "eof"
 const savedProxy: Record<string, string | undefined> = {}
 
 const frame = (payload: Uint8Array, flags = 0) => {
@@ -117,7 +119,11 @@ beforeAll(async () => {
           injected++
           const injectionId = message.conversation_action.inject_context_action.injection_id
           if (!leavesSteers) send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { delivered: { step: 1 } } } } })
-          else {
+          if (readsAgain) {
+            send({ exec_server_message: { id: 2, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes-2" } } })
+            setTimeout(() => stream.end(), 60)
+          }
+          if (leavesSteers) {
             send({ interaction_update: { tool_call_completed: { call_id: "notes", tool_call: { tool_call_id: "notes", read_tool_call: { result: { success: { content: "NOTES" } } } } } } })
             send({ conversation_checkpoint_update: checkpoint(50 + id) })
             send({ interaction_update: { turn_ended: {} } })
@@ -125,7 +131,7 @@ beforeAll(async () => {
           }
         } else if (message.conversation_action?.cancel_action) {
           if (ending.startsWith("checkpoint")) send({ conversation_checkpoint_update: checkpoint(100 + id) })
-          if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
+          if (ending.startsWith("echo") && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
           if (ending.endsWith("ended")) send({ interaction_update: { turn_ended: {} } })
           stream.end()
         }
@@ -154,6 +160,7 @@ afterEach(async () => {
   injected = 0
   modelId = "composer-2.5"
   leavesSteers = false
+  readsAgain = false
   ending = "eof"
   resetHostSteersForTests()
 })
@@ -203,6 +210,9 @@ const live = (index = requests.length - 1) => {
   const block = /<stopped_request>[\s\S]*?<\/stopped_request>\n\n/.exec(text)?.[0] ?? ""
   return { block, rest: text.replace(block, "") }
 }
+const toolStep = (call: Awaited<ReturnType<typeof turn>>): LanguageModelV3Prompt => [
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: call!.toolCallId, toolName: call!.toolName, input: JSON.parse(call!.input) }] },
+  { role: "tool", content: [{ type: "tool-result", toolCallId: call!.toolCallId, toolName: call!.toolName, output: { type: "text", value: "NOTES" } }] }]
 const NOTE = user('<background-result kind="shell" id="sh_1" state="completed" command="make">\nBUILD-OK\n</background-result>')
 const COMPACTION = { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
 const BTW = { [CURSOR_SESSION_GENERATE_OPTION]: true }
@@ -481,27 +491,68 @@ describe("a request the user stopped", () => {
     expect(live().block).toMatch(/<message>\nWrite a poem\s+Make it short\n<\/message>/)
   })
 
-  it.each([false, true])("covers a message Cursor took from the host's inbox, unless the user withdrew it (%p)", async (withdrawn) => {
-    await turn([user("Hello")])
-    runs[1] = "waits"
+  /** Stops a Run that has just taken "Also delete temp files" from the host's inbox. */
+  async function stopWithInboxMessage(base: LanguageModelV3Prompt, meanwhile?: () => void): Promise<void> {
+    runs[requests.length] = "waits"
     let said = false
-    const running = turn([...HELLO, user("Wait for the job")], undefined, () => { said = true }).catch(() => undefined)
+    const running = turn([...base, user("Wait for the job")], undefined, () => { said = true }).catch(() => undefined)
     await waitUntil(() => said && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+    noteHostMessage(SESSION, "msg_steer", "Also delete temp files", Date.now())
     await waitUntil(() => announceHostSteer({ sessionID: SESSION, inboxID: "msg_steer", text: "Also delete temp files" }) !== false)
     await waitUntil(() => !!earlySteerRecords(SESSION)[0]?.delivered)
     await interrupt()
+    meanwhile?.()
     await running
     await settleRunSavesForTests()
-    if (withdrawn) {
-      forgetEarlySteerOfInbox(SESSION, "msg_steer")
-      forgetStoppedInboxMessage(SESSION, "msg_steer")
-    }
-    const next = [...HELLO, user("Wait for the job"), assistant("Some text"), user("Also delete temp files"), user("What is two plus two?")]
-    await turn(next)
-    expect(live().block.includes("Also delete temp files")).toBe(!withdrawn)
-    expect(live().rest.includes("Also delete temp files")).toBe(withdrawn)
-    await turn([...next, assistant("Some text"), user("Thanks")])
-    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Thanks/) })
+  }
+  const LISTED = [user("Wait for the job"), assistant("Some text"), user("Also delete temp files")]
+
+  it.each([["eof", false], ["eof", true], ["echo+ended", false], ["checkpoint", false]] as const)(
+    "covers a message Cursor took from the host's inbox, unless the user withdrew it (%s, %p)", async (how, withdrawn) => {
+      ending = how
+      await turn([user("Hello")])
+      await stopWithInboxMessage(HELLO)
+      if (withdrawn) {
+        forgetEarlySteerOfInbox(SESSION, "msg_steer")
+        forgetStoppedInboxMessage(SESSION, "msg_steer")
+      }
+      await turn([...HELLO, ...LISTED, user("What is two plus two?")])
+      expect(live().block.includes("Also delete temp files")).toBe(!withdrawn)
+      expect(live().rest.includes("Also delete temp files")).toBe(withdrawn)
+      await turn([...HELLO, ...LISTED, user("What is two plus two?"), assistant("Some text"), user("Thanks")])
+      expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Thanks/) })
+    })
+
+  it.each([["compaction", COMPACTION], ["side question", BTW]] as const)("is marked in the history a %s gets, with a message from the inbox", async (what, options) => {
+    await stopWithInboxMessage([])
+    await turn([...LISTED, ...(what === "side question" ? [user("btw what is 2+2?")] : [])], options)
+    const seed = seedText(requests[1]!.action.user_message_action)
+    expect(seed).toContain("<message>\nWait for the job\n</message>")
+    expect(seed).toContain("<message>\nAlso delete temp files\n</message>")
+    expect(seed.match(/Also delete temp files/g)).toHaveLength(1)
+  })
+
+  it("is a new request when a message from the inbox is undone while the Run still ends", async () => {
+    await turn([user("Hello")])
+    await stopWithInboxMessage(HELLO, () => noteHostRevert(SESSION, "msg_steer", Date.now()))
+    await turn([...HELLO, ...LISTED, user("Make it quick")])
+    expect(live().block).toContain("Wait for the job")
+    expect(live().block).not.toContain("Also delete temp files")
+    expect(live().rest).toMatch(/^Also delete temp files\s+Make it quick/)
+  })
+
+  it.each(["same text", "file"] as const)("is known by itself when the message undone behind it doesn't differ in time or text (%s)", async (what) => {
+    const file: Message = { role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: Buffer.from("%PDF-1.4\n%%EOF").toString("base64") }] }
+    const first = what === "file" ? file : user("Run the migration")
+    await turn([user("Hello")])
+    noteHostMessage(SESSION, "msg_first", what === "file" ? "" : "Run the migration", Date.now())
+    await Bun.sleep(2)
+    noteHostMessage(SESSION, "msg_second", "Run the migration", Date.now())
+    await stop([...HELLO, first, user("Run the migration")], "silent")
+    noteHostRevert(SESSION, "msg_second", Date.now())
+    await turn([...HELLO, first, user("What is two plus two?")])
+    expect(live().block).toContain(what === "file" ? "report.pdf" : "Run the migration")
+    expect(live().rest).toStartWith("What is two plus two?")
   })
 
   it("covers a message sent as a follow-up Run because the first one ended without it", async () => {
@@ -525,6 +576,49 @@ describe("a request the user stopped", () => {
     expect(live().block).toContain("<message>\nAlso delete temp files\n</message>")
     expect(live().block).not.toContain("Read the notes")
     expect(live().rest).not.toContain("Also delete temp files")
+  })
+
+  it("covers a failed request that a wake carried", async () => {
+    await turn([user("Hello")])
+    runs[1] = "failtext"
+    await turn([...HELLO, user("Write the essay")]).catch(() => undefined)
+    const woken = [...HELLO, user("Write the essay"), assistant("Some text"), NOTE]
+    await stop(woken, "silent")
+    expect(live().rest).toContain("Write the essay")
+    await turn([...woken, user("What did I ask?")])
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+    expect(live().rest).not.toContain("Write the essay")
+  })
+
+  it("covers the whole turn when its lost Run was rebuilt with a message sent meanwhile", async () => {
+    fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+    await turn([user("Hello")])
+    runs[1] = "tool"
+    const asked = [...HELLO, user("Read the notes")]
+    const call = await turn(asked)
+    await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(SESSION))
+    const step = [...asked, ...toolStep(call), user("Also delete temp files")]
+    await stop(step, "silent")
+    await turn([...step, user("What is two plus two?")])
+    expect(seedText(requests.at(-1)!.action.user_message_action)).toMatch(/<message>\nRead the notes\n<\/message>[^]*NOTES/)
+    expect(live().block).toContain("<message>\nAlso delete temp files\n</message>")
+    expect(live().rest).toStartWith("What is two plus two?")
+  })
+
+  it("covers a message a Run took before it was lost and rebuilt", async () => {
+    fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+    await turn([user("Hello")])
+    runs[1] = "held"
+    readsAgain = true
+    const asked = [...HELLO, user("Read the notes")]
+    const step = [...asked, ...toolStep(await turn(asked)), user("Also delete temp files")]
+    const again = [...step, ...toolStep(await turn(step))]
+    await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(SESSION))
+    await stop(again, "silent")
+    await turn([...again, user("What is two plus two?")])
+    const seed = seedText(requests.at(-1)!.action.user_message_action)
+    expect(seed).toContain("<message>\nRead the notes\n</message>")
+    expect(seed).toContain("<message>\nAlso delete temp files\n</message>")
   })
 
   it("is a new request when sent again after a compaction", async () => {
@@ -553,7 +647,7 @@ describe("a request the user stopped", () => {
 
   it("is only the turn that began before the Stop", () => {
     const prompt = [user("Write the essay")]
-    noteOpenRequest(SESSION, prompt, prompt, { carried: undefined, at: 10, checkpoint: undefined })
+    noteOpenRequest(SESSION, prompt, prompt, { carried: undefined, at: 10, checkpoint: undefined, continues: false })
     noteStoppedRequest(SESSION, 10)
     expect(stoppedLiveMessages(SESSION, prompt, 0, { alone: true }).size).toBe(0)
     noteStoppedRequest(SESSION, 11)
@@ -568,7 +662,7 @@ describe("a request the user stopped", () => {
     expect(live().rest).not.toContain("Refactor everything")
   })
 
-  it.each(["eof", "ended"] as const)("covers a message the stopped Run took while it worked (%s)", async (how) => {
+  it.each(["eof", "ended", "echo+ended"] as const)("covers a message the stopped Run took while it worked (%s)", async (how) => {
     ending = how
     fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
     await turn([user("Hello")])
@@ -580,7 +674,7 @@ describe("a request the user stopped", () => {
       { role: "tool", content: [{ type: "tool-result", toolCallId: call!.toolCallId, toolName: call!.toolName, output: { type: "text", value: "NOTES" } }] },
       user("Also delete temp files")]
     const running = turn(step).catch(() => undefined)
-    await waitUntil(() => toolResults > 0)
+    await waitUntil(() => !!earlySteerRecords(SESSION)[0]?.delivered)
     await interrupt()
     await running
     await turn([...step, user("What is two plus two?")])

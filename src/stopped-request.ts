@@ -28,6 +28,8 @@ type OpenRequest = {
   held: boolean
   /** Messages the Run took while it worked. */
   steers?: Array<HostRequest & { injectionId: string }>
+  /** The user took back what the host took in this time. */
+  undone?: { from: number; at: number }
 }
 
 type StoppedRequest = (HostRequest | {
@@ -109,17 +111,28 @@ function takenAt(sessionKey: string, text: string, at: number): number {
   return [...hostMessages().get(sessionKey)?.values() ?? []].filter((message) => message.textHash === hash && message.at <= at).at(-1)?.at ?? at
 }
 
-/** The turn's own user messages, once its Run is about to open; none for a turn the user did not start. */
+/**
+ * The turn's own user messages, once its Run is about to open; none for a turn the user did not start.
+ * `continues`: the Run goes on with what the one before it left open.
+ */
 export function noteOpenRequest(sessionKey: string, prompt: Prompt, own: readonly Message[], input: {
   carried: string | undefined
   at: number
   checkpoint: Uint8Array | undefined
+  continues: boolean
 }): void {
+  const requests: HostRequest[] = []
+  for (const message of [...own].reverse()) {
+    const ref = messageRef(prompt, message)
+    // Before the one behind it, also when its text does not tell the two apart.
+    requests.unshift({ message: ref, at: Math.min(takenAt(sessionKey, ref.text, input.at), (requests[0]?.at ?? Infinity) - 1) })
+  }
+  if (requests[0] && input.carried) requests[0].carried = input.carried
+  const before = input.continues ? openRequests().get(sessionKey) : undefined
+  const left = before ? [...before.requests, ...unansweredSteers(sessionKey, before).map(({ message, at }): HostRequest => ({ message, at }))] : []
+  const same = (a: MessageRef, b: MessageRef) => a.text === b.text && a.nth === b.nth && a.after === b.after
   setBounded(openRequests(), sessionKey, {
-    requests: own.map((message, index) => {
-      const ref = messageRef(prompt, message)
-      return { message: ref, at: takenAt(sessionKey, ref.text, input.at), ...(index === 0 && input.carried ? { carried: input.carried } : {}) }
-    }),
+    requests: [...left.filter(({ message }) => !requests.some((request) => same(request.message, message))), ...requests],
     at: input.at, checkpointKey: checkpointKey(input.checkpoint), held: false,
   })
 }
@@ -170,13 +183,16 @@ export function forgetStoppedInboxMessage(sessionKey: string, inboxID: string): 
   if (record) record.requests = record.requests.filter((request) => !("inboxID" in request && request.inboxID === inboxID))
 }
 
+const staysAfter = (undone: { from: number; at: number }) => (request: { at: number }) => request.at < undone.from || request.at > undone.at
+
 /** The user took back the message `to` and all after it. One of them sent again is a new request, also with the same text. */
 export function noteHostRevert(sessionKey: string, to: string, at: number): void {
   // An unknown message is older than every request known here.
   const from = hostMessages().get(sessionKey)?.get(to)?.at ?? 0
-  const stays = (request: { at: number }) => request.at < from || request.at > at
+  const stays = staysAfter({ from, at })
   const open = openRequests().get(sessionKey)
   if (open) {
+    open.undone = { from, at }
     open.requests = open.requests.filter(stays)
     open.steers = open.steers?.filter(stays)
   }
@@ -193,7 +209,8 @@ export function noteStoppedRequest(sessionKey: string, stoppedAt: number): void 
     ...open.requests.map((request) => ({ ...request, held: open.held })),
     ...unansweredSteers(sessionKey, open).map(({ message, at }) => ({ message, at, held: false })),
     ...earlySteerRecords(sessionKey).filter((steer) => steer.delivered && !steer.answered && !steer.promoted)
-      .map(({ inboxID, text }) => ({ inboxID, text, at: takenAt(sessionKey, text, stoppedAt), held: false })),
+      .map(({ inboxID, text }) => ({ inboxID, text, at: takenAt(sessionKey, text, stoppedAt), held: false }))
+      .filter(open.undone ? staysAfter(open.undone) : () => true),
   ]
   if (stopped.length === 0) return
   const earlier = stoppedBySession().get(sessionKey)?.requests ?? []
@@ -225,12 +242,15 @@ type Located = { request: HostRequest & { held: boolean }; message: Message; liv
 function locate(sessionKey: string, prompt: Prompt, liveStart: number): Located[] {
   const live = new Set(prompt.slice(liveStart))
   const found = new Set<Message>()
+  // A message from the inbox comes behind the turn that took it.
+  let from = liveStart
   return (stoppedBySession().get(sessionKey)?.requests ?? []).flatMap((request) => {
     const message = "message" in request ? findMessage(prompt, request.message)
-      : [...live].find((candidate) => candidate.role === "user" && !found.has(candidate) && carriesSteer(firstText(candidate), request.text))
+      : prompt.slice(from).find((candidate) => candidate.role === "user" && !found.has(candidate) && carriesSteer(firstText(candidate), request.text))
     // Reverted or compacted away: the host dropped it.
     if (!message) return []
     found.add(message)
+    from = prompt.indexOf(message)
     const { held, at } = request
     return [{ request: "message" in request ? request : { message: messageRef(prompt, message), at, held }, message, live: live.has(message) }]
   })

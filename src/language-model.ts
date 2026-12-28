@@ -1505,6 +1505,11 @@ function arrivedBeforeResultWrite(session: CursorSession, frame: Frame): boolean
     && arrived <= session.resumeCheckpointAfterFrame
 }
 
+/** The checkpoint the Run started from, sent again: it holds nothing of the Run. */
+function repeatsCheckpoint(session: CursorSession, bytes: Uint8Array): boolean {
+  return !!session.resumedFromCheckpoint && Buffer.from(bytes).equals(session.resumedFromCheckpoint)
+}
+
 /** A queued checkpoint predating a delivered result still describes the old step. */
 function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame: Frame): boolean {
   trace(`recovery: checkpoint hostSessionId=${session.openCodeSessionId} sessionId=${session.sessionId} ` +
@@ -1521,8 +1526,7 @@ function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame
   session.resumeCheckpointImages = session.historyImages
     ? historyImagesHeldAt(session.historyImages, frameArrival(frame))
     : undefined
-  const resumedFrom = session.resumedFromCheckpoint
-  if (!resumedFrom || !Buffer.from(bytes).equals(resumedFrom)) {
+  if (!repeatsCheckpoint(session, bytes)) {
     session.checkpointAcceptedAt = Date.now()
     session.requestCheckpointed = true
   }
@@ -4607,9 +4611,10 @@ async function startSession(
       trace(`stopped request: told this Run of it sessionKey=${sessionKey} conversationId=${conversationId} chars=${note.length}`)
     }
     const asked = turnMessages.filter((message) => !isHostSummary(message))
-    if (liveTurn) {
+    if (liveTurn || recovery?.kind === "rebase") {
       noteOpenRequest(sessionKey, prompt, asked, {
         carried: carriedEarlier, at: startOptions?.requestedAt ?? Date.now(), checkpoint: conversationState,
+        continues: recovery?.kind === "rebase" || (asked.length === 0 && !!carriedEarlier),
       })
     }
   }
@@ -6162,7 +6167,7 @@ export async function drainSessionUntilTurnEnded(
           noteStoppedCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
-          markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
+          if (!repeatsCheckpoint(session, bytes)) markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
           const rawTokenDetails = decodeConversationTokenDetails(bytes)
           if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
           const tokenDetails = rawTokenDetails?.usedTokens === 0 ? rawTokenDetails : checkpointTokenDetails(session.conversationId, bytes)
@@ -9515,7 +9520,7 @@ export async function pump(
         if (switchGuard && accepted) switchGuard.latestCheckpoint = Uint8Array.from(bytes)
         noteRunImageCheckpoint(session, bytes, frame)
         if (accepted) session.resultsAfterCheckpoint = undefined
-        markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
+        if (!repeatsCheckpoint(session, bytes)) markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
         if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined

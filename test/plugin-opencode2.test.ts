@@ -4392,28 +4392,42 @@ describe("opencode2 running tool tracking", () => {
     }
   })
 
-  test("an undo forgets the request stopped before it", async () => {
+  test("an undo forgets the stopped requests from the message it names on, a withdrawal the one withdrawn", async () => {
     const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the essay" }] }]
-    const start = { liveStart: 1, checkpoint: Uint8Array.of(1) }
+    const next = [...prompt, { role: "user" as const, content: [{ type: "text" as const, text: "Also delete temp files" }] }]
+    const start = { liveStart: 2, checkpoint: Uint8Array.of(1) }
+    const event = (type: string, created: number, data: object) => ({ type, created, data: { sessionID: "ses_undo", ...data } })
+    const taken = (inboxID: string, text: string, created: number) =>
+      event("session.inbox.enqueued", created, { inboxID, item: { type: "user", delivery: "queue", payload: { text } } })
+    const publish = async (...events: object[]) => {
+      const end = `ses_end_${crypto.randomUUID()}`
+      await withPluginEvents([...events, { type: "session.created", data: { sessionID: end } }], () => sessionActivity.lastActivityAt(end) !== undefined)
+    }
+    const stopped = () => missingStoppedRequests("ses_undo", next, start).map(({ message }) => next.indexOf(message as typeof next[number]))
+    const stopAt = (at: number) => {
+      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at, checkpoint: start.checkpoint, continues: false })
+      noteStoppedRequest("ses_undo", at + 1)
+    }
     try {
-      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at: 10, checkpoint: start.checkpoint })
-      noteStoppedRequest("ses_undo", 11)
-      expect(missingStoppedRequests("ses_undo", prompt, start)).toHaveLength(1)
-      const taken = (inboxID: string, text: string, created: number) =>
-        ({ type: "session.inbox.enqueued", created, data: { sessionID: "ses_undo", inboxID, item: { type: "user", delivery: "queue", payload: { text } } } })
-      const undone = (to: string, created: number) => ({ type: "session.revert.committed", created, data: { sessionID: "ses_undo", to } })
-      await withPluginEvents(
-        [taken("msg_1", "Write the essay", 9), taken("msg_2", "Thanks", 20), undone("msg_2", 30), { type: "session.created", data: { sessionID: "ses_undo_end" } }],
-        () => sessionActivity.lastActivityAt("ses_undo_end") !== undefined,
-      )
-      expect(missingStoppedRequests("ses_undo", prompt, start)).toHaveLength(1)
-      await withPluginEvents(
-        [undone("msg_1", 50)],
-        () => missingStoppedRequests("ses_undo", prompt, start).length === 0,
-      )
-      expect(missingStoppedRequests("ses_undo", prompt, start)).toEqual([])
+      await publish(taken("msg_essay", "Write the essay", 10), taken("msg_steer", "Also delete temp files", 20))
+      recordEarlySteer({ sessionID: "ses_undo", inboxID: "msg_steer", injectionId: "steer", run: "run", text: "Also delete temp files", delivered: true, checkpointed: false, answered: false })
+      stopAt(30)
+      expect(stopped()).toEqual([0, 1])
+      // Older than both messages: a second copy of the plugin can be late.
+      await publish(event("session.revert.committed", 5, { to: "msg_essay" }))
+      expect(stopped()).toEqual([0, 1])
+      await publish(event("session.inbox.cancelled", 40, { inboxID: "msg_steer" }))
+      expect(stopped()).toEqual([0])
+      await publish(event("session.revert.committed", 50, { to: "msg_steer" }))
+      expect(stopped()).toEqual([0])
+      await publish(event("session.revert.committed", 60, { to: "msg_essay" }))
+      expect(stopped()).toEqual([])
+      stopAt(70)
+      await publish(event("session.deleted", 80, {}), event("session.revert.committed", 90, { to: "msg_steer" }))
+      expect(stopped()).toEqual([])
     } finally {
       resetStoppedRequestsForTests()
+      resetHostSteersForTests()
       sessionActivity.clear()
     }
   })
