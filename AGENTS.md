@@ -259,8 +259,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   `invalid_argument`) is therefore final once the attempt has shown or done something,
   behind a failed reply too, and when read normally also once an earlier attempt of the
   step has shown text. Before that it is handed on as it is, or leaves the Run cut
-  behind a failed reply. Timeouts and unknown errors stay with the host. A held Run's
-  own write error (`StreamWriteDrainError`) is no verdict, so the step is rebuilt.
+  behind a failed reply. Timeouts and unknown errors stay with the host. A held Run
+  lost while the host ran its tool ends on any such error: a resend would only meet
+  the stored verdict. Its own write error (`StreamWriteDrainError`) is no verdict, so
+  the step is rebuilt.
 - Fork: a capacity refusal without a final verdict (`isCapacityFailure`) gets six
   attempts per turn with a longer backoff, counted apart from the shared CLI retry
   budget, before it ends as final; an explicit `retry.maxAttempts` caps both

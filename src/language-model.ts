@@ -3270,6 +3270,8 @@ async function doStreamImpl(
   }
 }
 
+type ShownAnswer = { text: string; shown?: boolean }
+
 export async function pumpWithRecovery(input: {
   initialSession: CursorSession
   /** Omitted for the compaction history import, whose reply is discarded. */
@@ -3313,7 +3315,8 @@ export async function pumpWithRecovery(input: {
   let turnReadOnlyBlobs: Map<string, Uint8Array> | undefined
   // Only raw text from this host step can be replayed by an in-turn resume.
   // Never carry it into the next tool step, a fresh action or a history import.
-  const answer = { text: "" }
+  // `shown`: the host has text of this step, also once that text is no longer the one to match.
+  const answer: ShownAnswer = { text: "" }
   let resumedAttempt = false
   let noProgressResumes = 0
   let openingFailure: CursorProviderError | undefined
@@ -3569,8 +3572,8 @@ export async function pumpWithRecovery(input: {
         continue
       }
       if (!failure.transient) {
-        // The text can come from an earlier attempt of the step, which this one resumed.
-        if (answer.text && isRequestFault(failure)) failure.retryable ??= false
+        // The text can come from an earlier attempt of the step.
+        if (answer.shown && isRequestFault(failure)) failure.retryable ??= false
         throw failure
       }
       // Fork: a Cursor-side tool call this pass finished moved the Run on to a new step.
@@ -8152,7 +8155,7 @@ export async function pump(
     reasoningId: string
   },
   abortSignal?: AbortSignal,
-  answer = { text: "" },
+  answer: ShownAnswer = { text: "" },
 ): Promise<void> {
   sessionManager.registerSession(session)
   const cacheDiagnostics = session.cacheDiagnostics ??= {
@@ -8584,7 +8587,10 @@ export async function pump(
       previous = ""
       matched = 0
     }
-    if (controller && !bufferForTitle) answer.text += text
+    if (controller && !bufferForTitle) {
+      answer.text += text
+      answer.shown = true
+    }
     emitText(text)
   }
 

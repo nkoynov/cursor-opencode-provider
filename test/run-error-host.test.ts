@@ -3740,40 +3740,6 @@ describe("Run errors as the host sees them", () => {
     expect(opened).toBe(1)
   }, 30_000)
 
-  it.each([["after text", true], ["before any text", false]])("ends a Run resumed after a cut on an unflagged refusal, for the host to send again unless text was shown (cut %s)", async (_label, showsText) => {
-    await withTempHostCache(async (root) => {
-      const key = `ses_resumed_unflagged_${showsText}`
-      let opened = 0
-      scripted = (run, message) => {
-        if (!message.run_request) return
-        const send = (value: Record<string, unknown>) => run.write(frame(encodeMessage("AgentServerMessage", value)))
-        if (++opened === 1) {
-          send({ interaction_update: showsText ? { text_delta: { text: "Looking into it." } } : OPAQUE })
-          send({ conversation_checkpoint_update: Uint8Array.of(10, 1, 9) })
-        }
-        run.end(frame(Buffer.from(JSON.stringify({ error: { code: opened === 1 ? "unavailable" : "invalid_argument" } })), 2))
-      }
-      cacheHttp2SessionForTests(ORIGIN, client)
-      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
-        workspaceRoot: root, retry: { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
-      const { stream } = await model.doStream({
-        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
-        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
-        headers: { "x-opencode-session-id": key },
-      })
-      let shown = ""
-      const error = await (async () => {
-        const reader = hostReader(stream)
-        for (let part = await reader.read(); !part.done; part = await reader.read()) if (part.value.type === "text-delta") shown += part.value.delta
-      })().catch((caught: unknown) => caught)
-      await settleRunSavesForTests()
-      expect(opened).toBe(2)
-      expect(shown).toBe(showsText ? "Looking into it." : "")
-      expect((error as Error).message).toBe("Cursor API error (code=invalid_argument)")
-      expect(APICallError.isInstance(error)).toBe(showsText)
-    })
-  }, 30_000)
-
   const HIGH_LOAD = { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails",
     value: Buffer.from([0x08, 41, 0x12, 13, 0x0a, 9, ...Buffer.from("High Load"), 0x20, 0x01]).toString("base64") }] }
   it.each([
@@ -3839,6 +3805,46 @@ describe("Run errors as the host sees them", () => {
   const TEXT = { text_delta: { text: "Looking into it." } }
   const THINKING = { thinking_delta: { text: "Looking into it." } }
   const LOGGED_OUT = { code: "unauthenticated" }
+  const LOOKING = { text_delta: { text: "Looking into it." } }
+  it.each([
+    ["after text", [[LOOKING, "checkpoint"]], true],
+    ["after text and thinking", [[LOOKING, THINKING, "checkpoint"]], true],
+    ["after text and Cursor's own work", [[LOOKING, OPAQUE, "checkpoint"]], true],
+    ["after text, then thinking", [[LOOKING, "checkpoint"], [THINKING, "checkpoint"]], true],
+    ["before any text", [[OPAQUE, "checkpoint"]], false],
+  ] as const)("ends a Run resumed after a cut on an unflagged refusal, for the host to send again unless text was shown (cut %s)", async (label, cuts, final) => {
+    await withTempHostCache(async (root) => {
+      const key = `ses_resumed_unflagged_${label}`
+      let opened = 0
+      scripted = (run, message) => {
+        if (!message.run_request) return
+        const send = (value: Record<string, unknown>) => run.write(frame(encodeMessage("AgentServerMessage", value)))
+        const cut = cuts[opened++]
+        for (const update of cut ?? []) send(update === "checkpoint"
+          ? { conversation_checkpoint_update: Uint8Array.of(10, 1, 9 + opened) } : { interaction_update: update })
+        run.end(frame(Buffer.from(JSON.stringify({ error: { code: cut ? "unavailable" : "invalid_argument" } })), 2))
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+        workspaceRoot: root, retry: { maxAttempts: 5, baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
+        headers: { "x-opencode-session-id": key },
+      })
+      let shown = ""
+      const error = await (async () => {
+        const reader = hostReader(stream)
+        for (let part = await reader.read(); !part.done; part = await reader.read()) if (part.value.type === "text-delta") shown += part.value.delta
+      })().catch((caught: unknown) => caught)
+      await settleRunSavesForTests()
+      expect(opened).toBe(cuts.length + 1)
+      expect(shown).toBe(final ? "Looking into it." : "")
+      expect((error as Error).message).toBe("Cursor API error (code=invalid_argument)")
+      expect(APICallError.isInstance(error)).toBe(final)
+    })
+  }, 30_000)
+
   it.each([
     ["an account on Free", "text", FREE_ACCOUNT_ERROR, [TEXT], 400, "Cursor treats this account as Free"],
     ["a team spend limit", "text", JSON.parse(TEAM_LIMIT_END).error, [TEXT], 429, "Your team has reached its usage limit"],
