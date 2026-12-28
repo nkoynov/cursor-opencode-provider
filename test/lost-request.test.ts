@@ -46,6 +46,21 @@ function attempts(checkpoint: Uint8Array): (text: string) => string {
 }
 
 describe("lost requests", () => {
+  it("is put in front of a message that holds its words as a paragraph, unless it is OpenCode's own report", () => {
+    const report = '<background-result kind="shell" id="sh_1" state="completed" command="make">\nBUILD-OK\n</background-result>'
+    const long = "Run the migration on the staging database and tell me which tables changed."
+    for (const lost of ["yes", long, `What does this mean?\n\n${report}`, `${report}\n\nWhy did it run?`, report]) {
+      const attempt = attempts(Uint8Array.from([1]))
+      attempt(lost)
+      const next = `Before that:\n\n${lost}\n\nIs it still right?`
+      expect(attempt(next)).toBe(lost === report ? next : `${lost}\n\n${next}`)
+      resetLostRequestsForTests()
+    }
+    const attempt = attempts(Uint8Array.from([1]))
+    attempt(report)
+    expect(attempt("Write the essay")).toBe(`${report}\n\nWrite the essay`)
+  })
+
   it("is the whole turn when the host sends no text of its own, also after a restart", () => {
     const checkpoint = Uint8Array.from([1])
     const carry = (text: string) =>

@@ -50,6 +50,8 @@ export const CURSOR_COMPACTION_LATEST_ANSWER_OPTION = "opencodeCompactionLatestA
  * cannot show whether its last answer is one the host kept.
  */
 export const CURSOR_LATEST_ANSWER_OPTION = "opencodeLatestAnswer"
+/** OpenCode's ids of the request's user messages; the AI SDK call drops them. */
+export const CURSOR_MESSAGE_IDS_OPTION = "opencodeMessageIds"
 /** Ids of the prompt's Cursor calls OpenCode 1.x interrupted; its prompt shows only their error text. */
 export const CURSOR_INTERRUPTED_CALLS_OPTION = "opencodeInterruptedCalls"
 /**

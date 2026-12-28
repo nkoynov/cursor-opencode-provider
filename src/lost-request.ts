@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { processShared } from "./process-shared.js"
+import { isBackgroundResultHostNote } from "./protocol/host-notes.js"
 
 export type LostRequest = {
   conversationId: string
@@ -97,6 +98,8 @@ export function carryLostRequest(input: {
   // merges user messages left without a reply into one live turn).
   if (input.text === record.text || input.text.startsWith(`${record.text}\n\n`)
     || input.text.startsWith(`${record.text}\n<system-reminder>`)) return input.text
+  // Only OpenCode's own report is looked for further down, where a Resume lists it after the report's turn failed.
+  if (isBackgroundResultHostNote(record.text) && `\n\n${input.text}\n\n`.includes(`\n\n${record.text}\n\n`)) return input.text
   map.delete(input.sessionKey)
   return `${record.text}\n\n${input.text}`
 }

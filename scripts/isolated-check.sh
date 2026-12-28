@@ -165,6 +165,7 @@ CHECK_SWITCH_PATHS=(
   src/compaction-run.ts
   src/early-tool-rows.ts
   src/host-history-rewrite.ts
+  src/host-message-ids.ts
   src/language-model.ts
   src/native-media.ts
   src/opencode2/compaction-hook.ts
@@ -176,6 +177,7 @@ CHECK_SWITCH_PATHS=(
   src/protocol/host-tail-note.ts
   src/protocol/quiet-turn.ts
   src/protocol/turn-provenance.ts
+  src/stopped-request.ts
 )
 
 # Native compaction and the history it rebuilds: a change here needs the live
@@ -211,6 +213,7 @@ CHECK_IMAGE_PATHS=(
 # decode that turns it into Cursor's read data, and every file that imports one.
 CHECK_READ_PATHS=(
   src/attachment-limits.ts
+  src/host-message-ids.ts
   src/image-input.ts
   src/image-save.ts
   src/language-model.ts
@@ -223,6 +226,7 @@ CHECK_READ_PATHS=(
   src/protocol/tools.ts
   src/protocol/turn-provenance.ts
   src/protocol/video-receipt.ts
+  src/stopped-request.ts
 )
 
 # Errors a host shows, classifies and retries: the module that shapes them and
