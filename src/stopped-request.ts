@@ -23,6 +23,8 @@ type OpenRequest = {
   requests: HostRequest[]
   /** When the host asked for the turn. */
   at: number
+  /** How many messages the host listed then. */
+  listed: number
   /** Cursor's latest checkpoint, and whether it came after the request. */
   checkpointKey: string
   held: boolean
@@ -37,6 +39,8 @@ type StoppedRequest = (HostRequest | {
   inboxID: string
   text: string
   at: number
+  /** How many messages the host listed when the turn that took it began: it comes behind them. */
+  behind: number
 }) & {
   /** Cursor's checkpoint holds it. */
   held: boolean
@@ -82,6 +86,11 @@ function firstText(message: Message): string {
 /** `prompt` is the host's without some messages: what a message follows is still read from the host's list. */
 export function notePromptOfHost(prompt: Prompt, host: Prompt): void {
   hostPrompts.set(prompt, host)
+}
+
+/** The host's messages; system messages come and go between turns. */
+function listedByHost(prompt: Prompt): Message[] {
+  return (hostPrompts.get(prompt) ?? prompt).filter((message) => message.role !== "system")
 }
 
 function messageRef(prompt: Prompt, message: Message): MessageRef {
@@ -133,7 +142,7 @@ export function noteOpenRequest(sessionKey: string, prompt: Prompt, own: readonl
   const same = (a: MessageRef, b: MessageRef) => a.text === b.text && a.nth === b.nth && a.after === b.after
   setBounded(openRequests(), sessionKey, {
     requests: [...left.filter(({ message }) => !requests.some((request) => same(request.message, message))), ...requests],
-    at: input.at, checkpointKey: checkpointKey(input.checkpoint), held: false,
+    at: input.at, listed: listedByHost(prompt).length, checkpointKey: checkpointKey(input.checkpoint), held: false,
   })
 }
 
@@ -209,7 +218,7 @@ export function noteStoppedRequest(sessionKey: string, stoppedAt: number): void 
     ...open.requests.map((request) => ({ ...request, held: open.held })),
     ...unansweredSteers(sessionKey, open).map(({ message, at }) => ({ message, at, held: false })),
     ...earlySteerRecords(sessionKey).filter((steer) => steer.delivered && !steer.answered && !steer.promoted)
-      .map(({ inboxID, text }) => ({ inboxID, text, at: takenAt(sessionKey, text, stoppedAt), held: false }))
+      .map(({ inboxID, text }) => ({ inboxID, text, at: takenAt(sessionKey, text, stoppedAt), behind: open.listed, held: false }))
       .filter(open.undone ? staysAfter(open.undone) : () => true),
   ]
   if (stopped.length === 0) return
@@ -242,15 +251,15 @@ type Located = { request: HostRequest & { held: boolean }; message: Message; liv
 function locate(sessionKey: string, prompt: Prompt, liveStart: number): Located[] {
   const live = new Set(prompt.slice(liveStart))
   const found = new Set<Message>()
-  // A message from the inbox comes behind the turn that took it.
-  let from = liveStart
+  const listed = listedByHost(prompt)
+  // A list that became shorter was compacted: only the live turn can hold it.
+  const behind = (count: number) => (count <= listed.length ? listed.slice(count) : [...live]).filter((message) => prompt.includes(message))
   return (stoppedBySession().get(sessionKey)?.requests ?? []).flatMap((request) => {
     const message = "message" in request ? findMessage(prompt, request.message)
-      : prompt.slice(from).find((candidate) => candidate.role === "user" && !found.has(candidate) && carriesSteer(firstText(candidate), request.text))
+      : behind(request.behind).find((candidate) => candidate.role === "user" && !found.has(candidate) && carriesSteer(firstText(candidate), request.text))
     // Reverted or compacted away: the host dropped it.
     if (!message) return []
     found.add(message)
-    from = prompt.indexOf(message)
     const { held, at } = request
     return [{ request: "message" in request ? request : { message: messageRef(prompt, message), at, held }, message, live: live.has(message) }]
   })

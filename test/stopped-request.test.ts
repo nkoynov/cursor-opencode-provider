@@ -492,10 +492,10 @@ describe("a request the user stopped", () => {
   })
 
   /** Stops a Run that has just taken "Also delete temp files" from the host's inbox. */
-  async function stopWithInboxMessage(base: LanguageModelV3Prompt, meanwhile?: () => void): Promise<void> {
+  async function stopWithInboxMessage(base: LanguageModelV3Prompt, meanwhile?: () => void, own = [user("Wait for the job")]): Promise<void> {
     runs[requests.length] = "waits"
     let said = false
-    const running = turn([...base, user("Wait for the job")], undefined, () => { said = true }).catch(() => undefined)
+    const running = turn([...base, ...own], undefined, () => { said = true }).catch(() => undefined)
     await waitUntil(() => said && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
     noteHostMessage(SESSION, "msg_steer", "Also delete temp files", Date.now())
     await waitUntil(() => announceHostSteer({ sessionID: SESSION, inboxID: "msg_steer", text: "Also delete temp files" }) !== false)
@@ -530,6 +530,25 @@ describe("a request the user stopped", () => {
     expect(seed).toContain("<message>\nWait for the job\n</message>")
     expect(seed).toContain("<message>\nAlso delete temp files\n</message>")
     expect(seed.match(/Also delete temp files/g)).toHaveLength(1)
+  })
+
+  it.each([["next message", undefined], ["compaction", COMPACTION]] as const)("is told apart from an older message with its text when a wake took it (%s)", async (_what, options) => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], "text")
+    const base = [...HELLO, user("Write the essay"), assistant("Some text"), user("Also delete temp files"), assistant("Some text")]
+    await turn(base.slice(0, -1))
+    await stopWithInboxMessage([...base, NOTE], undefined, [])
+    const listed = [...base, NOTE, assistant("Some text"), user("Also delete temp files")]
+    if (options) {
+      resetCheckpointsForTests()
+      await turn(listed, options)
+      const seed = seedText(requests[4]!.action.user_message_action)
+      expect(seed).toMatch(/<user>\nAlso delete temp files\n<\/user>[^]*<message>\nAlso delete temp files\n<\/message>/)
+      return
+    }
+    await turn([...listed, user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nAlso delete temp files\n</message>")
+    expect(live().rest).toStartWith("What is two plus two?")
   })
 
   it("is a new request when a message from the inbox is undone while the Run still ends", async () => {
