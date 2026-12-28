@@ -5990,6 +5990,11 @@ export async function drainSessionUntilTurnEnded(
   let outcome: "turn-ended" | "cancelled" | "busy" | "timeout" | "interrupted" = "timeout"
   let cancellationCheckpoint = false
   const cancelling = opts?.cancelReason !== undefined || opts?.cancelled === true
+  // The message after a Stop waits for this drain, not for the save (`stoppedRunsEnded`).
+  const saveTurnEnd = async () => {
+    if (opts?.cancelled) startTerminalCheckpointSave(session)
+    else await persistTerminalCheckpoint(session)
+  }
 
   try {
     if (opts?.cancelReason) {
@@ -6033,7 +6038,7 @@ export async function drainSessionUntilTurnEnded(
             trace(`fresh turn drain: cancellation terminal code=${failure.code ?? "unknown"} checkpoint=${cancellationCheckpoint}`)
             if (failure.origin === "server" && failure.code === "canceled" && cancellationCheckpoint) {
               keepUndeliveredHostNotes(session)
-              await persistTerminalCheckpoint(session)
+              await saveTurnEnd()
               sessionManager.close(session)
               outcome = "cancelled"
               break
@@ -6109,7 +6114,7 @@ export async function drainSessionUntilTurnEnded(
         if (!cancelled) confirmRunImagesAtTurnEnd(session)
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
-        await persistTerminalCheckpoint(session)
+        await saveTurnEnd()
         // Record TurnEnded cache counters on diagnostics for the abandoned Run
         // even though no OpenCode stream consumer will see this finish.
         const turnEnded = iu.turn_ended as Record<string, unknown>
@@ -11988,8 +11993,11 @@ function historyKeptBesideSummary(
 ): string | undefined {
   for (const message of prompt) {
     if (message.role !== "user") continue
-    const kept = withoutSummary(extractUserText(message as unknown as Record<string, unknown>), summary)
-    if (kept !== undefined) return (waiting ? withoutWaitingRequest(kept, waiting) : kept) || undefined
+    // By part, as `omitSummary` leaves it out: a plugin can add its own part to the host's message.
+    for (const part of message.content) {
+      const kept = part.type === "text" ? withoutSummary(part.text, summary) : undefined
+      if (kept !== undefined) return (waiting ? withoutWaitingRequest(kept, waiting) : kept) || undefined
+    }
   }
   let answer = prompt.length - 1
   while (answer >= 0 && (prompt[answer]!.role !== "assistant"

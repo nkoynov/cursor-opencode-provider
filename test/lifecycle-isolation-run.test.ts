@@ -479,7 +479,7 @@ describe("a message sent right after a Stop", () => {
   const checkpoint = (id: number) => Uint8Array.of(10, 1, id)
 
   /** Stops the first Run while it writes; Cursor ends it a little later. The next request lists fewer tools, as a held Run's catalog keeps every tool seen. */
-  async function afterStop(use: (send: (texts: string[]) => Promise<Part[]>) => Promise<void>) {
+  async function afterStop(use: (send: (texts: string[]) => Promise<Part[]>) => Promise<void>, ending: "eof" | "turn_ended" | "canceled" = "eof") {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-after-stop-"))
     try {
       script = (run, message, send, stream) => {
@@ -488,7 +488,12 @@ describe("a message sent right after a Stop", () => {
           send({ conversation_checkpoint_update: checkpoint(11) })
           send({ interaction_update: { text_delta: { text: "Working" } } })
         } else if (message.conversation_action) {
-          setTimeout(() => { send({ conversation_checkpoint_update: checkpoint(12) }); stream.end() }, 100)
+          setTimeout(() => {
+            send({ conversation_checkpoint_update: checkpoint(12) })
+            if (ending === "turn_ended") send({ interaction_update: { turn_ended: {} } })
+            if (ending === "canceled") stream.write(frame(Buffer.from(JSON.stringify({ error: { code: "canceled", message: "canceled" } })), 2))
+            stream.end()
+          }, 100)
         }
         return true
       }
@@ -517,7 +522,7 @@ describe("a message sent right after a Stop", () => {
     expect(text(requests[2]!)).toStartWith("Go on\n\nAnd then")
   }), 30_000)
 
-  it("does not wait for the stopped Run's save", () => afterStop(async (send) => {
+  it.each(["eof", "turn_ended", "canceled"] as const)("does not wait for the save of a stopped Run Cursor ends with %s", (ending) => afterStop(async (send) => {
     let finish!: () => void
     const slow = new Promise<void>((resolve) => { finish = resolve })
     setConversationPersistenceHookForTests(async (phase) => { if (phase === "before-write") await slow })
@@ -527,5 +532,5 @@ describe("a message sent right after a Stop", () => {
     } finally { finish() }
     await next
     expect(requests[1]!.conversation_id).toBe(requests[0]!.conversation_id)
-  }), 30_000)
+  }, ending), 30_000)
 })

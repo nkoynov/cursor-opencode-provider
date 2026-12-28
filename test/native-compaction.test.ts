@@ -872,6 +872,22 @@ describe("native compaction", () => {
     expect(sent(3)).not.toContain(LISTS)
   })
 
+  it.each([
+    ["mid-task", [] as LanguageModelV3Prompt],
+    ["before a new message", [user("Next")] as LanguageModelV3Prompt],
+  ])("sends what OpenCode 2 kept when a plugin adds a part to the newest user message, %s", async (_when, extra) => {
+    script = (run, message) => answer(run, message)
+    await read({ prompt: [user("Hello")], tools })
+    await compaction([user("Hello"), assistant("Cursor answer")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    const prompt = [fullCopy(KEPT, LISTS), ...extra]
+    const newest = prompt.pop()!
+    if (newest.role !== "user") throw new Error("expected a user message")
+    prompt.push({ ...newest, content: [...newest.content, { type: "text", text: "<system-reminder>\nBe concise.\n</system-reminder>" }] })
+    await read({ prompt, tools })
+    expect(sent(2).split(`${KEPT}\n\n${LISTS}`)).toHaveLength(2)
+    expect(sent(2)).not.toContain("CURSOR SUMMARY")
+  })
+
   it("sends the kept history again when the first Run on the summary fails, and never as the user's request", async () => {
     script = (run, message) => {
       if (runs.indexOf(run) === 2) {
