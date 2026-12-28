@@ -264,7 +264,10 @@ import {
 import {
   clearOpenRequest,
   markStoppedMessages,
+  missingStoppedRequests,
   noteOpenRequest,
+  noteOpenRequestLost,
+  noteOpenSteers,
   noteStoppedCheckpoint,
   noteStoppedRequest,
   resetStoppedRequestsForTests,
@@ -2558,7 +2561,8 @@ function unsentRequest(
   }
   const tail = liveUserTurn(history)
   if (!tail) return undefined
-  const stopped = stoppedLiveMessages(sessionKey, history, tail.start)
+  // Only the user's next message brings a stopped request back, not the compaction in between.
+  const stopped = stoppedLiveMessages(sessionKey, history, tail.start, { alone: true })
   const hostTurn = steerHostTurn(history, trailingUserTexts(history)?.start ?? tail.start)
   const steers: EarlySteer[] = []
   for (let index = tail.start; index < history.length; index++) {
@@ -4491,7 +4495,7 @@ async function startSession(
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + shownReplyNote
     : summaryContinuation ?? ((liveTurn ? liveTurn.text
-      : (warmGenerate && unansweredUserText(prompt, sessionKey, omitSummary)) || extractUserText(lastUser)) || ".")
+      : (warmGenerate && unansweredUserText(prompt, sessionKey, conversationState, omitSummary)) || extractUserText(lastUser)) || ".")
   if (summaryCopy !== undefined) trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   // The reply to a turn stopped on a model switch. That stop already bound the
   // conversation to the checkpoint before the switch, so only the request changes.
@@ -4593,14 +4597,16 @@ async function startSession(
   if (sessionKey && computesLiveTurn && !ephemeralRun && !resuming) {
     // Only now: the request remembered above is saved, and must stay the user's own text.
     const note = stoppedRequestNote(takeStoppedRequests(sessionKey, prompt, {
-      liveStart, conversationId, checkpoint: conversationState, tell: turnMessages.length > 0,
+      liveStart, checkpoint: conversationState, tell: turnMessages.length > 0,
     }))
     if (note && liveTurn && !continueInterruptedTurn) {
       userText = `${note}\n\n${userText}`
       trace(`stopped request: told this Run of it sessionKey=${sessionKey} conversationId=${conversationId} chars=${note.length}`)
     }
     const asked = turnMessages.filter((message) => !isHostSummary(message))
-    if (liveTurn) noteOpenRequest(sessionKey, prompt, asked, carriedEarlier, startOptions?.requestedAt ?? Date.now())
+    if (liveTurn) {
+      noteOpenRequest(sessionKey, prompt, asked, { carried: carriedEarlier, at: startOptions?.requestedAt ?? Date.now(), owner: thisCopy })
+    }
   }
   // Cursor's checkpoint holds the summary alone. Send what the host kept beside
   // it, only now: the request remembered above must stay the user's own text.
@@ -4633,7 +4639,7 @@ async function startSession(
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   const missingTurnRequest = interruptedTurnRequest ?? historyImport?.missingTurnRequest
-  let history = extractPromptHistory(conversationState || isCompaction ? prompt : markStoppedMessages(sessionKey, prompt), {
+  let history = extractPromptHistory(conversationState ? prompt : markStoppedMessages(sessionKey, prompt), {
     // Generate appends exactly one request. A file-only request has no seed
     // text to pop, so split by position before converting the earlier messages.
     liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurnSeedStart,
@@ -4780,12 +4786,18 @@ async function startSession(
     ? { ...lastUser, content: lastUser.content.filter(part =>
         part.type !== "file" || (!isPdfPart(part) && !part.mediaType.startsWith("video/"))) }
     : lastUser
+  // A wake is not told of a stopped request, so its images wait for the message that is.
+  const untoldStopped = new Set(computesLiveTurn && conversationState?.length && turnMessages.length === 0
+    ? missingStoppedRequests(sessionKey, prompt, { liveStart, checkpoint: conversationState }).flatMap(({ messages }) => messages)
+    : [])
   const imageExtraction = resuming
     ? { images: [], hashes: [], duplicateCount: 0, omittedCount: 0 }
     : await extractCursorPromptImages(
         (fallbackReply
           ? prompt.filter((_, index) => index < fallbackReply.turnStart || index > fallbackReply.stopIndex)
-          : prompt) as readonly unknown[],
+          : untoldStopped.size > 0
+            ? prompt.map((message) => untoldStopped.has(message) ? { role: "user", content: [] } : message)
+            : prompt) as readonly unknown[],
         imageUser as unknown as Record<string, unknown> | undefined,
         {
           maxBytes: limits.maxAttachmentBytes - (selection?.bytes ?? 0),
@@ -5852,7 +5864,6 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
   if (session.openCodeSessionId && !session.readOnlyConversation) {
     noteStoppedRequest(session.openCodeSessionId, {
-      conversationId: session.conversationId,
       checkpoint: getCheckpoint(session.conversationId),
       held: !!session.requestCheckpointed,
     })
@@ -5944,9 +5955,10 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
     // Stopped while the host waited to send a failed turn again: no Run reports it, in this copy or another.
     if (open.length === 0 && conversationId && !sessionManager.hasOpenRunElsewhere(openCodeSessionId)) {
       noteStoppedRequest(openCodeSessionId, {
-        conversationId, checkpoint, held: !!checkpoint?.length && !hasLostRequest(openCodeSessionId), before: at,
+        checkpoint, held: !!checkpoint?.length && !hasLostRequest(openCodeSessionId), retryWait: { stoppedAt: at, owner: thisCopy },
       })
     }
+    if (hasLostRequest(openCodeSessionId)) noteOpenRequestLost(openCodeSessionId)
     dropLostRequest(openCodeSessionId)
   }
   for (const session of open) {
@@ -6154,7 +6166,7 @@ export async function drainSessionUntilTurnEnded(
           recordCheckpointedHostNotes(session, bytes)
           if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
-          noteStoppedCheckpoint(session.openCodeSessionId, bytes)
+          if (!session.readOnlyConversation) noteStoppedCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
@@ -7719,6 +7731,7 @@ function answeredSteerCopies(
 function unansweredUserText(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
+  checkpoint: Uint8Array | undefined,
   omitSummary: (text: string) => boolean,
 ): string | undefined {
   const tail = trailingUserTexts(prompt)
@@ -7730,16 +7743,17 @@ function unansweredUserText(
   // OpenCode 2 session/generate.ts puts an optional instruction update before
   // the question. Keep it in order without consuming the ordinary turn's notes.
   // Only the history can contain host notes. The final request is literal.
-  return prompt.slice(tail.start).flatMap((message, offset) => {
+  const missing = stoppedRequestNote(missingStoppedRequests(sessionKey, prompt, { liveStart: tail.start, checkpoint }))
+  return [...(missing ? [missing] : []), ...prompt.slice(tail.start).flatMap((message, offset) => {
     const index = tail.start + offset
     if (message.role !== "user" || answered.has(index)) return []
     const text = extractUserText(message)
     if (index === prompt.length - 1) return [text]
-    if (stopped.has(message)) return [stoppedRequestNote([{ messages: [message] }])]
+    if (stopped.has(message)) return []
     if (omitSummary(text)) return []
     const note = hostTailNote(message)
     return note ? wrapHostNotesForCursor(note.notes ?? []) : [text]
-  }).join("\n\n")
+  })].join("\n\n")
 }
 
 /**
@@ -7753,7 +7767,9 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
     || !computeAllowTools(extractTools(callOptions).length, callOptions.toolChoice)) return false
   const { end, notes, media } = liveTail(prompt)
-  if (notes.length === 0 || media.length > 0 || prompt[end - 1]?.role !== "assistant"
+  const stopped = stoppedLiveMessages(sessionKey, prompt, userTurnStart(prompt))
+  const last = prompt.slice(0, end).filter((message) => !stopped.has(message)).at(-1)
+  if (notes.length === 0 || media.length > 0 || last?.role !== "assistant"
     || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
   const conversationId = peekConversationId(sessionKey)
   const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION]
@@ -7833,13 +7849,20 @@ export function continuationAfterEarlySteers(
   const hostTurn = steerHostTurn(prompt, tail.start)
   const steers: EarlySteer[] = []
   const newTexts: string[] = []
-  for (const { text } of tail.texts) {
+  const copies: Array<{ index: number; injectionId: string }> = []
+  const newIndexes: number[] = []
+  for (const { index, text } of tail.texts) {
     // A copy promoted at an earlier boundary is not this message, even with the same words.
     const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
       candidate.run === held.sessionId && !candidate.answered && !steers.includes(candidate)
       && (!candidate.hostTurn || candidate.hostTurn === hostTurn))
-    if (record) steers.push(record)
-    else newTexts.push(text)
+    if (record) {
+      steers.push(record)
+      copies.push({ index, injectionId: record.injectionId })
+    } else {
+      newTexts.push(text)
+      newIndexes.push(index)
+    }
   }
   if (steers.length === 0 && newTexts.length === 0) return undefined
   const results = extractTrailingToolResults([...prompt.slice(0, tail.start), ...tail.notes])
@@ -7878,6 +7901,9 @@ export function continuationAfterEarlySteers(
     steer.promoted = true
     steer.hostTurn = hostTurn
   }
+  noteOpenSteers(sessionKey!, prompt, [
+    ...copies, ...added.map((steer, offset) => ({ index: newIndexes[offset]!, injectionId: steer.injectionId })),
+  ].sort((a, b) => a.index - b.index), { at: held.requestedAt ?? held.createdAt, owner: thisCopy })
   trace(
     `continuation: ${results.length} trailing tool result(s) before ${steers.length} early steer(s) ` +
       `the held Run already has inboxIDs=${steers.map((steer) => steer.inboxID).join(",")} ` +
@@ -9042,6 +9068,7 @@ export async function pump(
       toolsSwitched: detected.toolsSwitched,
     })
     keepUndeliveredHostNotes(session)
+    clearOpenRequest(sessionKey)
     sessionManager.abandonPending(session)
     try {
       await writeWithBackpressure(session.stream, buildCancelAction(HOST_INTERRUPT_CANCEL_REASON), "cancel action")
@@ -9490,7 +9517,7 @@ export async function pump(
         recordCheckpointedHostNotes(session, bytes)
         if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
-        noteStoppedCheckpoint(session.openCodeSessionId, bytes)
+        if (!session.readOnlyConversation) noteStoppedCheckpoint(session.openCodeSessionId, bytes)
         const accepted = !isPlanTurnEnding() && acceptResumeCheckpoint(session, bytes, frame)
         if (switchGuard && accepted) switchGuard.latestCheckpoint = Uint8Array.from(bytes)
         noteRunImageCheckpoint(session, bytes, frame)

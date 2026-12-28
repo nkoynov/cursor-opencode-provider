@@ -18,15 +18,19 @@ import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
+import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
+import { noteHostRevert } from "../src/stopped-request.js"
 import { hostReader } from "./host-reader.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.stopped-request-test.cursor.sh"
 const SESSION = "ses_stopped_request"
+const SUMMARY = "The user greeted the assistant and discussed the project. All earlier details were summarized accurately for the next turn."
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 type Request = { conversation_state?: Uint8Array
-  action: { user_message_action?: { user_message: { text: string; selected_context?: { selected_images?: unknown[] } } } } }
+  action: { user_message_action?: { user_message: { text: string; selected_context?: { selected_images?: unknown[] } } }; summarize_action?: object } }
 type Message = LanguageModelV3Prompt[number]
 type Part = Extract<Message, { role: "user" }>["content"][number]
 
@@ -35,7 +39,8 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "tool"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held"> = []
+let toolResults = 0
 let ending: "eof" | "checkpoint" | "echo" = "eof"
 const savedProxy: Record<string, string | undefined> = {}
 
@@ -73,17 +78,26 @@ beforeAll(async () => {
           request = message.run_request as Request
           requests.push(request)
           id = requests.length
+          if (request.action.summarize_action) {
+            send({ interaction_update: { summary: { summary: SUMMARY } } })
+            send({ conversation_checkpoint_update: checkpoint(200 + id) })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+            return
+          }
           const does = runs[id - 1] ?? "answer"
-          if (does === "text" || does === "answer") send({ interaction_update: { text_delta: { text: "Some text" } } })
-          if (does === "fail") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
-          if (does === "tool") {
+          if (["text", "answer", "failtext"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
+          if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
+          if (does === "tool" || does === "held") {
             send({ exec_server_message: { id: 1, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes" } } })
-            setTimeout(() => stream.end(), 60)
+            if (does === "tool") setTimeout(() => stream.end(), 60)
           }
           if (does !== "answer") return
           send({ conversation_checkpoint_update: checkpoint(id) })
           send({ interaction_update: { turn_ended: {} } })
           stream.end()
+        } else if (message.exec_client_message) {
+          toolResults++
         } else if (message.conversation_action?.cancel_action) {
           if (ending === "checkpoint") send({ conversation_checkpoint_update: checkpoint(100 + id) })
           if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
@@ -110,6 +124,7 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true })
   requests = []
   runs = []
+  toolResults = 0
   ending = "eof"
 })
 
@@ -120,16 +135,19 @@ afterAll(async () => {
   for (const key of PROXY_KEYS) if (savedProxy[key] !== undefined) process.env[key] = savedProxy[key]
 })
 
-async function turn(prompt: LanguageModelV3Prompt) {
+async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unknown>, onText?: () => void) {
   cacheHttp2SessionForTests(ORIGIN, client)
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     nativeMedia: { pdfModels: ["composer-2.5"] } })
     .languageModel("composer-2.5")
-  const { stream } = await model.doStream({ prompt, headers: { "x-opencode-session-id": SESSION },
-    tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
+  const { stream } = await model.doStream({ prompt, headers: { "x-opencode-session-id": SESSION }, providerOptions: { cursor: cursor ?? {} },
+    tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
   let call: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
-  for (let step = await reader.read(); !step.done; step = await reader.read()) if (step.value.type === "tool-call") call = step.value
+  for (let step = await reader.read(); !step.done; step = await reader.read()) {
+    if (step.value.type === "tool-call") call = step.value
+    if (step.value.type === "text-delta") onText?.()
+  }
   return call
 }
 
@@ -143,9 +161,9 @@ async function interrupt(): Promise<void> {
 async function stop(prompt: LanguageModelV3Prompt, does: "silent" | "text"): Promise<void> {
   const run = requests.length
   runs[run] = does
-  const running = turn(prompt).catch(() => undefined)
-  await waitUntil(() => requests.length > run && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
-  if (does === "text") await Bun.sleep(30)
+  let said = does === "silent"
+  const running = turn(prompt, undefined, () => { said = true }).catch(() => undefined)
+  await waitUntil(() => said && requests.length > run && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
   await interrupt()
   await running
 }
@@ -155,6 +173,9 @@ const live = (index = requests.length - 1) => {
   const block = /<stopped_request>[\s\S]*?<\/stopped_request>\n\n/.exec(text)?.[0] ?? ""
   return { block, rest: text.replace(block, "") }
 }
+const NOTE = user('<background-result kind="shell" id="sh_1" state="completed" command="make">\nBUILD-OK\n</background-result>')
+const COMPACTION = { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
+const BTW = { [CURSOR_SESSION_GENERATE_OPTION]: true }
 const HELLO = [user("Hello"), assistant("Some text")]
 
 describe("a request the user stopped", () => {
@@ -304,5 +325,121 @@ describe("a request the user stopped", () => {
     expect(live().block).toContain("What is this?\n\n[Attached image: shot.png]\n[Attached, but not included here: report.pdf]\n</message>")
     expect(live().block).not.toContain("Be brief")
     expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images).toHaveLength(1)
+  })
+  it("covers it for a separately loaded copy too, whichever copy hears of the Stop first", async () => {
+    const listeners = (globalThis as unknown as Record<symbol, Set<unknown>>)[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
+    const own = [...listeners]
+    await import(`../src/language-model.js?copy=${crypto.randomUUID()}`)
+    const others = [...listeners].filter((listener) => !own.includes(listener))
+    expect(others).toHaveLength(1)
+    listeners.clear()
+    for (const listener of [...others, ...own]) listeners.add(listener)
+    try {
+      await turn([user("Hello")])
+      runs[1] = "failtext"
+      await turn([...HELLO, user("Write the essay")]).catch(() => undefined)
+      await interrupt()
+      await turn([...HELLO, user("Write the essay"), assistant("Some text"), user("What is two plus two?")])
+      expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+    } finally {
+      for (const listener of others) listeners.delete(listener)
+    }
+  })
+
+  it.each(["silent", "text"] as const)("is a new request when sent again after an undo, also beside a note (%s)", async (does) => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], does)
+    await turn([...HELLO, NOTE, user("Write the essay")])
+    expect(live().block).toBe("")
+    expect(live().rest).toMatch(/BUILD-OK[^]*Write the essay/)
+  })
+
+  it("is a new request when sent again after an undo with another message behind it", async () => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write a poem")], "silent")
+    await stop([...HELLO, user("Write a poem"), user("Write the essay")], "silent")
+    const undone = Date.now()
+    // Every loaded copy of this package hears of the same undo.
+    noteHostRevert(SESSION, "evt_1", undone)
+    noteHostRevert(SESSION, "evt_1", undone)
+    await turn([...HELLO, user("Write a poem"), user("Write the essay"), user("Make it short")])
+    expect(live().block).toContain("<message>\nWrite a poem\n</message>\n</stopped_request>")
+    expect(live().rest).toMatch(/^Write the essay\s+Make it short/)
+  })
+
+  it("is a new request when sent again after a compaction", async () => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("continue")], "text")
+    await turn([...HELLO, user("continue"), assistant("Some text")], COMPACTION)
+    await turn([user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`), user("continue")])
+    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^continue/) })
+  })
+
+  it("does not come back through a compaction, whose import marks it", async () => {
+    await stop([user("Refactor everything")], "silent")
+    await turn([user("Refactor everything")], COMPACTION)
+    expect(seedText(requests[1]!.action.user_message_action)).toMatch(/<stopped_request>[^]*Refactor everything[^]*<\/stopped_request>/)
+    await turn([user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`)])
+    expect(live().rest).not.toContain("Refactor everything")
+  })
+
+  it("covers a message the stopped Run took while it worked", async () => {
+    fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+    await turn([user("Hello")])
+    runs[1] = "held"
+    const asked = [...HELLO, user("Read the notes")]
+    const call = await turn(asked)
+    const step: LanguageModelV3Prompt = [...asked,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call!.toolCallId, toolName: call!.toolName, input: JSON.parse(call!.input) }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call!.toolCallId, toolName: call!.toolName, output: { type: "text", value: "NOTES" } }] },
+      user("Also delete temp files")]
+    const running = turn(step).catch(() => undefined)
+    await waitUntil(() => toolResults > 0)
+    await interrupt()
+    await running
+    await turn([...step, user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nAlso delete temp files\n</message>")
+    expect(live().rest).not.toContain("Also delete temp files")
+    expect(seedText(requests.at(-1)!.action.user_message_action)).toMatch(/<stopped_request>[^]*Read the notes[^]*<\/stopped_request>[^]*NOTES/)
+  })
+
+  it("does not make a wake that needs no answer open a Run", async () => {
+    trackNativeShellNotice({ sessionKey: SESSION, shellId: 5, command: "echo", hostShellId: "shl_5" })
+    markShellCompletionSeen(SESSION, 5)
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], "silent")
+    await turn([...HELLO, user("Write the essay"), user('<background-result kind="shell" id="shl_5" state="completed" command="echo">\nhi\n</background-result>')])
+    expect(requests).toHaveLength(2)
+  })
+
+  it("is told to a side question only when Cursor lacks it, and still to the next message", async () => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], "text")
+    await settleRunSavesForTests()
+    const after = [...HELLO, user("Write the essay"), assistant("Some text")]
+    await turn([...after, user("btw what did I just ask?")], BTW)
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+    await turn([...after, user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+    ending = "checkpoint"
+    const next = [...after, user("What is two plus two?"), assistant("Some text")]
+    await stop([...next, user("Write a poem")], "silent")
+    await settleRunSavesForTests()
+    await turn([...next, user("Write a poem"), user("btw what is 2+2?")], BTW)
+    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^btw what is 2\+2\?/) })
+  })
+
+  it("keeps its image for the message that tells of it, also when it has no text", async () => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGM4ISdHEmIY1TCqYfhqAADkYgQQ60fIxgAAAABJRU5ErkJggg=="
+    const file: Part = { type: "file", mediaType: "image/png", filename: "shot.png", data: png }
+    const asked: Message = { role: "user", content: [file] }
+    const images = () => requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length ?? 0
+    await turn([user("Hello")])
+    await stop([...HELLO, { role: "user", content: [file, { type: "text", text: "<system-reminder>\nBe brief.\n</system-reminder>" }] }], "text")
+    await turn([...HELLO, asked, assistant("Some text"), NOTE])
+    expect(images()).toBe(0)
+    await turn([...HELLO, asked, assistant("Some text"), NOTE, assistant("Some text"), user("What is two plus two?")])
+    expect(live().block).toContain("[Attached image: shot.png]")
+    expect(images()).toBe(1)
   })
 })

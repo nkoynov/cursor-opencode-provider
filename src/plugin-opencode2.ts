@@ -31,6 +31,7 @@ import { resolveAgentUrl } from "./agent-url.js"
 import { unaryWorstCaseMs } from "./transport/connect.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { notifyHostInterrupt } from "./host-interrupt.js"
+import { noteHostRevert } from "./stopped-request.js"
 import {
   announceHostSteer,
   forgetEarlySteerOfInbox,
@@ -1158,6 +1159,13 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
         sessionActivity.linkSession(id, parentID)
         if (event.type === "session.created") sessionActivity.recordActivity(id)
       }
+      break
+    }
+    case "session.revert.committed": {
+      const id = payload?.sessionID
+      if (typeof id !== "string") break
+      sessionActivity.recordActivity(id)
+      if (typeof event.id === "string") noteHostRevert(id, event.id, typeof event.created === "number" ? event.created : Date.now())
       break
     }
     case "session.deleted": {

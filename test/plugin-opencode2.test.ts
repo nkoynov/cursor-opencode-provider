@@ -50,6 +50,7 @@ import { nativeShellView, registerNativeBackgroundedShell, resetNativeShellViews
 import { toolResultFailure } from "../src/opencode2/tool-results.js"
 import { RUNNING_TOOL_CAP_MS, sessionActivity } from "../src/activity.js"
 import { notifyHostInterrupt, onHostInterrupt } from "../src/host-interrupt.js"
+import { missingStoppedRequests, noteOpenRequest, noteStoppedRequest, resetStoppedRequestsForTests } from "../src/stopped-request.js"
 import { discardPendingCursorImage, stageCursorImage } from "../src/image-staging.js"
 import { hostPlansDir, opencode2PlanDir, opencodeProjectDir, setHostCacheDirOverride, setNativePlansDir } from "../src/context/paths.js"
 import { openChildTranscript } from "../src/runtime-files.js"
@@ -4387,6 +4388,24 @@ describe("opencode2 running tool tracking", () => {
       ])
     } finally {
       stop()
+      sessionActivity.clear()
+    }
+  })
+
+  test("an undo forgets the request stopped before it", async () => {
+    const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the essay" }] }]
+    const start = { liveStart: 1, checkpoint: Uint8Array.of(1) }
+    try {
+      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at: 1, owner: Symbol("copy") })
+      noteStoppedRequest("ses_undo", { checkpoint: start.checkpoint, held: false })
+      expect(missingStoppedRequests("ses_undo", prompt, start)).toHaveLength(1)
+      await withPluginEvents(
+        [{ id: "evt_undo", type: "session.revert.committed", created: Date.now(), data: { sessionID: "ses_undo", to: "msg_1" } }],
+        () => missingStoppedRequests("ses_undo", prompt, start).length === 0,
+      )
+      expect(missingStoppedRequests("ses_undo", prompt, start)).toEqual([])
+    } finally {
+      resetStoppedRequestsForTests()
       sessionActivity.clear()
     }
   })
