@@ -2,6 +2,7 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { CursorProtocolError, hostFacingError } from "./errors.js"
 import { attachmentLimits, MAX_INLINE_VIDEO_BYTES } from "./attachment-limits.js"
+import { passHostMessageId } from "./host-message-ids.js"
 import { hostTailNote } from "./protocol/host-tail-note.js"
 import { canForwardCursorImages } from "./model-metadata.js"
 import { asRecord, stringOrEmpty } from "./values.js"
@@ -198,7 +199,9 @@ export function restoreSelectedVideos(
       }
       return { type: "file" as const, filename: file.filename, mediaType: mime, data: file.data }
     })
-    return { ...message, content }
+    const restored = { ...message, content }
+    passHostMessageId(message, restored)
+    return restored
   })
   if (next !== files.length) return unsupported("Missing inline Cursor media part")
   return { ...call, prompt, providerOptions: { ...call.providerOptions, cursor: rest } }

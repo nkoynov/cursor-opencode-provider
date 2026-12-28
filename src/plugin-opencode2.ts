@@ -9,6 +9,7 @@ import {
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_MESSAGE_IDS_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -31,6 +32,8 @@ import { resolveAgentUrl } from "./agent-url.js"
 import { unaryWorstCaseMs } from "./transport/connect.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { notifyHostInterrupt } from "./host-interrupt.js"
+import { hostMessageEntries, noteSentMessage } from "./host-message-ids.js"
+import { forgetStoppedMessages, forgetTurnMessages } from "./stopped-request.js"
 import {
   announceHostSteer,
   forgetEarlySteerOfInbox,
@@ -651,7 +654,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         const directory = getSessionDirectory(event.sessionID)
         phase = "summary-run"
         const { summary } = await summarizeThroughModel(language, {
-          prompt: hookPrompt(event.system, event.messages),
+          prompt: hookPrompt(event.system, event.messages, event.sessionID),
           headers: {
             "x-opencode-session-id": event.sessionID,
             ...(directory ? { "x-opencode-directory": encodeURIComponent(directory) } : {}),
@@ -680,6 +683,14 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       }
     }
 
+    // Runs only for messages the user sent, with the id the message keeps.
+    await track(ctx.session.hook("prompt", (event) => {
+      const { text, files, agents, skills } = event.prompt
+      const attached = [files, agents, skills, event.metadata?.attachments].some((list) => Array.isArray(list) && list.length > 0)
+      // T3's Resume. OpenCode runs the session for it, but does not list it.
+      if (text === "" && !attached) forgetStoppedMessages(event.sessionID)
+      else noteSentMessage(event.sessionID, event.messageID)
+    }))
     if (nativeMedia) {
       await track(ctx.session.hook("prompt", event => admitAttachments(ctx, event, nativeMedia, attachmentTarget)))
     }
@@ -691,7 +702,11 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         event.messages = preserveNativeToolResults(event.messages, refusals, event.model?.providerID)
         // Cursor's provider options are request-level; other providers'
         // protocols validate or forward them as unknown parameters.
-        if (event.model?.providerID !== CURSOR_PROVIDER_ID) return
+        if (event.model?.providerID !== CURSOR_PROVIDER_ID) {
+          // A Stop is about this turn then, not about one that failed at Cursor before.
+          forgetTurnMessages(event.sessionID)
+          return
+        }
         if (event.agent !== "compaction") {
           const target = nativeMedia && attachmentTarget(event.model.id)
           await includeAttachments(ctx, event, nativeMedia, target?.wire, target?.limits)
@@ -702,6 +717,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         }
         markCompactionAndOptions(event, event.agent === "compaction")
         event.options ??= {}
+        event.options[CURSOR_MESSAGE_IDS_OPTION] = hostMessageEntries(event.sessionID, event.messages)
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent
         await awaitHostHistoryRewrite(opencodeGlobalCacheDir(), event.sessionID)
         delete event.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
@@ -788,6 +804,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         // mutating session history or executing tool calls.
         event.options ??= {}
         event.options[CURSOR_SESSION_GENERATE_OPTION] = true
+        event.options[CURSOR_MESSAGE_IDS_OPTION] = hostMessageEntries(event.sessionID, event.messages)
         await rememberSessionDirectory(event.sessionID)
       }),
     )

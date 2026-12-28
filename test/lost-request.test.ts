@@ -46,6 +46,15 @@ function attempts(checkpoint: Uint8Array): (text: string) => string {
 }
 
 describe("lost requests", () => {
+  it("is not sent twice when the host lists it further down, but is when only its words are part of others", () => {
+    for (const [text, sent] of [["First\n\nyes\n\nLast", "First\n\nyes\n\nLast"], ["First\n\nyes", "First\n\nyes"], ["First\n\nyesterday", "yes\n\nFirst\n\nyesterday"]] as const) {
+      const attempt = attempts(Uint8Array.from([1]))
+      attempt("yes")
+      expect(attempt(text)).toBe(sent)
+      resetLostRequestsForTests()
+    }
+  })
+
   it("is the whole turn when the host sends no text of its own, also after a restart", () => {
     const checkpoint = Uint8Array.from([1])
     const carry = (text: string) =>
