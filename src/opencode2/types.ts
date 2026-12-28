@@ -354,7 +354,7 @@ export type SessionModelResolve = {
 export type SessionPrompt = {
   readonly sessionID: string
   readonly messageID: string
-  prompt: { text: string; files?: { uri: string; name?: string; mention?: unknown }[] }
+  prompt: { text: string; files?: { uri: string; name?: string; mention?: unknown }[]; agents?: unknown[]; skills?: unknown[] }
   metadata?: Record<string, unknown>
   delivery: "steer" | "queue"
 }
