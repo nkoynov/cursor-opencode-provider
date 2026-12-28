@@ -2966,11 +2966,16 @@ async function doStreamImpl(
         .flatMap((sessionId) => sessionManager.lostRun(sessionId) ?? [])
       for (const run of lostRuns) await settleLostRunFrames(run)
       const now = Date.now()
-      // Cursor's own verdict before the error of a write that failed on the stream it had closed.
-      const verdicts = lostRuns.map((run) => ({ run, failure: queuedFinalVerdict(run) ?? run.closeError }))
+      // Cursor's own verdict. A write that failed on the stream it had closed is none.
+      const verdicts = lostRuns.map((run) => ({
+        run, failure: queuedFinalVerdict(run) ?? (run.closeError instanceof StreamWriteDrainError ? undefined : run.closeError),
+      }))
         .flatMap(({ run, failure }) => failure && isFinalVerdict(failure) ? [{ run, failure }] : [])
       const finalVerdict = verdicts.find(({ run, failure }) => !staleLimitVerdict(run, failure, now))?.failure
-      if (finalVerdict) throw hostFacingError(finalVerdict, { modelId })
+      if (finalVerdict) {
+        finalVerdict.retryable ??= false
+        throw hostFacingError(finalVerdict, { modelId })
+      }
       const staleLimits = [...new Set(verdicts.map(({ run }) => run))]
       const ambiguous = lostRuns.some((run) => run.ambiguousDelivery)
       const completedToolResults = new Set(extractToolResults(prompt).map((result) => `${result.sessionId}:${result.execId}`))
@@ -8180,6 +8185,8 @@ export async function pump(
       failure.checkpointUnusable = true
       return failure
     }
+    // Hosts send a turn again on an error that doesn't say whether it is final, which would repeat what this one showed or did.
+    if (failure.origin === "server" && !failure.transient && !replaySafety.untouched) failure.retryable ??= false
     return replaySafety.applyTo(failure)
   }
   // Rotated whenever a span ends mid-Run, so a later span never reuses an ended
@@ -11013,7 +11020,7 @@ export async function pump(
           continue
         }
         // Cursor's refusal can lie unread when the reply meets the stream it closed. A temporary one counts only
-        // before any output or work, and one without a retry verdict never: hosts send the turn again on it.
+        // before any output or work, and one without a retry verdict only after: before, hosts send the turn again on it.
         let unreadWork: ReplayBarrierReason | undefined
         const nextUnread = async () => {
           const read = await readSessionFrame(session)
@@ -11029,7 +11036,7 @@ export async function pump(
         closeOpenSpans()
         // Closing the spans can show buffered reasoning, which counts as output.
         const refused = verdict && (verdict.retryable === false || verdict.origin === "auth"
-          || (verdict.transient && replaySafety.untouched && !unreadWork))
+          || (verdict.transient ? replaySafety.untouched && !unreadWork : !replaySafety.untouched || !!unreadWork))
         if (!refused) throw cut
         trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
         if (unreadWork) replaySafety.markBarrier(unreadWork)

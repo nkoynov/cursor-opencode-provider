@@ -254,7 +254,10 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   the end frame and reports Cursor's refusal instead of the write error. A final
   one (`retryable: false` or a rejected login) always counts. A temporary one counts
   only while the attempt has shown and done nothing (`AttemptReplaySafety.untouched`);
-  later, and for a refusal without a retry verdict, the Run is handled as cut.
+  later the Run is handled as cut. A server error without a retry verdict, read
+  either way, is final once the attempt has shown or done something, because hosts
+  would send the turn again; before that it is handed on as it is. A held Run's own
+  write error (`StreamWriteDrainError`) is no verdict, so the step is rebuilt.
 - Fork: a capacity refusal without a final verdict (`isCapacityFailure`) gets six
   attempts per turn with a longer backoff, counted apart from the shared CLI retry
   budget, before it ends as final; an explicit `retry.maxAttempts` caps both

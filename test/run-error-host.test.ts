@@ -2342,9 +2342,9 @@ describe("host calls still running when the Run dies", () => {
         pushResult(prompt, calls[0]!, { type: "text", value: "ledger line written" })
         const error = await read().catch((caught: unknown) => caught)
         if (cut === "invalid-argument" || cut === "null-error") {
-          // As the pump ends on it: Cursor's error without a retry verdict reaches the host as it is.
-          expect(APICallError.isInstance(error)).toBe(false)
-          expect(error).toBeInstanceOf(CursorServerError)
+          // The host would send the turn again on an error that doesn't say whether it is final.
+          expect(error).toMatchObject({ statusCode: 400, isRetryable: false })
+          expect((error as APICallError).cause).toBeInstanceOf(CursorServerError)
           expect((error as Error).message)
             .toBe(`Cursor API error (code=${cut === "null-error" ? "unknown" : "invalid_argument"})`)
         } else {
@@ -3214,6 +3214,61 @@ describe("a Run lost while the host ran its call", () => {
     }, 30_000)
   }
 
+  for (const [what, refusal] of [
+    ["a plain cut", undefined], ["a rejected login", { code: "unauthenticated" }],
+  ] as const) {
+    it(`rebuilds the step after ${what} behind a reply that failed while draining`, async () => {
+      await withTempHostCache(async (root) => {
+        const key = `ses_drained_reply_${what}`
+        const requests: Request[] = []
+        let first!: http2.ServerHttp2Stream
+        const refuse = () => {
+          first.write(frame(encodeMessage("AgentServerMessage", {
+            kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })))
+          if (refusal) first.write(frame(Buffer.from(JSON.stringify({ error: refusal })), 2))
+        }
+        scripted = (stream, message) => {
+          const send = (value: Record<string, unknown>) => stream.write(frame(encodeMessage("AgentServerMessage", value)))
+          if (!message.run_request) return
+          requests.push(message.run_request as Request)
+          if (requests.length === 1) {
+            first = stream
+            send({ conversation_checkpoint_update: checkpointOf(1) })
+            send({ exec_server_message: { id: 1, shell_args: { command: "echo first", tool_call_id: "first" } } })
+            return
+          }
+          send({ interaction_update: { text_delta: { text: "Cursor answer" } } })
+          send({ interaction_update: { turn_ended: {} } })
+          stream.end()
+        }
+        cacheHttp2SessionForTests(ORIGIN, client)
+        const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+          workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+        const prompt: Prompt = [user("Run the command")]
+        const options: LanguageModelV3CallOptions = { prompt, headers: { "x-opencode-session-id": key },
+          tools: [{ type: "function", name: "bash", inputSchema: { type: "object", properties: { command: { type: "string" } } } }] }
+        const parts = await read(model, options)
+        const held = sessionManager.findOpenByOpenCodeSessionId(key)!
+        const transport = held.stream
+        const write = transport.write.bind(transport)
+        transport.waitForDrain = async () => {
+          await Bun.sleep(20)
+          throw new Error("stream reset while draining")
+        }
+        transport.write = (bytes) => decodeMessage<{ kv_client_message?: unknown }>("AgentClientMessage", bytes).kv_client_message
+          ? false : write(bytes)
+        refuse()
+        await waitUntil(() => held.closed)
+        append(prompt, parts, "first completed")
+        expect(await read(model, options)).toContainEqual(expect.objectContaining({ type: "text-delta", delta: "Cursor answer" }))
+        expect(requests).toHaveLength(2)
+        expect(requests[1]!.conversation_state?.length ?? 0).toBe(0)
+        expect(seedText(requests[1]!.action.user_message_action).match(/first completed/g)).toHaveLength(1)
+        await settleRunSavesForTests()
+      })
+    }, 30_000)
+  }
+
   it("resumes the checkpoint when the host interrupted the lost call, or history has no result for it", () =>
     withLostRun(async ({ model, options, prompt, requests, second, lose }) => {
       await lose()
@@ -3780,15 +3835,29 @@ describe("Run errors as the host sees them", () => {
     ["a temporary refusal follows reasoning", { error: { code: "unavailable" } }, [THINKING], false, []],
     ["a temporary refusal follows Cursor's own work", { error: { code: "unavailable" } }, [OPAQUE], false, []],
     ["a temporary refusal follows Cursor's own work, unread as well", { error: { code: "unavailable" } }, [], false, [{ interaction_update: OPAQUE }]],
-    // OpenCode sends the turn again on an error that doesn't say whether it is final.
+    // Before any output OpenCode sends the turn again on an error that doesn't say whether it is final.
     ["a refusal says nothing about a retry", { error: { code: "invalid_argument" } }, [], false, []],
-    ["a refusal after text says nothing about a retry", { error: { code: "invalid_argument" } }, [TEXT], true, []],
-    ["a refusal after Cursor's own work says nothing about a retry", { error: { code: "invalid_argument" } }, [OPAQUE], false, []],
   ])("handles the Run as cut off when %s", async (label, end, before, hostRetries, unread) => {
     const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, before, unread)
     expect(error!.message).toContain("no longer writable")
     expect(error!.isRetryable).toBe(hostRetries)
     expect(opened).toBe(1)
+  }, 30_000)
+
+  it.each([
+    ["text", [TEXT], []], ["Cursor's own work", [OPAQUE], []], ["Cursor's own work nobody read", [], [{ interaction_update: OPAQUE }]],
+  ])("ends the turn on a refusal without a retry verdict behind a failed reply after %s", async (label, before, unread) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_unflagged_${label}`, { error: { code: "invalid_argument" } }, before, unread)
+    expect(error).toMatchObject({ message: "Cursor API error (code=invalid_argument)", statusCode: 400, isRetryable: false })
+    expect(opened).toBe(1)
+  }, 30_000)
+
+  it("ends the turn on a refusal without a retry verdict after text", async () => {
+    trailer = { error: { code: "invalid_argument" } }
+    partialOutput = true
+    const error = await streamError("ses_plain_error_after_text")
+    expect(error).toMatchObject({ message: "Cursor API error (code=invalid_argument)", statusCode: 400, isRetryable: false })
+    expect(runs).toBe(1)
   }, 30_000)
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {

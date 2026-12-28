@@ -62,7 +62,7 @@ export class CursorProviderError extends Error {
   readonly cursorError?: number
   readonly retryAfterMs?: number
   /** Cursor's classified verdict, or false once provider retries must stop. */
-  readonly retryable?: boolean
+  retryable?: boolean
   readonly serverMessage?: string
   readonly cursorDetails?: CursorErrorDetails
   /**
