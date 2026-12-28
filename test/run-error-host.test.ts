@@ -3624,7 +3624,7 @@ describe("Run errors as the host sees them", () => {
   const OPAQUE = { tool_call_started: { call_id: "own", tool_call: { web_search_tool_call: { args: { search_term: "tides" } } } } }
   /** One Run whose KV request is followed at once by `end`; the reply meets the stream only after Cursor closed it. */
   const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, before: Record<string, unknown>[] = [],
-    unread: Record<string, unknown>[] = []) => {
+    unread: Record<string, unknown>[] = [], getAccessToken?: () => Promise<string>) => {
     const parts: LanguageModelV3StreamPart[] = []
     let opened = 0
     let runError: unknown
@@ -3645,8 +3645,8 @@ describe("Run errors as the host sees them", () => {
         run.end(end ? frame(Buffer.from(JSON.stringify(end)), 2) : undefined)
       }
       cacheHttp2SessionForTests(ORIGIN, client)
-      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
-        workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+      const model = createCursor({ name: "cursor", ...getAccessToken ? { getAccessToken } : { accessToken: "example-token" },
+        agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
       const { stream } = await model.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
         tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
@@ -3763,11 +3763,14 @@ describe("Run errors as the host sees them", () => {
     expect(opened).toBe(1)
   }, 30_000)
 
-  it("ends the turn on a refusal without a retry verdict behind a failed reply after text, as when it is read", async () => {
-    const { error, opened, shown } = await replyAfterClose("ses_reply_after_bare", { error: { code: "invalid_argument" } }, [TEXT])
-    expect(error).toBeInstanceOf(CursorServerError)
-    expect(error!.message).toBe("Cursor API error (code=invalid_argument)")
-    expect({ opened, shown }).toEqual({ opened: 1, shown: "Looking into it." })
+  it.each([
+    ["renews a rejected login once", [], 2],
+    ["doesn't renew a rejected login when Cursor's own work lies unread", [{ interaction_update: OPAQUE }], 1],
+  ])("%s behind a failed reply", async (label, unread, runsOpened) => {
+    let tokens = 0
+    const { error, opened } = await replyAfterClose(`ses_reply_after_login_${label}`, { error: LOGGED_OUT }, [], unread,
+      async () => `example-token-${++tokens}`)
+    expect({ opened, tokens, status: error?.statusCode }).toEqual({ opened: runsOpened, tokens: runsOpened, status: runsOpened === 1 ? 401 : undefined })
   }, 30_000)
 
   it.each([
@@ -3777,6 +3780,10 @@ describe("Run errors as the host sees them", () => {
     ["a temporary refusal follows reasoning", { error: { code: "unavailable" } }, [THINKING], false, []],
     ["a temporary refusal follows Cursor's own work", { error: { code: "unavailable" } }, [OPAQUE], false, []],
     ["a temporary refusal follows Cursor's own work, unread as well", { error: { code: "unavailable" } }, [], false, [{ interaction_update: OPAQUE }]],
+    // OpenCode sends the turn again on an error that doesn't say whether it is final.
+    ["a refusal says nothing about a retry", { error: { code: "invalid_argument" } }, [], false, []],
+    ["a refusal after text says nothing about a retry", { error: { code: "invalid_argument" } }, [TEXT], true, []],
+    ["a refusal after Cursor's own work says nothing about a retry", { error: { code: "invalid_argument" } }, [OPAQUE], false, []],
   ])("handles the Run as cut off when %s", async (label, end, before, hostRetries, unread) => {
     const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, before, unread)
     expect(error!.message).toContain("no longer writable")

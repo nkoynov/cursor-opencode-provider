@@ -526,6 +526,7 @@ import {
   trackRunInjection,
   uncoveredExecs,
   type AppendedInjection,
+  type ReplayBarrierReason,
   type ReplayToolLifecycle,
 } from "./replay-safety.js"
 import { cursorWaitsEndAt, noteCursorWaitEnded, noteCursorWaitStarted } from "./cursor-waits.js"
@@ -1330,7 +1331,7 @@ function queuedFinalVerdict(run: LostRun): CursorProviderError | undefined {
   return undefined
 }
 
-/** A frame no pump handled, judged as the pump would; undefined when it cannot be decoded. */
+/** What an unread frame means for a replay; undefined when it cannot be decoded. */
 function analyzeUnreadFrame(payload: Uint8Array) {
   let asm: Record<string, unknown>
   try {
@@ -1349,14 +1350,14 @@ function analyzeUnreadFrame(payload: Uint8Array) {
   return { esm, analysis }
 }
 
-/** Whether an unread frame tells of output or work that sending the Run again would repeat. */
-function unreadFrameBarsReplay(frame: Frame): boolean {
-  if (frame.flags & 0x02) return false
+/** The work an unread frame tells of, which sending the Run again could repeat. Any tool call counts, a finished one too. */
+function unreadFrameBarrier(frame: Frame): ReplayBarrierReason | undefined {
+  if (frame.flags & 0x02) return undefined
   try {
     const read = analyzeUnreadFrame(decodeFramePayload(frame))
-    return !read || !!read.analysis.barrier
+    return read ? read.analysis.barrier : "unknown-or-malformed-frame"
   } catch {
-    return true
+    return "unknown-or-malformed-frame"
   }
 }
 
@@ -11011,12 +11012,12 @@ export async function pump(
           trace(`pump: reply failed while host calls run (${e.message}); reading the Run's end`)
           continue
         }
-        // Cursor's refusal can lie unread when the reply meets the stream it closed. After output or work only
-        // a final one counts: a temporary one leaves the Run cut off, which repeats nothing.
-        let unreadWork = false
+        // Cursor's refusal can lie unread when the reply meets the stream it closed. A temporary one counts only
+        // before any output or work, and one without a retry verdict never: hosts send the turn again on it.
+        let unreadWork: ReplayBarrierReason | undefined
         const nextUnread = async () => {
           const read = await readSessionFrame(session)
-          if (!read.done && unreadFrameBarsReplay(read.value)) unreadWork = true
+          if (!read.done) unreadWork ??= unreadFrameBarrier(read.value)
           return read
         }
         const verdict = e.origin === "transport" && !session.hostInterrupted && !abortSignal?.aborted && !planTurnCancellationRequested
@@ -11027,9 +11028,11 @@ export async function pump(
         settleOpenEarlyRows()
         closeOpenSpans()
         // Closing the spans can show buffered reasoning, which counts as output.
-        const refused = verdict && ((replaySafety.untouched && !unreadWork) || isFinalVerdict(verdict) || verdict.origin === "auth")
+        const refused = verdict && (verdict.retryable === false || verdict.origin === "auth"
+          || (verdict.transient && replaySafety.untouched && !unreadWork))
         if (!refused) throw cut
         trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
+        if (unreadWork) replaySafety.markBarrier(unreadWork)
         throw finalizeFailure(verdict)
       }
       if (requiredChannel) {
