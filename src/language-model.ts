@@ -2701,6 +2701,8 @@ async function doStreamImpl(
   }
   const rewriteSessionKey = sessionKeyForCall
   const rewriteTools = extractTools(callOptions)
+  // Everything below judges the session by its open Run, which a stopped one is until Cursor ends it.
+  if (!sessionGenerate && computeAllowTools(rewriteTools.length, callOptions.toolChoice)) await stoppedRunsEnded(sessionKeyForCall)
   const reducedHelper = admission.sideRun || (
     !sessionGenerate && !!rewriteSessionKey && rewriteTools.length > 0
     && shouldIsolateInSessionHelper(rewriteSessionKey, rewriteTools, extractToolResults(callOptions.prompt))
@@ -3080,7 +3082,8 @@ async function doStreamImpl(
           clearUnansweredEarlySteers(sessionKey)
           steerAnsweringRuns.delete(session.openCodeSessionId)
           // The reset saved these receipts in case this Run did not open.
-          if (takenOver) await persistRunInProgress(session, "rebuilt Run")
+          // Cursor can end the Run during a save, and a closed Run cannot be pumped, so the pump doesn't wait for it.
+          if (takenOver) void persistRunInProgress(session, "rebuilt Run")
         }
       }
     }
@@ -3142,7 +3145,7 @@ async function doStreamImpl(
                   `reason=${reason} execs=${coverage.hostExecs} terminalReads=${answers["terminal-read"] ?? 0} ` +
                   `missingReads=${answers["missing-read"] ?? 0} editHandshakes=${answers["edit-handshake"] ?? 0} ` +
                   `attachmentReads=${answers["task-attachment"] ?? 0} forceBackground=${answers["force-background"] ?? 0} ` +
-                  `refused=${answers.refusal ?? 0} spillWrites=${answers["spill-write"] ?? 0} results=${completed.size} pending=${failed.pending.size}`)
+                  `refused=${answers.refusal ?? 0} spillWrites=${answers["spill-write"] ?? 0} childWaits=${answers["child-wait"] ?? 0} results=${completed.size} pending=${failed.pending.size}`)
                 return reason === "completed-tool-results"
               },
               recover: (recovery) => openSession({ recovery, isolate: activeSession.sideRun }),
@@ -3543,7 +3546,7 @@ export async function pumpWithRecovery(input: {
       if ((pumpedSession.stepActivityAt ?? 0) >= pumpStartedAt) retryBudget.lateFailures = undefined
       const streamedMs = Date.now() - Math.max(pumpStartedAt, pumpedSession.stepActivityAt ?? 0)
       // A failure during Cursor's own AwaitShell wait is not a step that generated for minutes.
-      if (failure.origin === "server" && !pumpedSession.cursorWaits?.size
+      if (failure.origin === "server" && !pumpedSession.cursorWaits?.size && !pumpedSession.childWaits?.size
         && streamedMs >= (retryPolicy.lateFailureMs ?? LATE_FAILURE_MS)) {
         // Fork: one retry, since another would likely stream as long and fail at the same point.
         retryBudget.lateFailures = (retryBudget.lateFailures ?? 0) + 1
@@ -5208,7 +5211,8 @@ export function shouldIsolateInSessionHelper(
   historicalResults: ExtractedToolResult[] = [],
 ): boolean {
   const prior = sessionManager.findOpenByOpenCodeSessionId(openCodeSessionId)
-  if (!prior || prior.closed) return false
+  // A Run the host stopped has no helpers: the next request is the user's.
+  if (!prior || prior.closed || prior.hostInterrupted) return false
   if (historicalResults.some(result =>
     result.sessionId === prior.sessionId && prior.pending.has(result.execId),
   )) return false
@@ -5803,9 +5807,15 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
   const ownNotesBack = session.openCodeSessionId && !session.requestCheckpointed ? takeHostNoteInjections(session) : []
   if (ownNotesBack.length > 0) appendUndeliveredHostNotes(session.openCodeSessionId!, ownNotesBack)
   sessionManager.close(session, "host-interrupted")
-  // Closing leaves the conversation's checkpoint and blobs in place for this save.
-  if (!saved) await persistRunInProgress(session, "host interrupt")
-  else if (ownNotesBack.length > 0) await saveSessionSnapshot(session.openCodeSessionId!, session.conversationId)
+  // Closing leaves the conversation's checkpoint and blobs in place for this save, which the next turn doesn't wait for.
+  if (!saved) void persistRunInProgress(session, "host interrupt")
+  else if (ownNotesBack.length > 0) void saveSessionSnapshot(session.openCodeSessionId!, session.conversationId)
+}
+
+/** Until Cursor has ended the Runs the host stopped in this session, at most `HOST_INTERRUPT_GRACE_MS`. */
+async function stoppedRunsEnded(sessionKey: string | undefined): Promise<void> {
+  if (!sessionKey) return
+  await Promise.all([...cancelsInFlight].flatMap(([run, cancel]) => run.openCodeSessionId === sessionKey ? [cancel] : []))
 }
 
 const HOST_INTERRUPT_MEMORY_MS = 10 * 60_000
@@ -5817,7 +5827,7 @@ const runCopies = processShared("language-model.run-copies.v1", () => new WeakMa
 const thisCopy = Symbol("language-model copy")
 const openedByAnotherCopy = (session: CursorSession) => (runCopies.get(session) ?? thisCopy) !== thisCopy
 
-/** Cancels still draining; a shutdown or the next turn waits for them so their final save is not cut off. */
+/** Cancels still draining. The next turn waits for them, a shutdown for the saves they start too. */
 const cancelsInFlight = new Map<CursorSession, Promise<void>>()
 
 /**
@@ -5858,8 +5868,9 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
     await Promise.all([
       ...open.map((session) => persistRunInProgress(session, "shutdown")),
       ...cancelsInFlight.values(),
-      ...terminalSavesInFlight,
     ])
+    // A cancel starts its save once its Run has ended.
+    await Promise.all([...runSavesInFlight, ...terminalSavesInFlight])
     return
   }
   if (!openCodeSessionId) return
@@ -9998,6 +10009,7 @@ export async function pump(
             && advertisedToolNameSet.has("subagent")
             && (!session.permittedToolNames?.size || session.permittedToolNames.has("subagent"))
           const refusal = childWaitRefusal(session, esmId, childWait)
+          replaySafety.recordProviderAnswer(esmId, "child-wait")
           settleOwnCall()
           if (refusal) await writeExecFrames(refusal, `refuse subagent wait id=${esmId}`)
           else {

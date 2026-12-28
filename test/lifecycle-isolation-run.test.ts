@@ -9,15 +9,17 @@ import { createCursor } from "../src/index.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { closeCachedHttp2SessionsForTests, routeHttp2ConnectionsForTests } from "../src/transport/connect.js"
+import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { sessionManager } from "../src/session.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { resetConversationPersistenceForTests, setConversationPersistenceHookForTests } from "../src/protocol/conversation-persistence.js"
 import { getHostCacheDirOverride, setHostCacheDirOverride } from "../src/context/paths.js"
 import { hostReader } from "./host-reader.js"
 import { seedText } from "./seed-text.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.lifecycle-isolation-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -467,5 +469,63 @@ describe("a side request whose Run is replaced", () => {
     await streamParts(root, { prompt: [user("Name this session")] })
     expect(requests).toHaveLength(2)
     expect(peekLostRequest(SESSION)?.text).toBe("Deploy it")
+  }), 30_000)
+})
+
+describe("a message sent right after a Stop", () => {
+  const SESSION = "ses_lifecycle_parent"
+  const tool = (name: string) => ({ type: "function" as const, name, description: name, inputSchema: { type: "object" as const } })
+  const text = (request: RunRequest) => request.action.user_message_action!.user_message.text
+  const checkpoint = (id: number) => Uint8Array.of(10, 1, id)
+
+  /** Stops the first Run while it writes; Cursor ends it a little later. The next request lists fewer tools, as a held Run's catalog keeps every tool seen. */
+  async function afterStop(use: (send: (texts: string[]) => Promise<Part[]>) => Promise<void>) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-after-stop-"))
+    try {
+      script = (run, message, send, stream) => {
+        if (run !== 1) return false
+        if (message.run_request) {
+          send({ conversation_checkpoint_update: checkpoint(11) })
+          send({ interaction_update: { text_delta: { text: "Working" } } })
+        } else if (message.conversation_action) {
+          setTimeout(() => { send({ conversation_checkpoint_update: checkpoint(12) }); stream.end() }, 100)
+        }
+        return true
+      }
+      const first = streamParts(root, { prompt: [user("Run make")], tools: [tool("bash"), tool("read")] }).catch(() => undefined)
+      await waitUntil(() => (sessionManager.findOpenByOpenCodeSessionId(SESSION)?.resumeCheckpoint?.length ?? 0) > 0)
+      await notifyHostInterrupt(SESSION, "user", Date.now())
+      await use((texts) => streamParts(root, { tools: [tool("bash")], prompt: [user("Run make"),
+        ...texts.flatMap((next, index) => [
+          { role: "assistant" as const, content: [{ type: "text" as const, text: index === 0 ? "Working" : "A title" }] }, user(next)])] }))
+      await first
+    } finally {
+      setConversationPersistenceHookForTests(undefined)
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it("goes on in the session's conversation, and so does the one after it", () => afterStop(async (send) => {
+    await send(["Go on"])
+    await send(["Go on", "And then"])
+    expect(requests.map((request) => request.conversation_id)).toEqual(Array(3).fill(requests[0]!.conversation_id))
+    expect([...requests[1]!.conversation_state ?? []]).toEqual([...checkpoint(12)])
+    expect(text(requests[1]!)).toStartWith("Go on")
+    // This server's second Run saved no checkpoint, so its request goes out again.
+    expect(text(requests[2]!)).toStartWith("Go on\n\nAnd then")
+  }), 30_000)
+
+  it("does not wait for the stopped Run's save", () => afterStop(async (send) => {
+    let finish!: () => void
+    const slow = new Promise<void>((resolve) => { finish = resolve })
+    setConversationPersistenceHookForTests(async (phase) => { if (phase === "before-write") await slow })
+    const next = send(["Go on"])
+    try {
+      await waitUntil(() => requests.length === 2, 5_000)
+    } finally { finish() }
+    await next
+    expect(requests[1]!.conversation_id).toBe(requests[0]!.conversation_id)
   }), 30_000)
 })

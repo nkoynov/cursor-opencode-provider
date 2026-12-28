@@ -288,6 +288,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   loses to Cursor's agent prompt.
 - Fork: a Run that replaces such a Run keeps a conversation of its own too
   (`CursorSession.sideRun`) and never binds, saves or clears the session's.
+- Fork: a Run the host stopped stays open until Cursor ends it. A turn with tools
+  waits for that before it judges the session (`stoppedRunsEnded`: helper
+  isolation, answered steers, quiet wakes), not for the save that follows.
 - Freeze the workspace base and baseline rule per conversation. Later agent,
   skill, MCP or prompt changes ride chronological user-context updates; they
   must not remint the conversation or rewrite its baseline. Recover the saved
@@ -607,7 +610,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   hook context on the same result (`backgroundLaunchNote`).
   Cursor CLI's wait is exec #28 with `resume_agent_id`, `readonly` and no prompt
   (`childWaitRequest`): answer it beside the pump, with 3 s exec heartbeats, when
-  the child settles or Cursor aborts the exec (`awaitChildTask`). Check ownership
+  the child settles or Cursor aborts the exec (`awaitChildTask`). Fork: the wait is
+  a `child-wait` answer, open or not, which no history rebuild needs. Check ownership
   by the host's `parentID`, not per Run. `SubagentAwait` #37 is Cursor IDE's
   alone: copy the IDE's results and its exact `timeout_ms`, and always answer it
   in its own result field. A reply about a child that could not be checked must

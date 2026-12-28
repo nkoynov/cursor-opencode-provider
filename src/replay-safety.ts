@@ -81,10 +81,11 @@ export function takeAppendedInjection(
  *   its call. A later read of the file is not such an answer: history does not hold those bytes.
  * `edit-handshake` and `task-attachment` are only complete with their call's host result: the
  * edit's write, the Task.
- * Fork: `refusal`, the provider's refusal of a call (a refusal burst, a held call cancelled after a refused change).
+ * Fork: `refusal`, the provider's refusal of a call (a refusal burst, a held call cancelled after a refused change);
+ * `child-wait`, a wait for a background subagent, open or answered: OpenCode reports the child's end to the model too.
  */
 export type ProviderAnswer =
-  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal" | "spill-write"
+  "terminal-read" | "missing-read" | "edit-handshake" | "task-attachment" | "force-background" | "refusal" | "spill-write" | "child-wait"
 
 const OWNED_ANSWERS: ReadonlySet<ProviderAnswer> = new Set(["edit-handshake", "task-attachment"])
 
@@ -476,7 +477,7 @@ export class AttemptReplaySafety {
       delete exec.held
     }
     // The model learns nothing from a spill write, so one after the last host result loses nothing.
-    if (answer === "spill-write") {
+    if (answer === "spill-write" || answer === "child-wait") {
       this.barrierExecs.delete(id)
       return
     }

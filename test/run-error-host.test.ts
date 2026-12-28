@@ -540,6 +540,7 @@ describe("checkpoint eligibility across host results", () => {
     "await-mismatched-task", "await-mismatched-duration",
     "held-wait", "held-wait-cut", "held-wait-timed-out", "held-wait-lost-reply", "held-wait-text-lost-reply",
     "held-wait-woken", "held-wait-shell-ended", "held-wait-own-read",
+    "child-wait", "child-wait-after-result",
     "web-fetch", "summarized", "text-message-id", "text-repeated-message-id",
     "spill-write", "spill-write-failed", "spill-write-after-result", "spill-write-cut", "spill-write-then-poll",
     "spill-read", "spill-mcp-read", "spill-read-after-result",
@@ -594,7 +595,11 @@ describe("checkpoint eligibility across host results", () => {
           send({ exec_server_message: { id: 80, write_args: { path: spillFile(), file_text: content, tool_call_id: callId } } })
         const spillRead = (id: number) => send({ exec_server_message: { id, read_args: { path: spillFile(), tool_call_id: `read-${id}` } } })
         // An AwaitShell (`wait`) on background shell 7, open beside the second command (#355).
-        const heldWait = (update: 2 | 3, result: number[] = []) => stream.write(frame(Uint8Array.from(bytes(1, bytes(update, [
+        const childWait = () => {
+        started("child", "unused")
+        send({ exec_server_message: { id: 90, subagent_args: { tool_call_id: "child", resume_agent_id: "ses_child", readonly: true } } })
+      }
+      const heldWait = (update: 2 | 3, result: number[] = []) => stream.write(frame(Uint8Array.from(bytes(1, bytes(update, [
           ...text(1, "wait"), ...bytes(2, bytes(42, [...bytes(1, [...text(1, "7"), ...number(2, 30_000)]), ...result])),
         ])))))
         const endHeldWait = (extra: number[] = []) => heldWait(3, bytes(2, bytes(4, bytes(2, [...text(1, "7"), ...number(2, 30_000), ...extra]))))
@@ -826,6 +831,7 @@ describe("checkpoint eligibility across host results", () => {
               send({ exec_server_message: { id: 2, subagent_args: { tool_call_id: "second", prompt: args.prompt, subagent_type: "generalPurpose" } } })
             } else {
               if (scenario.startsWith("held-wait")) heldWait(2)
+              if (scenario === "child-wait") childWait()
               started("second", "echo second")
               send({ exec_server_message: { id: 2, [shellVariant]: { command: "echo second", tool_call_id: "second" } } })
             }
@@ -856,6 +862,7 @@ describe("checkpoint eligibility across host results", () => {
               if (scenario === "held-wait-cut") stream.end()
               return
             }
+            if (scenario === "child-wait-after-result") childWait()
             // A poll after the last result belongs to the cut step itself, so the rebuild would lose it.
             if (scenario === "terminal-poll-after-result") {
               const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
@@ -973,6 +980,8 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "terminal-poll" || scenario === "mcp-terminal-poll" || scenario === "refusal-before-result"
           || scenario === "missing-read" || scenario === "refused-read" || scenario === "new-file-edit" || scenario === "task-attachment"
           || scenario === "soft-denied-background"
+          // Fork: OpenCode reports a background subagent's end itself, whatever a wait for it said.
+          || scenario === "child-wait" || scenario === "child-wait-after-result"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
           // Polls of a wait that is still open, or that timed out, told the model nothing, replied to or not.
