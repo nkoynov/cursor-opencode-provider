@@ -1212,6 +1212,9 @@ export class SessionManager {
     session.carriedToolStep = undefined
     session.stepOrder = undefined
     session.cursorWaits?.clear()
+    for (const abort of session.childWaits?.values() ?? []) abort()
+    session.childWaits?.clear()
+    session.childWaitsEndedAt = undefined
     this.recordRunProgress(session, "run-request")
     this.subscribeTerminal(session)
     try { old.destroy() } catch { /* already closed */ }

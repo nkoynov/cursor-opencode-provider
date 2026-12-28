@@ -148,6 +148,22 @@ describe("heartbeat-only silence cap", () => {
     expect(elapsed).toBeLessThan(100 + CAP_MS * 2)
   })
 
+  it("lets a wait for a background subagent run, then caps the heartbeats after it", async () => {
+    const session = fakeSession("hb-child", [{ frame: text("Waiting.") }, ...heartbeats(5_000)])
+    let ended = 0
+    session.childWaits = new Map([[57, () => {}]])
+    setTimeout(() => {
+      session.childWaits!.clear()
+      session.childWaitsEndedAt = ended = Date.now()
+      session.resumeAfterChildWait?.()
+    }, CAP_MS * 2)
+    const error = await failure(pump(session, controller(), ids))
+    expect(error).toMatchObject({ code: "CURSOR_HEARTBEAT_ONLY_TIMEOUT" })
+    expect(ended).toBeGreaterThan(0)
+    expect(Date.now() - ended).toBeGreaterThanOrEqual(CAP_MS - 5)
+    expect(Date.now() - ended).toBeLessThan(CAP_MS * 2)
+  })
+
   it("leaves a pending host call to the hard cap, and times the silence from its delivered result", async () => {
     const session = fakeSession("hb-pending", heartbeats(5_000))
     sessionManager.registerPending(1, session, "shell_result", "bash")

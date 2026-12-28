@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { awaitChildTask, childWaitRequest, type ChildTasks, type ChildTaskState, type ChildWait } from "../src/child-task.js"
+import { awaitChildTask, childWaitRefusal, childWaitRequest, type ChildTasks, type ChildTaskState, type ChildWait } from "../src/child-task.js"
 import { refreshMentionedTranscripts, saveChildTranscript } from "../src/child-transcript.js"
 import { openChildTranscript, removeSessionTranscripts } from "../src/runtime-files.js"
 import { writeStreamMessage } from "../src/stream-write.js"
@@ -706,6 +706,18 @@ describe("a background wait on the Run stream", () => {
     expect(replies(writes)).toEqual([{ success: { agent_id: CHILD, final_message: "ready", tool_call_count: 1 } }])
     expect(parts.some(part => part.type === "tool-call")).toBe(false)
     expect(parts.some(part => part.type === "finish" && part.finishReason.unified === "stop")).toBe(true)
+  })
+
+  it("ends with its Run's stream, so a follow-up Run can wait under the same id", async () => {
+    const { session } = liveRun("replaced")
+    sessionManager.registerSession(session)
+    session.childTasks = tasks(async () => ({ state: "running" }))
+    const old = awaitChildTask(session, 57, { agentId: CHILD }, () => true)
+    expect(session.childWaits?.size).toBe(1)
+    sessionManager.replaceStream(session, liveRun("follow-up").session.stream)
+    expect(session.childWaits?.size).toBe(0)
+    expect(childWaitRefusal(session, 57, { agentId: CHILD })).toBeUndefined()
+    await settles(old)
   })
 
   it("reports the child as still running when Cursor ends the wait", async () => {
