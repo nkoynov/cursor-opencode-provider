@@ -243,13 +243,17 @@ const CURSOR_RATE_LIMIT_ERRORS = new Set([7, 8, 22, 34, 50, 51])
 const CURSOR_ERROR_RESOURCE_EXHAUSTED = 41
 const CURSOR_ERROR_PROVIDER_ERROR = 57
 
-export type CursorFailureKind = "auth" | "usage-limit" | "rate-limit" | "capacity" | "provider" | "content-refusal"
+// Fork: only the title names this refusal; it comes as ERROR_RATE_LIMITED_CHANGEABLE, which also carries spend limits.
+const FREE_ACCOUNT_TITLE = /\bunavailable on Free\b/i
+
+export type CursorFailureKind = "auth" | "free-account" | "usage-limit" | "rate-limit" | "capacity" | "provider" | "content-refusal"
 
 // Fork: where `statusForConnectCode` misreads a kind. OpenCode 2 reads 401/403 as provider.auth,
 // a limit sent with another code would read as that code, and a capacity refusal without details is no
 // limit of the user's.
 const FORK_STATUS_BY_KIND: Partial<Record<CursorFailureKind, number>> = {
   auth: 401,
+  "free-account": NON_RETRYABLE_SERVER_STATUS,
   "usage-limit": 429,
   "rate-limit": 429,
   capacity: NON_RETRYABLE_SERVER_STATUS,
@@ -284,6 +288,7 @@ export function cursorFailureKind(error: CursorProviderError): CursorFailureKind
   const details = cursorDetailsOf(error)
   if (details && (details.error !== 0 || details.title || details.detail)) {
     if (CURSOR_AUTH_ERRORS.has(details.error)) return "auth"
+    if (FREE_ACCOUNT_TITLE.test(details.title ?? "")) return "free-account"
     if (CURSOR_USAGE_LIMIT_ERRORS.has(details.error)) return "usage-limit"
     if (CURSOR_RATE_LIMIT_ERRORS.has(details.error)) return "rate-limit"
     if (details.error === CURSOR_ERROR_PROVIDER_ERROR) return "provider"
@@ -323,6 +328,11 @@ function hostTerminalMessage(error: CursorProviderError, kind: CursorFailureKind
   if (kind === "content-refusal") return contentRefusalOf(error)!.message
   if (kind === "auth" && !(error instanceof CursorAuthError)) {
     return `Cursor authentication failed; check the Cursor API key or sign in again. ${error.message}`
+  }
+  if (kind === "free-account") {
+    return `Cursor treats this account as Free and refuses ${modelId ?? "this model"}, a paid model. ` +
+      "Check the account's seat on the Cursor team, or its plan; waiting or a restart does not help." +
+      (details?.detail ? ` Cursor says: ${details.detail}` : "")
   }
   const explanation = [details?.title, details?.detail].filter(Boolean).join(" ")
   if (kind === "usage-limit") return `Cursor usage limit on your account: ${explanation || error.message}`

@@ -57,6 +57,28 @@ const HIGH_LOAD_FRAME = JSON.stringify({
   },
 })
 
+// Cursor's refusals of 2026-12-27, when it counted a team account as Free and before that as logged out (provider debug log).
+const FREE_ACCOUNT_FRAME = JSON.stringify({
+  error: {
+    code: "resource_exhausted",
+    message: "Error",
+    details: [{
+      type: "aiserver.v1.ErrorDetails",
+      value: "CDMS9wEKGU1vZGVsIHVuYXZhaWxhYmxlIG9uIEZyZWUSaEZyZWUgaW5jbHVkZXMgR3JvayA0LjcsIEdyb2sgNC42LCBhbmQgQXV0byB3aXRoIGZpeGVkIHNldHRpbmdzLiBTd2l0Y2ggdG8gYW4gaW5jbHVkZWQgbW9kZWwgdG8gY29udGludWUuIAAoADoQCghoaWRlSWNvbhIEdHJ1ZToXCg9oaWRlS2V5YmluZGluZ3MSBHRydWVCGQoOVXBncmFkZSB0byBQcm8SBwoDcHJvGABCGwoOU3dpdGNoIHRvIEF1dG8aCQoHZGVmYXVsdFIJCgd1cGdyYWRlGAE",
+    }],
+  },
+})
+const LOGGED_OUT_FRAME = JSON.stringify({
+  error: {
+    code: "unauthenticated",
+    message: "Error",
+    details: [{
+      type: "aiserver.v1.ErrorDetails",
+      value: "CAISVQoUQXV0aGVudGljYXRpb24gZXJyb3ISMklmIHlvdSBhcmUgbG9nZ2VkIGluLCB0cnkgbG9nZ2luZyBvdXQgYW5kIGJhY2sgaW4uIABSBwoFbG9naW4YAQ",
+    }],
+  },
+})
+
 // Cursor's content refusal of a Gemini subagent's Run on 2026-12-04 (provider debug log; no credentials in it).
 const CONTENT_REFUSAL_FRAME = JSON.stringify({
   error: {
@@ -251,6 +273,30 @@ describe("host labels for Cursor's ErrorDetails", () => {
       expect(host.message).toBe("Cursor is throttling requests on your account: Slow down")
       expect(t3Title(openCodeErrorType(host))).toBe("Usage limit reached")
     }
+  })
+
+  it("says that Cursor counts the account as Free, not that it throttles it", async () => {
+    const { failure, runs } = await pumpRefused(FREE_ACCOUNT_FRAME)
+    expect(runs).toBe(1)
+    expect(failure).toMatchObject({ code: "resource_exhausted", cursorError: 51, retryable: false })
+    const host = forHost(failure)
+    expect(host.statusCode).toBe(400)
+    expect(host.message).toBe(
+      "Cursor treats this account as Free and refuses claude-opus-5-5-1m, a paid model. Check the account's seat on " +
+        "the Cursor team, or its plan; waiting or a restart does not help. Cursor says: Free includes Grok 4.7, " +
+        "Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.",
+    )
+    expect(openCodeErrorType(host)).toBe("provider.invalid-request")
+    expect(t3Title(openCodeErrorType(host))).toBe("Provider error")
+  })
+
+  it("says that Cursor rejected the login", async () => {
+    const { failure, runs, renewals } = await pumpRefusedWithRenewal(LOGGED_OUT_FRAME)
+    expect({ runs, renewals }).toEqual({ runs: 1, renewals: 0 })
+    const host = forHost(failure)
+    expect(host.statusCode).toBe(401)
+    expect(host.message).toStartWith("Cursor authentication failed; check the Cursor API key or sign in again.")
+    expect(openCodeErrorType(host)).toBe("provider.auth")
   })
 
   it("does not spend capacity retries on an API-key rate limit Cursor CLI would retry", () => {

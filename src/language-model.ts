@@ -385,6 +385,7 @@ import {
   CursorRetryExhaustedError,
   CursorServerError,
   CursorTransportError,
+  cursorFailureKind,
   isHostLimitRefusal,
   failedAfterCursorAnswered,
   hostErrorResponseBody,
@@ -1246,11 +1247,12 @@ function isFinalVerdict(failure: CursorProviderError): boolean {
     || (failure.origin === "server" && !failure.transient && failure.retryable !== true)
 }
 
-/** Fork: a limit can be lifted while the host still runs the lost Run's calls, so an older verdict is asked again. */
+/** Fork: a limit can be lifted, or a plan restored, while the host still runs the lost Run's calls, so an older verdict is asked again. */
 const LOST_RUN_LIMIT_VERDICT_STALE_MS = 60_000
 
 function staleLimitVerdict(run: LostRun, failure: CursorProviderError, now: number): boolean {
-  return isHostLimitRefusal(failure) && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
+  return (isHostLimitRefusal(failure) || cursorFailureKind(failure) === "free-account")
+    && now - run.verdictAt >= LOST_RUN_LIMIT_VERDICT_STALE_MS
 }
 
 /** Fork: the Run that rebuilds a lost Run stands for its calls; only that Run's own limit refusal takes the verdict's place. */
@@ -3663,7 +3665,7 @@ export async function sendRunRequest(
     await writeWithBackpressure(stream, request, operation)
     return stream
   } catch (error) {
-    if (!stream.compressionRejected?.()) throw runUploadFailure(error, operation, await endStreamVerdict(stream))
+    if (!stream.compressionRejected?.()) throw runUploadFailure(error, operation, await endStreamVerdict(stream.frames()[Symbol.asyncIterator]()))
   }
   try { stream.destroy() } catch { /* already closed */ }
   trace(`Run compression: ${operation} refused while uploading — sending it once more uncompressed`)
@@ -3674,7 +3676,7 @@ export async function sendRunRequest(
     await writeWithBackpressure(next, request, operation)
     return next
   } catch (error) {
-    const verdict = await endStreamVerdict(next)
+    const verdict = await endStreamVerdict(next.frames()[Symbol.asyncIterator]())
     try { next.destroy() } catch { /* already closed */ }
     throw failedAfterCursorAnswered(runUploadFailure(error, operation, verdict), `Cursor ${operation} failed`)
   }
@@ -3682,9 +3684,8 @@ export async function sendRunRequest(
 
 const END_STREAM_VERDICT_WAIT_MS = 250
 
-/** The Connect error Cursor sent in the body of a stream whose upload failed, if any. Reads only what already arrived. */
-async function endStreamVerdict(stream: BidiStream): Promise<CursorProviderError | undefined> {
-  const frames = stream.frames()[Symbol.asyncIterator]()
+/** The Connect error Cursor sent in the body of a stream a write failed on, if any. Reads only what already arrived. */
+async function endStreamVerdict(frames: Pick<AsyncIterator<Frame>, "next">): Promise<CursorProviderError | undefined> {
   const deadline = Date.now() + END_STREAM_VERDICT_WAIT_MS
   try {
     for (;;) {
@@ -10992,8 +10993,13 @@ export async function pump(
           trace(`pump: reply failed while host calls run (${e.message}); reading the Run's end`)
           continue
         }
+        // Cursor's refusal can lie unread when the reply meets the stream it closed.
+        const refusal = e.origin === "transport" && replaySafety.untouched && !session.hostInterrupted
+          ? await endStreamVerdict({ next: () => readSessionFrame(session) })
+          : undefined
+        if (refusal) trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${refusal.message}`)
         // A failed reply must not hide what this attempt already showed or did.
-        const failure = finalizeFailure(e)
+        const failure = finalizeFailure(refusal ?? e)
         settleOpenEarlyRows()
         closeOpenSpans()
         throw failure

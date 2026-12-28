@@ -49,6 +49,9 @@ const CONTENT_REFUSAL = "CCYSYwoVVW5hdXRob3JpemVkIHJlcXVlc3QuEj9UaGUgcHJvdmlkZXI
 const TEAM_LIMIT = "CDMS9wEKJVlvdXIgdGVhbSBoYXMgcmVhY2hlZCBpdHMgdXNhZ2UgbGltaXQSSUNsaWNrIENvbnRpbnVlIHRvIGluY3JlYXNlIHlvdXIgdGVhbSdzIG9uLWRlbWFuZCBsaW1pdCBieSAkODAwIHBlciBtb250aC4gACgAOhEKDWZhbGxiYWNrTW9kZWwSADoVCg1zcGVuZExpbWl0SGl0EgR0cnVlOg8KC2NoYXRNZXNzYWdlEgBCOQoIQ29udGludWU6LQoRdGVhbUxpbWl0SW5jcmVhc2USGAoRdGVhbUxpbWl0SW5jcmVhc2USAzgwMFIJCgd1cGdyYWRlGAE"
 const TEAM_LIMIT_END = JSON.stringify({ error: { code: "resource_exhausted", message: "Error",
   details: [{ type: "aiserver.v1.ErrorDetails", value: TEAM_LIMIT }] } })
+// ErrorDetails{error:ERROR_RATE_LIMITED_CHANGEABLE, details{title:"Model unavailable on Free", …}}, as Cursor sent it on 2026-12-27.
+const FREE_ACCOUNT_ERROR = { code: "resource_exhausted", message: "Error", details: [{ type: "aiserver.v1.ErrorDetails",
+  value: "CDMS9wEKGU1vZGVsIHVuYXZhaWxhYmxlIG9uIEZyZWUSaEZyZWUgaW5jbHVkZXMgR3JvayA0LjcsIEdyb2sgNC42LCBhbmQgQXV0byB3aXRoIGZpeGVkIHNldHRpbmdzLiBTd2l0Y2ggdG8gYW4gaW5jbHVkZWQgbW9kZWwgdG8gY29udGludWUuIAAoADoQCghoaWRlSWNvbhIEdHJ1ZToXCg9oaWRlS2V5YmluZGluZ3MSBHRydWVCGQoOVXBncmFkZSB0byBQcm8SBwoDcHJvGABCGwoOU3dpdGNoIHRvIEF1dG8aCQoHZGVmYXVsdFIJCgd1cGdyYWRlGAE" }] }
 const TEAM_LIMIT_RAISED_END = TEAM_LIMIT_END.replace(TEAM_LIMIT, Buffer.from(
   Buffer.from(TEAM_LIMIT, "base64").toString("latin1").replace("$800", "$900"), "latin1").toString("base64"))
 /** ErrorDetails{error, details{title, detail, is_retryable:false}} for a limit Cursor names by enum only. */
@@ -2028,7 +2031,7 @@ describe("host calls still running when the Run dies", () => {
    */
   const setup = (step: "held" | "open" | "ordered",
     cut: "reset" | "clean-close" | "clean-end" | "trailers-end" | "null-error" | "reply-write" | "final" | "invalid-argument"
-      | "kv-final" | "limit" | "openai-limit" | "vision-limit" | "none", key: string,
+      | "kv-final" | "limit" | "free" | "openai-limit" | "vision-limit" | "none", key: string,
     before?: "unknown-frame" | "cursor-run-call" | "catalog-lookup" | "catalog-started" | "provider-exec" | "terminal-poll"
       | "refusal" | "missing-read" | "soft-denied" | "handshake-without-write",
     queued?: "next-step" | "cursor-run-call" | "appended-user" | "unknown-frame" | "exec-abort" | "host-exec-abort" | "checkpoint"
@@ -2168,6 +2171,7 @@ describe("host calls still running when the Run dies", () => {
         else if (cut === "final") stream.end(frame(Buffer.from('{"error":{"code":"permission_denied"}}'), 2))
         else if (cut === "invalid-argument") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
         else if (cut === "limit") stream.end(frame(Buffer.from(TEAM_LIMIT_END), 2))
+        else if (cut === "free") stream.end(frame(Buffer.from(JSON.stringify({ error: FREE_ACCOUNT_ERROR })), 2))
         // ERROR_OPENAI_RATE_LIMIT_EXCEEDED and ERROR_GPT_4_VISION_PREVIEW_RATE_LIMIT
         else if (cut === "openai-limit") stream.end(frame(Buffer.from(namedLimitEnd(14, "OpenAI rate limit")), 2))
         else if (cut === "vision-limit") stream.end(frame(Buffer.from(namedLimitEnd(28, "GPT-4 Vision rate limit")), 2))
@@ -2365,7 +2369,7 @@ describe("host calls still running when the Run dies", () => {
     ["limit", undefined, 120_000, "rebuild"], ["final", undefined, 120_000, "verdict"],
     ["limit", "appended-user", 120_000, "continue"],
     ["openai-limit", undefined, 0, "verdict"], ["openai-limit", undefined, 120_000, "rebuild"],
-    ["vision-limit", undefined, 120_000, "rebuild"],
+    ["vision-limit", undefined, 120_000, "rebuild"], ["free", undefined, 0, "verdict"], ["free", undefined, 120_000, "rebuild"],
   ] as const) {
     it(`${outcome === "rebuild" ? "asks Cursor again past" : "keeps"} a lost Run's ${cut} verdict ${age / 1_000} s later${queued ? `, queued ${queued}` : ""}`, async () => {
       const { requests, prompt, read, cleanup, waitForCut } = setup("held", cut, `ses_held_tool_verdict_${cut}_${age}_${queued}`, undefined, queued)
@@ -3538,6 +3542,79 @@ describe("Run errors as the host sees them", () => {
       expect(sessionManager.findOpenByOpenCodeSessionId(key)).toBeUndefined()
     })
   })
+
+  /** One Run whose KV request is followed at once by `end`; the reply meets the stream only after Cursor closed it. */
+  const replyAfterClose = async (key: string, end: Record<string, unknown> | undefined, shown?: string) => {
+    let opened = 0
+    let runError: unknown
+    await withTempHostCache(async (root) => {
+      scripted = (run, message) => {
+        if (!message.run_request) return
+        opened++
+        const send = (value: Record<string, unknown>) => run.write(frame(encodeMessage("AgentServerMessage", value)))
+        if (opened > 1) {
+          send({ interaction_update: { text_delta: { text: "Answered" } } })
+          send({ interaction_update: { turn_ended: {} } })
+          run.end()
+          return
+        }
+        if (shown) send({ interaction_update: { text_delta: { text: shown } } })
+        send({ kv_server_message: { id: 1, set_blob_args: { blob_id: Uint8Array.of(1, 2, 3), blob_data: Uint8Array.of(4) } } })
+        run.end(end ? frame(Buffer.from(JSON.stringify(end)), 2) : undefined)
+      }
+      cacheHttp2SessionForTests(ORIGIN, client)
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root,
+        workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 1 } }).languageModel("composer-2.5")
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+        tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: { filePath: { type: "string" } } } }],
+        headers: { "x-opencode-session-id": key },
+      })
+      const transport = sessionManager.findOpenByOpenCodeSessionId(key)!.stream
+      const write = transport.write.bind(transport)
+      transport.write = async (bytes) => {
+        while (!transport.isClosed()) await Bun.sleep(1)
+        return await write(bytes) !== false
+      }
+      try {
+        for (const reader = hostReader(stream); !(await reader.read()).done;) { /* drain */ }
+      } catch (error) {
+        runError = error
+      } finally {
+        await settleRunSavesForTests()
+      }
+    })
+    return { error: runError as APICallError | undefined, opened }
+  }
+
+  it.each([
+    ["an account on Free", FREE_ACCOUNT_ERROR, 400, "Cursor treats this account as Free"],
+    ["a team spend limit", JSON.parse(TEAM_LIMIT_END).error, 429, "Your team has reached its usage limit"],
+    ["a policy block", { code: "invalid_argument", message: "Error",
+      details: [{ type: "aiserver.v1.ErrorDetails", value: POLICY_BLOCK }] }, 400, "Request blocked by Anthropic"],
+  ])("shows Cursor's refusal of %s that arrived before a reply met the closed stream", async (label, refusal, statusCode, text) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_after_refusal_${label}`, { error: refusal })
+    expect(APICallError.isInstance(error)).toBe(true)
+    expect(error).toMatchObject({ statusCode, isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+    expect(error!.message).toContain(text)
+    expect(error!.message).not.toContain("no longer writable")
+    expect(opened).toBe(1)
+  }, 30_000)
+
+  it("retries a refusal Cursor calls temporary, though a reply met the closed stream", async () => {
+    const { error, opened } = await replyAfterClose("ses_reply_after_temporary", { error: { code: "unavailable" } })
+    expect(error).toBeUndefined()
+    expect(opened).toBe(2)
+  }, 30_000)
+
+  it.each([
+    ["the stream ended without a verdict", undefined, undefined],
+    ["the Run had already answered", { error: FREE_ACCOUNT_ERROR }, "Looking into it."],
+  ])("keeps the write error when %s", async (label, end, shown) => {
+    const { error, opened } = await replyAfterClose(`ses_reply_after_cut_${label}`, end, shown)
+    expect(error!.message).toContain("no longer writable")
+    expect(opened).toBe(1)
+  }, 30_000)
 
   it("keeps an error without a Cursor verdict as the provider error", async () => {
     trailer = { error: { code: "invalid_argument" } }
