@@ -31,7 +31,7 @@ import { resolveAgentUrl } from "./agent-url.js"
 import { unaryWorstCaseMs } from "./transport/connect.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { notifyHostInterrupt } from "./host-interrupt.js"
-import { forgetHostMessages, forgetStoppedInboxMessage, noteHostMessage, noteHostRevert } from "./stopped-request.js"
+import { forgetHostMessages, noteHostMessage, noteHostRevert } from "./stopped-request.js"
 import {
   announceHostSteer,
   forgetEarlySteerOfInbox,
@@ -1233,10 +1233,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
       if (id) sessionActivity.recordActivity(id)
       if (typeof payload?.inboxID !== "string") break
       takeQueuedSteer(payload.inboxID)
-      if (event.type === "session.inbox.cancelled" && typeof id === "string") {
-        forgetEarlySteerOfInbox(id, payload.inboxID)
-        forgetStoppedInboxMessage(id, payload.inboxID)
-      }
+      if (event.type === "session.inbox.cancelled" && typeof id === "string") forgetEarlySteerOfInbox(id, payload.inboxID)
       break
     }
     case "session.execution.succeeded":

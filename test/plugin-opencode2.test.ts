@@ -4392,7 +4392,7 @@ describe("opencode2 running tool tracking", () => {
     }
   })
 
-  test("an undo forgets the stopped requests from the message it names on, a withdrawal the one withdrawn", async () => {
+  test("an undo forgets the stopped requests from the message it names on", async () => {
     const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the essay" }] }]
     const next = [...prompt, { role: "user" as const, content: [{ type: "text" as const, text: "Also delete temp files" }] }]
     const start = { liveStart: 2, checkpoint: Uint8Array.of(1) }
@@ -4405,19 +4405,16 @@ describe("opencode2 running tool tracking", () => {
     }
     const stopped = () => missingStoppedRequests("ses_undo", next, start).map(({ message }) => next.indexOf(message as typeof next[number]))
     const stopAt = (at: number) => {
-      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at, checkpoint: start.checkpoint, continues: false })
+      noteOpenRequest("ses_undo", next, next, { carried: undefined, at, checkpoint: start.checkpoint, continues: false })
       noteStoppedRequest("ses_undo", at + 1)
     }
     try {
       await publish(taken("msg_essay", "Write the essay", 10), taken("msg_steer", "Also delete temp files", 20))
-      recordEarlySteer({ sessionID: "ses_undo", inboxID: "msg_steer", injectionId: "steer", run: "run", text: "Also delete temp files", delivered: true, checkpointed: false, answered: false })
       stopAt(30)
       expect(stopped()).toEqual([0, 1])
       // Older than both messages: a second copy of the plugin can be late.
       await publish(event("session.revert.committed", 5, { to: "msg_essay" }))
       expect(stopped()).toEqual([0, 1])
-      await publish(event("session.inbox.cancelled", 40, { inboxID: "msg_steer" }))
-      expect(stopped()).toEqual([0])
       await publish(event("session.revert.committed", 50, { to: "msg_steer" }))
       expect(stopped()).toEqual([0])
       await publish(event("session.revert.committed", 60, { to: "msg_essay" }))
@@ -4427,7 +4424,6 @@ describe("opencode2 running tool tracking", () => {
       expect(stopped()).toEqual([])
     } finally {
       resetStoppedRequestsForTests()
-      resetHostSteersForTests()
       sessionActivity.clear()
     }
   })
