@@ -2245,7 +2245,7 @@ async function compactHostHistory(
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
     unsent = unsentRequest(sessionKey, callOptions, input.history, {
-      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !historyReplaced,
+      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !held.hostInterrupted && !historyReplaced,
       omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
     })
     // The next turn rebuilds from host history over a steer Cursor never answered
