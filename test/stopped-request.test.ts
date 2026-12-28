@@ -10,6 +10,7 @@ import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { createCursor } from "../src/index.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { peekLostRequest, serializeLostRequest } from "../src/lost-request.js"
+import { processShared } from "../src/process-shared.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
@@ -278,6 +279,19 @@ describe("a request the user stopped", () => {
     await turn([...HELLO, user("Write the essay"), user("What is two plus two?")])
     expect(live().block).toContain("<message>\nWrite the essay\n</message>")
     expect(live().rest).toStartWith("What is two plus two?")
+  })
+
+  it("leaves it to the copy of this package that holds the Run", async () => {
+    // Each copy hears of the Stop; only the one with the Run knows what Cursor saved.
+    await turn([user("Hello")])
+    runs[1] = "fail"
+    await turn([...HELLO, user("Write the essay")]).catch(() => undefined)
+    const openRuns = processShared("open-runs-by-session.v1", () => new Map<string, Set<string>>())
+    openRuns.set(SESSION, new Set(["run-of-another-copy"]))
+    await interrupt()
+    openRuns.delete(SESSION)
+    await turn([...HELLO, user("Write the essay"), user("What is two plus two?")])
+    expect(live().block).toBe("")
   })
 
   it("brings its image along, names another file as missing and leaves out a plugin's reminder", async () => {

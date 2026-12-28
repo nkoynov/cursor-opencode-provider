@@ -5941,8 +5941,8 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   if (!compactingSessions.has(openCodeSessionId)) {
     const conversationId = peekConversationId(openCodeSessionId)
     const checkpoint = getCheckpoint(conversationId)
-    // Stopped while the host waited to send a failed turn again: no Run reports it.
-    if (open.length === 0 && conversationId) {
+    // Stopped while the host waited to send a failed turn again: no Run reports it, in this copy or another.
+    if (open.length === 0 && conversationId && !sessionManager.hasOpenRunElsewhere(openCodeSessionId)) {
       noteStoppedRequest(openCodeSessionId, {
         conversationId, checkpoint, held: !!checkpoint?.length && !hasLostRequest(openCodeSessionId), before: at,
       })
