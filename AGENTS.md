@@ -568,8 +568,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   compaction's import included. It is known by its text and the message before it, so
   the same text sent again stays live, also after a compaction. An undo
   (`session.revert.committed`) forgets the requests from the message it names on. A
-  steer is one too once OpenCode has promoted it; one it lists only after the Stop
-  goes out with the next message.
+  steer is one too once OpenCode has promoted it, unless Cursor ended the turn: then
+  it counts as answered. One OpenCode lists only after the Stop goes out with the next
+  message.
   Memory only, and never part of the remembered request: an older build would send
   what a snapshot holds as a live request.
 - Host notes and detached media beside tool results continue that Run. Inject

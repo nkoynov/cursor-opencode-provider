@@ -1505,11 +1505,6 @@ function arrivedBeforeResultWrite(session: CursorSession, frame: Frame): boolean
     && arrived <= session.resumeCheckpointAfterFrame
 }
 
-/** The checkpoint the Run started from, sent again: it holds nothing of the Run. */
-function repeatsCheckpoint(session: CursorSession, bytes: Uint8Array): boolean {
-  return !!session.resumedFromCheckpoint && Buffer.from(bytes).equals(session.resumedFromCheckpoint)
-}
-
 /** A queued checkpoint predating a delivered result still describes the old step. */
 function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame: Frame): boolean {
   trace(`recovery: checkpoint hostSessionId=${session.openCodeSessionId} sessionId=${session.sessionId} ` +
@@ -1526,7 +1521,8 @@ function acceptResumeCheckpoint(session: CursorSession, bytes: Uint8Array, frame
   session.resumeCheckpointImages = session.historyImages
     ? historyImagesHeldAt(session.historyImages, frameArrival(frame))
     : undefined
-  if (!repeatsCheckpoint(session, bytes)) {
+  const resumedFrom = session.resumedFromCheckpoint
+  if (!resumedFrom || !Buffer.from(bytes).equals(resumedFrom)) {
     session.checkpointAcceptedAt = Date.now()
     session.requestCheckpointed = true
   }
@@ -6167,7 +6163,7 @@ export async function drainSessionUntilTurnEnded(
           noteStoppedCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
-          if (!repeatsCheckpoint(session, bytes)) markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
+          markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
           const rawTokenDetails = decodeConversationTokenDetails(bytes)
           if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
           const tokenDetails = rawTokenDetails?.usedTokens === 0 ? rawTokenDetails : checkpointTokenDetails(session.conversationId, bytes)
@@ -6191,7 +6187,7 @@ export async function drainSessionUntilTurnEnded(
         keepUndeliveredHostNotes(session)
         // A cancelled turn's last checkpoint may not hold the request it cancelled.
         if (!cancelled) confirmRunImagesAtTurnEnd(session)
-        settleEarlySteers(session.openCodeSessionId, session.sessionId, cancelled)
+        settleEarlySteers(session.openCodeSessionId, session.sessionId)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
         if (!cancelled) clearOpenRequest(session.openCodeSessionId)
         await saveTurnEnd()
@@ -9520,7 +9516,7 @@ export async function pump(
         if (switchGuard && accepted) switchGuard.latestCheckpoint = Uint8Array.from(bytes)
         noteRunImageCheckpoint(session, bytes, frame)
         if (accepted) session.resultsAfterCheckpoint = undefined
-        if (!repeatsCheckpoint(session, bytes)) markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
+        markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
         if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined

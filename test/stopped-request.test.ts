@@ -21,7 +21,7 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { noteHostMessage, noteHostRevert, noteOpenRequest, noteStoppedRequest, stoppedLiveMessages } from "../src/stopped-request.js"
-import { earlySteerRecords, recordEarlySteer, resetHostSteersForTests, settleEarlySteers } from "../src/host-steer.js"
+import { earlySteerRecords, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { hostReader } from "./host-reader.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
@@ -48,7 +48,7 @@ let modelId = "composer-2.5"
 let leavesSteers = false
 /** The held Run reads once more after what is injected, and is lost. */
 let readsAgain = false
-let ending: "eof" | "checkpoint" | "echo" | "ended" | "checkpoint+ended" | "echo+ended" = "eof"
+let ending: "eof" | "checkpoint" | "echo" = "eof"
 const savedProxy: Record<string, string | undefined> = {}
 
 const frame = (payload: Uint8Array, flags = 0) => {
@@ -126,9 +126,8 @@ beforeAll(async () => {
             stream.end()
           }
         } else if (message.conversation_action?.cancel_action) {
-          if (ending.startsWith("checkpoint")) send({ conversation_checkpoint_update: checkpoint(100 + id) })
-          if (ending.startsWith("echo") && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
-          if (ending.endsWith("ended")) send({ interaction_update: { turn_ended: {} } })
+          if (ending === "checkpoint") send({ conversation_checkpoint_update: checkpoint(100 + id) })
+          if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
           stream.end()
         }
       }
@@ -422,16 +421,15 @@ describe("a request the user stopped", () => {
     expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Write a poem\s+Make it short/) })
   })
 
-  it.each(["eof", "ended", "checkpoint+ended"] as const)("is known behind a steer the model had answered (%s)", async (how) => {
+  it("is known behind a steer the model had answered", async () => {
     await turn([user("Hello")])
     recordEarlySteer({ sessionID: SESSION, inboxID: "msg_port", injectionId: "port", run: "earlier-run", text: "Use port 8080", delivered: true, checkpointed: true, answered: true })
     const steer = user("Use port 8080")
-    ending = how
     await stop([...HELLO, steer, user("Write the essay")], "silent")
     expect(live().rest).not.toContain("Use port 8080")
     await turn([...HELLO, steer, user("Write the essay"), user("What is two plus two?")])
     expect(live().rest).toStartWith("What is two plus two?")
-    expect(live().block.includes("Write the essay")).toBe(how !== "checkpoint+ended")
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
   })
 
   it("is known by itself when only the message queued behind it is undone, or it comes behind a note", async () => {
@@ -591,14 +589,6 @@ describe("a request the user stopped", () => {
     expect(live().block).toContain("<message>\nWrite the essay\n</message>")
   })
 
-  it("leaves a message the host has not listed yet as answered when a stopped Run ends its turn", () => {
-    const steer = { sessionID: SESSION, run: "run", text: "Go on", delivered: true, checkpointed: false, answered: false }
-    recordEarlySteer({ ...steer, inboxID: "msg_a", injectionId: "a" })
-    recordEarlySteer({ ...steer, inboxID: "msg_b", injectionId: "b", promoted: true })
-    settleEarlySteers(SESSION, "run", true)
-    expect(earlySteerRecords(SESSION).map(({ answered }) => answered)).toEqual([true, false])
-  })
-
   it("is only the turn that began before the Stop", () => {
     const prompt = [user("Write the essay")]
     noteOpenRequest(SESSION, prompt, prompt, { carried: undefined, at: 10, checkpoint: undefined, continues: false })
@@ -616,8 +606,7 @@ describe("a request the user stopped", () => {
     expect(live().rest).not.toContain("Refactor everything")
   })
 
-  it.each(["eof", "ended", "echo+ended"] as const)("covers a message the stopped Run took while it worked (%s)", async (how) => {
-    ending = how
+  it("covers a message the stopped Run took while it worked", async () => {
     fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
     await turn([user("Hello")])
     runs[1] = "held"

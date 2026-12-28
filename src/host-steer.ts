@@ -126,12 +126,10 @@ export function markEarlySteersCheckpointed(sessionID: string | undefined, run: 
  * forgotten, so OpenCode's copy runs as an ordinary message. A promoted one has no copy left to come:
  * one Cursor never took is returned for a follow-up Run and stays, as sent, until a checkpoint holds it.
  * Answered receipts survive retries and are retired when a later Run finishes.
- * `cancelled`: the end of a stopped Run answers nothing, so a promoted steer counts as taken only when a checkpoint holds it.
  */
 export function settleEarlySteers(
   sessionID: string | undefined,
   run: string,
-  cancelled = false,
 ): { answered: number; undelivered: EarlySteer[]; leftToHost: number } {
   const records = sessionID ? state.injected.get(sessionID) : undefined
   if (!records) return { answered: 0, undelivered: [], leftToHost: 0 }
@@ -139,8 +137,7 @@ export function settleEarlySteers(
   let leftToHost = 0
   const undelivered: EarlySteer[] = []
   const kept = records.filter((record) => {
-    if (record.run !== run) return cancelled || !record.answered
-    if (cancelled && record.promoted && record.delivered && !record.checkpointed) return true
+    if (record.run !== run) return !record.answered
     if (record.promoted) {
       if (record.delivered) {
         if (!record.answered) { record.answered = true; answered++ }
