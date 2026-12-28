@@ -262,6 +262,17 @@ import {
   resetLostRequestsForTests,
 } from "./lost-request.js"
 import {
+  clearOpenRequest,
+  markStoppedMessages,
+  noteOpenRequest,
+  noteStoppedCheckpoint,
+  noteStoppedRequest,
+  resetStoppedRequestsForTests,
+  stoppedLiveMessages,
+  stoppedRequestNote,
+  takeStoppedRequests,
+} from "./stopped-request.js"
+import {
   currentCursorTokenBreakdown,
   cursorContextUsageMetadata,
   decodeConversationTokenDetails,
@@ -2547,11 +2558,12 @@ function unsentRequest(
   }
   const tail = liveUserTurn(history)
   if (!tail) return undefined
+  const stopped = stoppedLiveMessages(sessionKey, history, tail.start)
   const hostTurn = steerHostTurn(history, trailingUserTexts(history)?.start ?? tail.start)
   const steers: EarlySteer[] = []
   for (let index = tail.start; index < history.length; index++) {
     const message = history[index]!
-    if (message.role !== "user" || hostTailNote(message) || isHostSummary(message)) continue
+    if (message.role !== "user" || hostTailNote(message) || isHostSummary(message) || stopped.has(message)) continue
     if (opts.checkpointed && beganWithRequest(sessionKey, history, index + 1)) {
       // Cursor's checkpoint holds this one and those before it.
       texts = []
@@ -4219,8 +4231,10 @@ async function startSession(
   const cursorModelId = resolveCursorWireModelId(providerOptions, modelId)
   const mediaAccess = nativeAccess(options.nativeMedia, cursorModelId)
   const limits = attachmentLimits()
+  const liveStart = userTurnStart(prompt)
+  const stoppedMessages = stoppedLiveMessages(isCompaction ? undefined : sessionKey, prompt, liveStart)
   const selection = options.nativeMedia && !isCompaction && startOptions?.recovery?.kind !== "resume"
-    ? nativeSelection(prompt, mediaAccess, limits, options.nativeMedia.videoFps)
+    ? nativeSelection(prompt.filter((message) => !stoppedMessages.has(message)), mediaAccess, limits, options.nativeMedia.videoFps)
     : undefined
   const resumedVideo = startOptions?.recovery?.kind === "resume" ? startOptions.recovery.videoTurn : undefined
   const nativeVideoTurn = !!selection?.videos.length || !!resumedVideo
@@ -4456,10 +4470,11 @@ async function startSession(
   const backgroundNotes = computesLiveTurn && sessionKey ? filterLiveTurnBackgroundNotes(sessionKey, prompt) : undefined
   const isSettledNote = (text: string) => !!backgroundNotes?.settled.has(text.trim())
   const liveTurn = computesLiveTurn
-    ? liveUserTurn(prompt, { omit: (text) => isSettledNote(text) || omitSummary(text) })
+    ? liveUserTurn(prompt, { omit: (text) => isSettledNote(text) || omitSummary(text), skip: stoppedMessages })
     : undefined
   // Only the summary copy and host notes: the turn goes on, the notes ride along.
-  const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) => message.role === "user" && !hostTailNote(message)) : []
+  const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) =>
+    message.role === "user" && !hostTailNote(message) && !stoppedMessages.has(message)) : []
   const messageText = (message: (typeof prompt)[number]) => extractUserText(message as unknown as Record<string, unknown>)
   const continuesSummary = liveTurn !== undefined && summaryCopy !== undefined
     && !turnMessages.some((message) => {
@@ -4502,6 +4517,7 @@ async function startSession(
     )
   }
   let carriedRequest: string | undefined
+  let carriedEarlier: string | undefined
   // A wake with only host notes sends the waiting request too; a rebuild whose prompt ends in tool results seeds it.
   const waiting = sessionKey && !fallbackReply?.override ? peekLostRequest(sessionKey) : undefined
   const sendsWaiting = !!waiting?.unsent && (useUnsentWaiting || (!!liveTurn && !recovery))
@@ -4524,6 +4540,7 @@ async function startSession(
       rebuildFromHistory,
     }) + shownReplyNote
     carriedRequest = userText
+    carriedEarlier = waiting?.text
     trace(`lost request: sent the request a compaction left waiting sessionKey=${sessionKey} conversationId=${conversationId} ` +
       `checkpoint=${conversationState?.length ?? 0}B`)
   } else if (sessionKey && liveTurn && !recovery) {
@@ -4553,6 +4570,7 @@ async function startSession(
       })
       if (userText !== liveText) {
         carriedRequest = userText
+        carriedEarlier = lost?.text
         trace(`lost request: carried into this Run sessionKey=${sessionKey} conversationId=${conversationId}`)
       }
       // A turn with no text of its own leaves the record as it was, so later prompts still find its request.
@@ -4572,6 +4590,18 @@ async function startSession(
     dropLostRequest(sessionKey)
   }
   if (lifecycle) userText = textOnlyTurnText(baseSystemPrompt, userText)
+  if (sessionKey && computesLiveTurn && !ephemeralRun && !resuming) {
+    // Only now: the request remembered above is saved, and must stay the user's own text.
+    const note = stoppedRequestNote(takeStoppedRequests(sessionKey, prompt, {
+      liveStart, conversationId, checkpoint: conversationState, tell: turnMessages.length > 0,
+    }))
+    if (note && liveTurn && !continueInterruptedTurn) {
+      userText = `${note}\n\n${userText}`
+      trace(`stopped request: told this Run of it sessionKey=${sessionKey} conversationId=${conversationId} chars=${note.length}`)
+    }
+    const asked = turnMessages.filter((message) => !isHostSummary(message))
+    if (liveTurn) noteOpenRequest(sessionKey, prompt, asked, carriedEarlier, startOptions?.requestedAt ?? Date.now())
+  }
   // Cursor's checkpoint holds the summary alone. Send what the host kept beside
   // it, only now: the request remembered above must stay the user's own text.
   const keptHistory = answeredSummary && !sessionGenerate
@@ -4603,7 +4633,7 @@ async function startSession(
   // checkpoint Turns — never folded into the frozen system baseline.
   const seeds = historyImport ? new Map<number, SeedHistoryMessage>() : undefined
   const missingTurnRequest = interruptedTurnRequest ?? historyImport?.missingTurnRequest
-  let history = extractPromptHistory(prompt, {
+  let history = extractPromptHistory(conversationState || isCompaction ? prompt : markStoppedMessages(sessionKey, prompt), {
     // Generate appends exactly one request. A file-only request has no seed
     // text to pop, so split by position before converting the earlier messages.
     liveTurnStart: sessionGenerate && prompt.at(-1)?.role === "user" ? prompt.length - 1 : liveTurnSeedStart,
@@ -5820,6 +5850,13 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
     }
   }
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
+  if (session.openCodeSessionId && !session.readOnlyConversation) {
+    noteStoppedRequest(session.openCodeSessionId, {
+      conversationId: session.conversationId,
+      checkpoint: getCheckpoint(session.conversationId),
+      held: !!session.requestCheckpointed,
+    })
+  }
   const saved = outcome === "turn-ended" || outcome === "cancelled"
   if (!saved) keepUndeliveredHostNotes(session)
   // No checkpoint holds the request, so the deferred notes it carried go with the next one, saved or not:
@@ -5900,8 +5937,19 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   forgetRetryBudget(openCodeSessionId)
   discardQueuedShellNotes(openCodeSessionId)
   hostInterrupts.set(openCodeSessionId, { at, reason })
-  if (!compactingSessions.has(openCodeSessionId)) dropLostRequest(openCodeSessionId)
-  for (const session of sessionManager.openSessionsStoppedWith(openCodeSessionId)) {
+  const open = sessionManager.openSessionsStoppedWith(openCodeSessionId)
+  if (!compactingSessions.has(openCodeSessionId)) {
+    const conversationId = peekConversationId(openCodeSessionId)
+    const checkpoint = getCheckpoint(conversationId)
+    // Stopped while the host waited to send a failed turn again: no Run reports it.
+    if (open.length === 0 && conversationId) {
+      noteStoppedRequest(openCodeSessionId, {
+        conversationId, checkpoint, held: !!checkpoint?.length && !hasLostRequest(openCodeSessionId), before: at,
+      })
+    }
+    dropLostRequest(openCodeSessionId)
+  }
+  for (const session of open) {
     if (requestedBefore(session, at)) cancelForHostInterrupt(session, reason)
   }
 })
@@ -6106,6 +6154,7 @@ export async function drainSessionUntilTurnEnded(
           recordCheckpointedHostNotes(session, bytes)
           if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
+          noteStoppedCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
@@ -6134,6 +6183,7 @@ export async function drainSessionUntilTurnEnded(
         if (!cancelled) confirmRunImagesAtTurnEnd(session)
         settleEarlySteers(session.openCodeSessionId, session.sessionId)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
+        if (!cancelled) clearOpenRequest(session.openCodeSessionId)
         await saveTurnEnd()
         // Record TurnEnded cache counters on diagnostics for the abandoned Run
         // even though no OpenCode stream consumer will see this finish.
@@ -7676,6 +7726,7 @@ function unansweredUserText(
   // The last message is this call's own request, never a steer's copy.
   const earlier = tail.texts.filter(({ index }) => index < prompt.length - 1)
   const answered = answeredSteerCopies(sessionKey, earlier, steerHostTurn(prompt, tail.start))
+  const stopped = stoppedLiveMessages(sessionKey, prompt, tail.start)
   // OpenCode 2 session/generate.ts puts an optional instruction update before
   // the question. Keep it in order without consuming the ordinary turn's notes.
   // Only the history can contain host notes. The final request is literal.
@@ -7684,6 +7735,7 @@ function unansweredUserText(
     if (message.role !== "user" || answered.has(index)) return []
     const text = extractUserText(message)
     if (index === prompt.length - 1) return [text]
+    if (stopped.has(message)) return [stoppedRequestNote([{ messages: [message] }])]
     if (omitSummary(text)) return []
     const note = hostTailNote(message)
     return note ? wrapHostNotesForCursor(note.notes ?? []) : [text]
@@ -9283,6 +9335,7 @@ export async function pump(
         reportQuietPlanOutcome()
         if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
+        clearOpenRequest(session.openCodeSessionId)
         await persistTerminalCheckpoint(session)
         trace(session.planReviewDeclined
           ? "create_plan: Run cancellation acknowledged after execution was declined"
@@ -9437,6 +9490,7 @@ export async function pump(
         recordCheckpointedHostNotes(session, bytes)
         if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
+        noteStoppedCheckpoint(session.openCodeSessionId, bytes)
         const accepted = !isPlanTurnEnding() && acceptResumeCheckpoint(session, bytes, frame)
         if (switchGuard && accepted) switchGuard.latestCheckpoint = Uint8Array.from(bytes)
         noteRunImageCheckpoint(session, bytes, frame)
@@ -9573,6 +9627,7 @@ export async function pump(
       confirmRunImagesAtTurnEnd(session)
       if (session.openCodeSessionId) finishEmittedStep(session.openCodeSessionId, session.conversationId)
       if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
+      clearOpenRequest(session.openCodeSessionId)
       startTerminalCheckpointSave(session)
       const checkpoint = session.resumeCheckpoint ?? getCheckpoint(session.conversationId)
       if (steers.undelivered.length > 0 && typeof session.reopenWithUserMessage === "function") {
@@ -12264,11 +12319,13 @@ function userTurnStart(prompt: LanguageModelV3CallOptions["prompt"]): number {
 /** All user messages since the model's last output: OpenCode 2 sends host notes as user messages, promoted along with the user's own. */
 export function liveUserTurn(
   prompt: LanguageModelV3CallOptions["prompt"],
-  opts?: { /** Leave out user text parts that match. */ omit?: (text: string) => boolean },
+  opts?: { /** Leave out user text parts that match. */ omit?: (text: string) => boolean
+    /** Leave out these messages. */ skip?: ReadonlySet<unknown> },
 ): { start: number; text: string } | undefined {
   if (prompt.at(-1)?.role !== "user") return undefined
   const start = userTurnStart(prompt)
   const texts = prompt.slice(start).flatMap((message) => {
+    if (opts?.skip?.has(message)) return []
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
     const note = hostTailNote(message)
     if (note && note.notes === undefined) return []
@@ -12857,6 +12914,7 @@ export function resetTurnStateForTests(): void {
   toolCallsOfStoppedTurns.clear()
   resetModelFallbackStopsForTests()
   resetLostRequestsForTests()
+  resetStoppedRequestsForTests()
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
   resetShellCompletionsForTests()

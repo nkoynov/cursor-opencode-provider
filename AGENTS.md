@@ -557,9 +557,17 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   Runs.
 - Fork lost request: carry it only into a Run whose prompt still holds its live
   text (first text part), so a helper Run or a reverted message does not get it.
-  A Stop drops it also with no open Run (OpenCode's retry wait). A steer Cursor
+  A Stop drops it also with no open Run (OpenCode's retry wait); what the user asked
+  then goes on as a stopped request (below). A steer Cursor
   did not take, sent as a follow-up Run, and a model-fallback reply are recorded
   too; an override reply is not carried.
+- Fork: a request the user stopped (`src/stopped-request.ts`) is never sent live
+  again, also when the host lists it unanswered in front of the next message. When
+  Cursor's checkpoint lacks it, the user's next message tells the model once, in
+  `<stopped_request>`; a wake doesn't. A history Cursor gets marks it in place. It is
+  known by its place in the host's messages, so the same text sent again stays live.
+  Memory only, and never part of the remembered request: an older build would send
+  what a snapshot holds as a live request.
 - Host notes and detached media beside tool results continue that Run. Inject
   instructions as `user_context`, keep acknowledgements and ordered fallback,
   and reserve hook context for notices about a result. Never use `system_context`.

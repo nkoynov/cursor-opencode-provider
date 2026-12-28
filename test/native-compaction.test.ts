@@ -7712,6 +7712,23 @@ describe("a message sent right after a Stop and compacted before it goes out", (
     expect(text).not.toContain(COMPACTION_CONTINUE_TEXT)
     expect(text.split("Only explain it")).toHaveLength(2)
   })
+
+  it("does not take the stopped request along as one still waiting", async () => {
+    script = (run, message) => {
+      if (runs.indexOf(run) !== 0) return answer(run, message)
+      if (message.run_request) run.send({ conversation_checkpoint_update: checkpoint(1) })
+      else if (message.conversation_action) setTimeout(() => run.end(), 50)
+    }
+    const first = read({ prompt: [user("Refactor everything")], tools }).catch(() => undefined)
+    await waitUntil(() => (sessionManager.findOpenByOpenCodeSessionId(SESSION)?.resumeCheckpoint?.length ?? 0) > 0)
+    await stopAfterEarlierCalls()
+    await compaction([user("Refactor everything"), user("Only explain it")], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+    await first
+    await read({ prompt: [user("<conversation-checkpoint>\nHistory.\n\n<summary>\nCURSOR SUMMARY\n</summary>\n</conversation-checkpoint>")], tools })
+    const text = runs.at(-1)!.request.action.user_message_action.user_message.text as string
+    expect(text).toContain("Only explain it")
+    expect(text).not.toContain("Refactor everything")
+  })
 })
 
 describe("compactionCallHistory", () => {
