@@ -8587,10 +8587,7 @@ export async function pump(
       previous = ""
       matched = 0
     }
-    if (controller && !bufferForTitle) {
-      answer.text += text
-      answer.shown = true
-    }
+    if (controller && !bufferForTitle) answer.text += text
     emitText(text)
   }
 
@@ -8652,6 +8649,7 @@ export async function pump(
     if (controller) {
       replaySafety.markBarrier("visible-text")
       replaySafety.recordShownText(text)
+      answer.shown = true
     }
     // Close reasoning before text (hosts expect reasoning-end before text-start).
     if (reasoningStarted && !textStarted) {

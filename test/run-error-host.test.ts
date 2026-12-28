@@ -3811,6 +3811,8 @@ describe("Run errors as the host sees them", () => {
     ["after text and thinking", [[LOOKING, THINKING, "checkpoint"]], true],
     ["after text and Cursor's own work", [[LOOKING, OPAQUE, "checkpoint"]], true],
     ["after text, then thinking", [[LOOKING, "checkpoint"], [THINKING, "checkpoint"]], true],
+    ["after a progress note", [[THINKING, { thinking_completed: { narration: true } }, "checkpoint"]], true],
+    ["after thinking alone", [[THINKING, "checkpoint"]], false],
     ["before any text", [[OPAQUE, "checkpoint"]], false],
   ] as const)("ends a Run resumed after a cut on an unflagged refusal, for the host to send again unless text was shown (cut %s)", async (label, cuts, final) => {
     await withTempHostCache(async (root) => {
