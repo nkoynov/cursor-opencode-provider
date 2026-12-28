@@ -4,6 +4,7 @@ import { admitAttachments, includeAttachments } from "./opencode2/attachment-inp
 import { selectTurnVideos } from "./opencode2/native-video.js"
 import {
   CURSOR_PROVIDER_ID,
+  CURSOR_COMPACTION_CODE_OPTION,
   CURSOR_COMPACTION_FAILURE_OPTION,
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_OPTION,
@@ -13,7 +14,8 @@ import {
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
 } from "./shared.js"
 import { createSdk, cursorApiBaseURL, cursorGetServerConfigTelemetryEnabled, isCursorPackage } from "./plugin-core.js"
-import { opencode2PlanDir, opencodeGlobalCacheDir, setNativePlansDir } from "./context/paths.js"
+import { opencode2PlanDir, opencodeGlobalCacheDir, opencodeProjectDir, setNativePlansDir } from "./context/paths.js"
+import { removeSessionTranscripts } from "./runtime-files.js"
 import { stat } from "node:fs/promises"
 import {
   cacheFilePath,
@@ -21,6 +23,7 @@ import {
   isCacheFresh,
   normalizeModelCache,
   readCache,
+  revalidateModelCache,
   type ModelCache,
   type ModelInfo,
 } from "./models.js"
@@ -61,7 +64,7 @@ import { registerCursorUsage } from "./opencode2/usage.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
 import { clearSessionTodos } from "./todo-store.js"
 import { markCompactionSession } from "./compaction-marker.js"
-import { compactionFailure, type CompactionFailure } from "./compaction-run.js"
+import { compactionCode, compactionFailure, type CompactionFailure } from "./compaction-run.js"
 import { compactionModelSettings, hookPrompt, isBackgroundCompaction, modelRequestSettings, summarizeThroughModel } from "./opencode2/compaction-hook.js"
 import { awaitHostHistoryRewrite, noteHostHistoryRewrite, settleHostHistoryRewrites } from "./host-history-rewrite.js"
 import { getSessionDirectory, markSessionDirectory } from "./session-directory.js"
@@ -83,6 +86,7 @@ import {
 } from "./protocol/switch-mode.js"
 import { isHostPlanAgent, type HostPrimaryAgent } from "./protocol/cursor-mode.js"
 import { CursorPlugin } from "./plugin.js"
+import { captureChildLaunch, hostChildTasks } from "./opencode2/child-task.js"
 import { nativeToolRefusal, preserveNativeToolResults, type ToolRefusal } from "./opencode2/tool-results.js"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import type { CreateCursorOptions } from "./index.js"
@@ -122,14 +126,14 @@ async function loadModels(
   accessToken: string,
   forceRefresh = false,
 ): Promise<ModelCache> {
-  const cached = forceRefresh ? null : await readCache(cacheDir)
-  if (cached?.models.length && isCacheFresh(cached)) return cached
-
-  return discoverModelCache(accessToken, cacheDir, {
-    baseURL: cursorApiBaseURL(),
-    // An empty response can be cached; it must not pin later retries to [].
-    forceRefresh: forceRefresh || cached?.models.length === 0,
-  })
+  const options = { baseURL: cursorApiBaseURL() }
+  // A credential switch or an expired published catalog must not fall back to
+  // the shared cache: another account may have written it.
+  if (forceRefresh) return discoverModelCache(accessToken, cacheDir, { ...options, forceRefresh: true })
+  // The disk snapshot is only a seed. Activation rechecks AvailableModels even
+  // when that snapshot is still inside its TTL, and throws so a failed check
+  // does not mark the seed as the loaded catalog.
+  return revalidateModelCache(accessToken, cacheDir, options)
 }
 
 // A fetched catalog and its normalized file copy order keys differently.
@@ -442,6 +446,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       cacheDir,
       ...hostOptions,
       nativeMedia: providerID === CURSOR_PROVIDER_ID ? nativeMedia : undefined,
+      childTasks: providerID === CURSOR_PROVIDER_ID ? hostChildTasks(ctx.session) : undefined,
       // Resolve the current login for every Run, including during compaction.
       getAccessToken: (request) => requireCursorAccessToken(ctx.integration, request),
       defaultDialect: OPENCODE_2_TOOL_DIALECT,
@@ -521,6 +526,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           const refusal = nativeToolRefusal(event.error)
           if (refusal) rememberRefusal(executionID, refusal)
         } else refusals.delete(executionID)
+        if (event.tool === "subagent" && event.status === "completed"
+          && captureChildLaunch(event.sessionID, executionID, event.result)) {
+          trace(`opencode2 subagent: matched launch receipt callID=${executionID}`)
+        }
         if (!isShellTool(event.tool)) return
         try {
           if (event.status !== "completed") {
@@ -602,6 +611,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       const providerOptions = { ...event.options }
       delete providerOptions[CURSOR_COMPACTION_HOOK_OPTION]
       delete providerOptions[CURSOR_COMPACTION_FAILURE_OPTION]
+      delete providerOptions[CURSOR_COMPACTION_CODE_OPTION]
       event.options = { ...providerOptions }
       let phase: CompactionFailure = "model-resolution"
       try {
@@ -664,6 +674,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         const failure = compactionFailure(error, phase)
         event.options[CURSOR_COMPACTION_HOOK_OPTION] = "failed"
         event.options[CURSOR_COMPACTION_FAILURE_OPTION] = failure
+        const code = compactionCode(error)
+        if (code) event.options[CURSOR_COMPACTION_CODE_OPTION] = code
         trace(`compaction hook: summary failed sessionID=${event.sessionID} reason=${failure}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -794,6 +806,9 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     let loadedCredentialGeneration = 0
     // Keep the published catalog's original age, even when it came from disk.
     let loadedCatalog: ModelCache | undefined
+    // A failed activation recheck keeps the seed visible, but that seed is not
+    // authoritative: retry after backoff even while its timestamp is still fresh.
+    let catalogNeedsRecheck = false
     let refreshRetryAt = 0
     let refreshRetryDelayMs = 0
     let ensureInflight: Promise<void> | undefined
@@ -811,7 +826,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
     }
     const ensureModels = (timeoutMs = MODEL_READINESS_TIMEOUT_MS): Promise<void> => {
       if (disposed) return Promise.resolve()
-      if (loadedCatalog && (isCacheFresh(loadedCatalog) || Date.now() < refreshRetryAt)) return Promise.resolve()
+      if (loadedCatalog && Date.now() < refreshRetryAt) return Promise.resolve()
+      if (loadedCatalog && !catalogNeedsRecheck && isCacheFresh(loadedCatalog)) return Promise.resolve()
       // If credentials change during an existing discovery, wait for that
       // attempt and immediately run again. The generation check prevents the
       // older attempt from suppressing the account-scoped refresh.
@@ -839,6 +855,19 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
               noteRefreshFailure()
               return
             }
+            // Keep a seed the host already showed. Do not treat that seed as a
+            // successful recheck, and do not adopt the shared cache after a
+            // credential switch.
+            if (!forceRefresh) {
+              const cached = await readCache(cacheDir)
+              if (cached?.models.length && current()) {
+                loadedCatalog = cached
+                catalogNeedsRecheck = true
+                noteRefreshFailure()
+                trace(`opencode2 models: recheck failed; keeping cached count=${cached.models.length}`)
+                return
+              }
+            }
             throw error
           }
           if (!current()) continue
@@ -853,6 +882,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
           if (!current()) continue
           loadedCredentialGeneration = generation
           loadedCatalog = loaded
+          catalogNeedsRecheck = false
           if (isCacheFresh(loaded)) {
             resetRefreshBackoff()
           } else {
@@ -948,6 +978,7 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     const onCredentialSwitch = () => {
       loadedCatalog = undefined
+      catalogNeedsRecheck = false
       resetRefreshBackoff()
       credentialGeneration++
       usage?.credentialChanged()
@@ -958,8 +989,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
       if (typeof type !== "string") return
       const sessionID = eventPayload(event)?.sessionID
       if (typeof sessionID !== "string") return
-      if (type === "session.deleted") cursorPrimaries.delete(sessionID)
-      else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
+      if (type === "session.deleted") {
+        cursorPrimaries.delete(sessionID)
+        removeSessionTranscripts(opencodeProjectDir(getSessionDirectory(sessionID) ?? workspaceRoot), sessionID)
+      } else if (EXECUTION_ENDED.has(type)) usage?.executionEnded(sessionID)
     }
 
     // Own the observer before iteration: an iterator can throw synchronously

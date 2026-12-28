@@ -69,7 +69,8 @@ export function takeAppendedInjection(
 
 /**
  * An exec the provider answered itself, so it has no host result. Each ran nothing on the host:
- * - `terminal-read`: a read of a host shell's terminal record (Cursor's AwaitShell polls);
+ * - `terminal-read`: a read of a host shell's terminal record (Cursor's AwaitShell polls,
+ *   `recordTerminalRead`);
  * - `missing-read`: the typed `file_not_found` / `invalid_file` of a read whose target is missing;
  * - `edit-handshake`: the empty read before an edit creates a new file;
  * - `task-attachment`: the placeholder read of a Task's attachment;
@@ -111,8 +112,8 @@ export type ReplaySafetyState = {
   announcedCalls?: string[]
   /** Only strict inline catalog lookups qualify; spilled catalogs remain barriers. */
   catalogCalls?: Record<string, "started" | "completed">
-  /** Cursor-side AwaitShell starts and their matching completions. */
-  waitCalls?: Record<string, { args: string; completed?: true }>
+  /** Cursor-side AwaitShell starts and their matching completions; `ended` with any other outcome. */
+  waitCalls?: Record<string, { args: string; completed?: true; ended?: true }>
   /** History cannot represent opaque interactions, unknown frames or unclaimed display work. */
   historyRebaseUnsafe?: boolean
   /** Fork: display calls the provider bridged to a host tool; the host result stands for each. */
@@ -134,8 +135,6 @@ export type ReplaySafetyState = {
     unrebuildable?: string
     /** Fork: its own share of `appendedInjections`, the ones a lost held Run's check looks for in host history. */
     appendedInjections?: AppendedInjection[]
-    /** Fork: AwaitShell calls it got polls of while their shell ran. */
-    polledWaits?: string[]
     /** Text the host already shows from it. */
     shownText?: string
   }
@@ -304,7 +303,7 @@ export class AttemptReplaySafety {
   private stateful = false
   /** A barrier of this attempt that a history rebuild cannot look past. */
   private otherBarrier = false
-  /** This attempt's execs, each such a barrier until it proves to be a spill write. */
+  /** This attempt's execs, each such a barrier until its answer proves to have told the model nothing. */
   private readonly barrierExecs = new Set<unknown>()
 
   constructor(
@@ -340,9 +339,17 @@ export class AttemptReplaySafety {
     const claimed = !!lifecycle && (!!this.state.execs?.some((exec) => claimsCall(exec, lifecycle.callId))
       || !!this.state.bridgedCalls?.includes(lifecycle.callId))
     if (lifecycle?.kind === "completed" && claimed) {
-      const polled = this.state.attempt!.polledWaits?.includes(lifecycle.callId)
-      // Any end but a timeout told the model something history lacks.
-      if (polled && this.state.waitCalls?.[lifecycle.callId]?.args !== lifecycle.waitArgs) this.state.attempt!.unrepresentable = true
+      // Polls claim their wait (`recordTerminalRead`). Unless it timed out, its result told the
+      // model something this attempt alone holds: an exit, an error, a match.
+      const polled = this.state.waitCalls?.[lifecycle.callId]
+      if (polled && !polled.completed && !polled.ended) {
+        if (polled.args === lifecycle.waitArgs) polled.completed = true
+        else {
+          polled.ended = true
+          this.state.attempt!.unrepresentable = true
+          this.mark("display-tool-lifecycle", true)
+        }
+      }
       trace(`replay: display completion of claimed callId=${lifecycle.callId} sessionId=${this.sessionId}`)
       return
     }
@@ -460,10 +467,9 @@ export class AttemptReplaySafety {
    * The provider answered this exec itself; nothing ran on the host.
    * Fork: a post-result rebuild cannot account for one in the interrupted pass. In a Run lost while the host runs
    * the pass's calls, the answer came before those calls' results, so `uncoveredExecs` judges it as an earlier one.
-   * A runtime write leaves nothing to account for, nor does an AwaitShell's own poll of a shell that still runs
-   * (`shellRuns`): the model learns only how the wait ends.
+   * A runtime write leaves nothing to account for, nor does an open wait's poll (`openPoll`, `recordTerminalRead`).
    */
-  recordProviderAnswer(id: number, answer: ProviderAnswer, shellRuns = false): void {
+  recordProviderAnswer(id: number, answer: ProviderAnswer, openPoll = false): void {
     const exec = this.state.execs?.find(exec => exec.sessionId === this.sessionId && exec.id === id)
     if (exec) {
       exec.answer = answer
@@ -477,12 +483,21 @@ export class AttemptReplaySafety {
     if (exec?.callId && OWNED_ANSWERS.has(answer)) {
       ((this.state.sinceCheckpoint ??= {}).ownedAnswers ??= []).push(`${this.sessionId}:${id}`)
     }
-    if (shellRuns && exec?.callId && this.state.waitCalls?.[exec.callId]) {
-      const polled = this.state.attempt!.polledWaits ??= []
-      if (!polled.includes(exec.callId)) polled.push(exec.callId)
-      return
-    }
-    this.state.attempt!.unrepresentable = true
+    if (!openPoll) this.state.attempt!.unrepresentable = true
+  }
+
+  /**
+   * The provider answered a read of a host shell's terminal record. A poll by an open AwaitShell of
+   * that shell tells the model nothing until the wait ends, so it blocks no rebuild. A read showing
+   * the shell's end replaces its completion note, and any other read is the model's own: both stay
+   * barriers of this attempt. `readsShellOf` tells whether a wait's arguments name the shell read.
+   */
+  recordTerminalRead(id: number, showedEnd: boolean, readsShellOf: (waitArgs: string) => boolean): void {
+    const callId = this.state.execs?.find(exec => exec.sessionId === this.sessionId && exec.id === id)?.callId
+    const wait = callId === undefined ? undefined : this.state.waitCalls?.[callId]
+    const openPoll = !showedEnd && !!wait && !wait.completed && !wait.ended && readsShellOf(wait.args)
+    this.recordProviderAnswer(id, "terminal-read", openPoll)
+    if (openPoll) this.barrierExecs.delete(id)
   }
 
   /**

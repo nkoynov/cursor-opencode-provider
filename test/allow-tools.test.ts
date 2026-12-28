@@ -19,6 +19,7 @@ import {
 import { buildExecClientMessages } from "../src/protocol/tools.js"
 import { decodeMessage } from "../src/protocol/messages.js"
 import { useTempHostCache } from "./host-cache.js"
+import { settles } from "./wait-until.js"
 
 useTempHostCache()
 
@@ -152,27 +153,20 @@ describe("compaction tool catalog", () => {
   it("completes a cold-start lifecycle turn without waiting for a sibling", async () => {
     const tools = [{ name: "bash" }, { name: "read" }]
     const sessionKey = "ses_cold_start"
-    let settled = false
 
     const lifecycle = resolveTurnToolState({
       sessionKey,
       incomingTools: [],
       isCompaction: true,
-    }).then((state) => {
-      settled = true
-      return state
     })
-
-    await new Promise((r) => setTimeout(r, 150))
-    expect(settled).toBe(true)
+    // The sibling with the tools comes only after it completed.
+    expect(await settles(lifecycle)).toEqual({ advertisedTools: [], allowTools: false })
 
     await resolveTurnToolState({
       sessionKey,
       incomingTools: tools,
       isCompaction: false,
     })
-
-    expect(await lifecycle).toEqual({ advertisedTools: [], allowTools: false })
   })
 
   it("rejects a request that was already cancelled", async () => {

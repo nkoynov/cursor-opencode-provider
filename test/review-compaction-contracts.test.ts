@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { provideBuild } from "./build-subject.js"
+import { noteProcess } from "./diagnostics.js"
 import { posixOnly } from "./platform.js"
 
 const root = path.resolve(import.meta.dir, "..")
@@ -12,7 +14,7 @@ function run(subject: string) {
   const env = { ...process.env }
   delete env.CURSOR_API_KEY
   delete env.OPENCODE_AUTH_CONTENT
-  return spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000, env })
+  return noteProcess(`${path.basename(script)} ${subject}`, spawnSync(process.execPath, [script, subject], { cwd: root, encoding: "utf8", timeout: 30_000, env }))
 }
 
 function copySubject(): string {
@@ -42,6 +44,7 @@ test.skipIf(posixOnly)("live compaction follows the live trust rule and a compac
   const invoke = (diff: string | null, trust: boolean, extra: Record<string, string> = {}) => spawnSync("bash", ["-c", `
     set -euo pipefail
     source scripts/isolated-check.sh
+    check_install_harness_deps() { return 0; }
     git() {
       case "$*" in
         *fetch*|*archive*) return 0 ;;
@@ -220,7 +223,7 @@ test("edit row contracts fail on each major when a row separates a call from its
   }
 })
 
-test("compaction contracts flag independent import failures even when ordinary replies work", () => {
+test("compaction contracts flag independent import failures even when ordinary replies work", async () => {
   const directory = copySubject()
   try {
     const scratch = path.join(directory, "tmp")
@@ -235,8 +238,7 @@ test("compaction contracts flag independent import failures even when ordinary r
     delete env.CURSOR_API_KEY
     delete env.OPENCODE_AUTH_CONTENT
     for (const file of ["tsconfig.json", "package.json"]) fs.copyFileSync(path.join(root, file), path.join(directory, file))
-    const build = spawnSync(process.execPath, ["run", "build"], { cwd: directory, encoding: "utf8", timeout: 45_000, env })
-    expect(build.status, build.stdout + build.stderr).toBe(0)
+    await provideBuild(root, directory)
     const runRetryContract = () => spawnSync("node", [path.join(root, "scripts/review-compaction-retry.mjs"), directory], {
       cwd: root, encoding: "utf8", timeout: 20_000, env,
     })
@@ -311,7 +313,8 @@ test("compaction contracts flag independent import failures even when ordinary r
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
-}, 60_000)
+  // The build limit plus all three contract runs at theirs.
+}, 180_000)
 
 test.skipIf(posixOnly)("isolated review boundary stages node-tmpdir.mjs alongside contract probes", () => {
   const result = spawnSync("bash", ["-c", `
@@ -327,6 +330,8 @@ test.skipIf(posixOnly)("isolated review boundary stages node-tmpdir.mjs alongsid
       local host="\${bind%%:*}" dest="\${bind#*:}"
       printf 'DEST=%s\\n' "$dest"
       test -f "$host/scripts/review-compaction-retry.mjs"
+      test -f "$host/scripts/review-mcp-name-contracts.mjs"
+      test -f "$host/scripts/review-helper-isolation-contracts.mjs"
       test -f "$host/test/node-tmpdir.mjs"
       echo STAGED_OK
     }

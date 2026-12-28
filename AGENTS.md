@@ -14,6 +14,14 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   form instead of accepting both.
 - Re-run the full test suite only when material code changes were made since its
   last full run. Otherwise run only the test files the change affects.
+- Run the suite with `bun run test`, never a bare `bun test`: files run in
+  parallel, slowest first, and a failure leaves a report in `test-results/`.
+  Read that report before running anything again. CI, publish and the harnesses
+  use the same runner. Wait for what a test expects with `waitUntil` or
+  `settles` (`test/wait-until.ts`), never for the time it should need, and
+  overlap or fake the waits the code sets (`test/short-timers.ts`) instead of
+  adding fixed ones. Wrap a helper that starts processes in
+  `noteProcess` (`test/diagnostics.ts`).
 - Before changing behavior, read the [lessons index](tasks/lessons.md), the general
   lessons, and the relevant host lessons. Merge incident lessons by cause; keep
   current requirements here and dated validation in private run reports.
@@ -32,7 +40,7 @@ agent protocol. TypeScript ESM; Bun installs/tests; `tsc` builds `dist/`.
   processes that could recreate it (`settleRunSavesForTests`,
   `reapBackgroundSpawn`, `stopProcessesUsing`), and restore the process-wide
   host cache root that `createCursor({ cacheDir })` sets. `test/preload.ts`
-  gives every `bun test` run a private TMPDIR and fails the run when anything
+  gives every test file a private TMPDIR and fails the run when anything
   is left in it, including the native host cache (`XDG_CACHE_HOME`) it points
   there; give a test that builds context, opens a Run, sets up a plugin or
   resolves the client version its own cache root (`withTempHostCache` or
@@ -88,7 +96,9 @@ this package never imports, detects, or depends on them.
 bun install
 bun run typecheck          # source and test projects
 bun run build              # tsc → dist/
-bun test
+bun run test               # whole suite in parallel; arguments go to `bun test`
+bun test ./test/x.test.ts  # one file, no report
+bun run test:timings       # suite + refresh of test/timings.json
 bun run test:coverage      # CI's lcov run, with copied-module records stripped
 bun run test:node-http2     # build + Node transport regressions
 bun run check:pricing      # fixture coverage, not live regeneration
@@ -97,7 +107,10 @@ bun run generate:images    # live-test image input of untested Cursor models
 ```
 
 The executable publish surface is `dist/`; rebuild before testing a local
-`file://` install. Use `sessionFixture` in tests instead of casting to
+`file://` install. The [review-upkeep skill](.cursor/skills/review-upkeep/SKILL.md)
+audits and improves the tests, harness, evals and reviewer instructions, and
+`scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule
+and review-skill copies agree. Use `sessionFixture` in tests instead of casting to
 `CursorSession`. Protocol tests need independent bytes or vendor definitions.
 
 ## Architecture and entrypoints
@@ -113,6 +126,7 @@ The executable publish surface is `dist/`; rebuild before testing a local
 | Child processes (`git`, device id, `ps`): hidden, shell-free, own stdio | `src/subprocess.ts` |
 | Pricing, billing, shared plain data | `src/pricing.ts`, `src/pricing-data.ts`, `src/billing.ts`, `src/process-shared.ts` |
 | HTTP/2, proxy, ordered writes | `src/transport/`, `src/stream-write.ts` |
+| Background subagent launch receipt and wait | `src/child-task.ts`, `src/opencode2/child-task.ts` |
 | Planning, image staging/save | `src/host-agent-mode.ts`, `src/host-plan-file.ts`, `src/image-staging.ts`, `src/image-save.ts` |
 | Plan usage limits (2.x): fetch, shared cache, text, RPC, TUI and desktop display | `src/usage-limits.ts`, `src/usage-fetch.ts`, `src/usage-cache.ts`, `src/usage-format.ts`, `src/usage-ui.ts`, `src/usage-feed.ts`, `src/opencode2/usage.ts`, `src/opencode2/usage-rpc.ts`, `src/tui/`, `src/gui/` |
 
@@ -440,10 +454,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   attempt that also polled it. A new
   file's empty edit read or a Task attachment read needs its call's host result
   instead (`historyCoverage`). Other answers still need a result (fork: except
-  refusals, below), and any answer in the cut attempt stays a barrier but a spill
-  write or, fork, an open AwaitShell's own poll (it names the wait's call) that did
-  not read the shell's end (`polledWaits`). The rebuilt Run has no host result of
-  its own yet, so one step is rebuilt this way once. Include all
+  refusals, below), and any answer in the cut attempt stays a barrier, except a
+  spill write and a poll of an open AwaitShell: one that names the wait's call id
+  and its shell and did not show the shell's end (`recordTerminalRead`, recorded
+  before the reply). A polled wait that ends in anything but a timeout is a
+  barrier again. A failed reply carries its attempt's barriers like any other
+  failure (`finalizeFailure`). The rebuilt Run has no host result of its own yet,
+  so one step is rebuilt this way once. Include all
   completed tool steps; never resume their earlier checkpoint. Other barriers
   stay final. Cursor's `user_message_appended` echo of the Run's own delivered
   steer or host note (its `message_id` and text, nothing else) stays a stateful
@@ -551,10 +568,13 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   once the import is adopted. Compaction fails if that import would discard a
   promoted steer. When adopting an import, retain answered receipts only for
   host copies already observed at their boundary and included in the imported
-  seed. After compaction, omit only the first matching host
-  `<conversation-checkpoint>` wrapper, and only when Cursor updated its
-  checkpoint for the summary; otherwise send the host summary. Deliver all
-  pending user messages in order.
+  seed. After compaction, omit only the summary itself from the first matching
+  host `<conversation-checkpoint>` message, and only when Cursor updated its
+  checkpoint for the summary; otherwise send the host summary. Send what the host
+  kept beside it (2.x `<recent-context>`, `<subagents>`, `<background-work>`; 1.x's
+  kept messages) as history before the request, never as part of the remembered
+  request (`historyKeptBesideSummary`). `session.generate` leaves it out. Deliver
+  all pending user messages in order.
 - Fork (CP-10): a message promoted after tool results with no early copy is
   injected into the held Run after the results when that Run waits on exactly
   them (`heldRunTakesSteers`); otherwise it goes to a follow-up Run. In a steer
@@ -581,6 +601,22 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - `WriteArgs.file_bytes` and `encoding_hint` are content. Private legacy-edit
   reads need complete correlated content after the exact host-authorized read,
   including workspace files and external/symlink-escaped files. Final mutation remains a host edit/patch.
+- A background subagent's launch reaches Cursor with its id and
+  `background_reason`, never with the host's launch text as `final_message`.
+  That text tells the model not to poll or duplicate the child's work: send it as
+  hook context on the same result (`backgroundLaunchNote`).
+  Cursor CLI's wait is exec #28 with `resume_agent_id`, `readonly` and no prompt
+  (`childWaitRequest`): answer it beside the pump, with 3 s exec heartbeats, when
+  the child settles or Cursor aborts the exec (`awaitChildTask`). Check ownership
+  by the host's `parentID`, not per Run. `SubagentAwait` #37 is Cursor IDE's
+  alone: copy the IDE's results and its exact `timeout_ms`, and always answer it
+  in its own result field. A reply about a child that could not be checked must
+  not invite a second launch.
+- The launch and #37 replies name a child transcript in Cursor's JSONL format
+  under the project folder's `agent-transcripts/` (`src/child-transcript.ts`),
+  never in `CURSOR_AGENT_TRANSCRIPTS_FOLDER`. Rewrite it before any exec that
+  mentions the folder. Only the parent session reads it; such a read stays a
+  replay barrier.
 - AskQuestion is an interaction query, not an exec. Preserve CLI option/freeform,
   rejection and synchronous/async behavior; async completion echoes the original
   argument bytes. Bridge only through an advertised permitted `question`.

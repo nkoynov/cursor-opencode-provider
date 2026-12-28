@@ -19,6 +19,7 @@ import {
   setHttp2KeepaliveForTests,
   type BidiStream,
 } from "../src/transport/connect.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.reuse-test.cursor.sh"
 
@@ -183,11 +184,6 @@ async function startFakeCursor() {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function until(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!condition() && Date.now() < deadline) await sleep(5)
-}
-
 function nextFrame(run: BidiStream) {
   return run.frames()[Symbol.asyncIterator]().next()
 }
@@ -329,7 +325,7 @@ describe("Run connection reuse", () => {
       expect(calls.get(first)!.at(-1)).toBe("unref")
       expect(calls.get(second)!.at(-1)).toBe("ref")
       run.end()
-      await until(() => calls.get(second)!.at(-1) === "unref")
+      await waitUntil(() => calls.get(second)!.at(-1) === "unref")
       expect(calls.get(second)!.at(-1)).toBe("unref")
     } finally {
       connectSpy.mockRestore()
@@ -348,7 +344,7 @@ describe("Run connection reuse", () => {
     expect(run.write(request)).toBe(false)
     await run.waitForDrain!()
     expect((await nextFrame(run)).done).toBe(false)
-    await until(() => fake.streams.at(-1)?.bytes === 5 + request.length)
+    await waitUntil(() => fake.streams.at(-1)?.bytes === 5 + request.length)
 
     expect(fake.connections).toBe(2)
     expect(fake.streams.at(-1)).toEqual({ answer: "answer", connection: 1, bytes: 5 + request.length })
@@ -449,7 +445,7 @@ describe("Runs spread over connections", () => {
     for (let i = 1; i < RUNS_PER_HTTP2_SESSION; i++) first.push(await streamingRun())
     const spilled = await streamingRun()
     first[0]!.end()
-    await until(() => openRunStreamsForTests(firstConnection) === RUNS_PER_HTTP2_SESSION - 1)
+    await waitUntil(() => openRunStreamsForTests(firstConnection) === RUNS_PER_HTTP2_SESSION - 1)
     expect(openRunStreamsForTests(firstConnection)).toBe(RUNS_PER_HTTP2_SESSION - 1)
 
     const next = await streamingRun()
@@ -460,17 +456,17 @@ describe("Runs spread over connections", () => {
   })
 
   it("pings a connection reused for a Run sent again after its own connection died", async () => {
-    const lane0 = []
-    for (let i = 0; i < RUNS_PER_HTTP2_SESSION; i++) lane0.push(await streamingRun())
+    const lane0 = [await streamingRun()]
     const lane0Session = await getSession(ORIGIN)
+    while (lane0.length < RUNS_PER_HTTP2_SESSION) lane0.push(await streamingRun())
     await completedRun()
     fake.answers.push("hold")
     const lost = await bidiRunStream("token", { baseURL: ORIGIN })
     lost.write(new Uint8Array([9]))
-    await until(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
+    await waitUntil(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
     expect(fake.streams.at(-1)!.connection).toBe(1)
     lane0[0]!.end()
-    await until(() => openRunStreamsForTests(lane0Session) === RUNS_PER_HTTP2_SESSION - 1)
+    await waitUntil(() => openRunStreamsForTests(lane0Session) === RUNS_PER_HTTP2_SESSION - 1)
     await sleep(20)
     fake.dropNextRequest(0, 0)
 
@@ -507,13 +503,13 @@ describe("Run on a connection where Cursor left a Run unanswered", () => {
     const abandon = new AbortController()
     const unanswered = await bidiRunStream("token", { baseURL: ORIGIN, signal: abandon.signal })
     unanswered.write(new Uint8Array([9]))
-    await until(() => fake.streams.length === 3)
+    await waitUntil(() => fake.streams.length === 3)
     const connection = await getSession(ORIGIN)
     if (options.mute) fake.muteClient(0)
     setSystemTime(new Date(Date.now() + HTTP2_SESSION_LIVE_WINDOW_MS + 1_000))
     if (options.closeUnanswered) {
       abandon.abort()
-      await until(() => awaitingRunAnswersForTests(connection) === 0)
+      await waitUntil(() => awaitingRunAnswersForTests(connection) === 0)
       expect(awaitingRunAnswersForTests(connection)).toBe(0)
     }
     fake.releaseFirst()
@@ -577,10 +573,10 @@ describe("Run on a connection where Cursor left a Run unanswered", () => {
     const abandon = new AbortController()
     const abandoned = await bidiRunStream("token", { baseURL: ORIGIN, signal: abandon.signal })
     abandoned.write(new Uint8Array([8]))
-    await until(() => fake.streams.length === 2)
+    await waitUntil(() => fake.streams.length === 2)
     const connection = await getSession(ORIGIN)
     abandon.abort()
-    await until(() => awaitingRunAnswersForTests(connection) === 0)
+    await waitUntil(() => awaitingRunAnswersForTests(connection) === 0)
     expect(awaitingRunAnswersForTests(connection)).toBe(0)
     await completedRun()
     const ping = spyOn(await getSession(ORIGIN), "ping")
@@ -607,7 +603,7 @@ describe("Run on a connection whose ping fails for another Run", () => {
     sibling.write(new Uint8Array([8]))
     const frames = sibling.frames()[Symbol.asyncIterator]()
     if (answer === "answer-then-hold") expect((await frames.next()).done).toBe(false)
-    else await until(() => fake.streams.length === 2)
+    else await waitUntil(() => fake.streams.length === 2)
     const connection = await getSession(ORIGIN)
     fake.muteClient(0)
     setSystemTime(new Date(Date.now() + HTTP2_SESSION_LIVE_WINDOW_MS + 1_000))
@@ -694,7 +690,7 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     fake.answers.push("hold")
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
     run.write(new Uint8Array([8]))
-    await until(() => fake.streams[0]?.bytes === 6)
+    await waitUntil(() => fake.streams[0]?.bytes === 6)
     await sleep(20)
 
     fake.injectGoaway(0, 0)
@@ -712,7 +708,7 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     fake.answers.push("hold")
     const run = await bidiRunStream("token", { baseURL: ORIGIN, verifiedConnection: true })
     run.write(new Uint8Array([8]))
-    await until(() => fake.streams[0]?.bytes === 6)
+    await waitUntil(() => fake.streams[0]?.bytes === 6)
     await sleep(20)
 
     fake.injectGoaway(0, 0)
@@ -730,7 +726,7 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     fake.answers.push("hold", "hold", "hold")
     const runs = await Promise.all([1, 2, 3].map(() => bidiRunStream("token", { baseURL: ORIGIN })))
     for (const run of runs) run.write(new Uint8Array([8]))
-    await until(() => fake.streams.length === 3 && fake.streams.every((stream) => stream.bytes === 6))
+    await waitUntil(() => fake.streams.length === 3 && fake.streams.every((stream) => stream.bytes === 6))
     await sleep(20)
 
     fake.injectGoaway(0, 0)
@@ -787,9 +783,9 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     fake.answers.push("hold")
     const moved = await bidiRunStream("token", { baseURL: ORIGIN })
     moved.write(new Uint8Array([9]))
-    await until(() => fake.streams.length === RUNS_PER_HTTP2_SESSION + 1 && fake.streams.at(-1)!.bytes === 6)
+    await waitUntil(() => fake.streams.length === RUNS_PER_HTTP2_SESSION + 1 && fake.streams.at(-1)!.bytes === 6)
     lane0[0]!.end()
-    await until(() => openRunStreamsForTests(lane0Session!) === RUNS_PER_HTTP2_SESSION - 1)
+    await waitUntil(() => openRunStreamsForTests(lane0Session!) === RUNS_PER_HTTP2_SESSION - 1)
     await sleep(20)
     const lane0Request = spyOn(lane0Session!, "request")
     fake.dropNextRequest(0, 0)
@@ -820,17 +816,17 @@ describe("Runs on a connection Cursor drains with a GOAWAY", () => {
     fake.answers.push("hold", "hold")
     const victim = await bidiRunStream("token", { baseURL: ORIGIN })
     victim.write(new Uint8Array([9]))
-    await until(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
+    await waitUntil(() => fake.streams.at(-1)?.answer === "hold" && fake.streams.at(-1)!.bytes === 6)
     expect(fake.streams.at(-1)!.connection).toBe(2)
     const freeSlot = async (index: number) => {
       lanes[index]![0]!.end()
-      await until(() => openRunStreamsForTests(laneSessions[index]!) === RUNS_PER_HTTP2_SESSION - 1)
+      await waitUntil(() => openRunStreamsForTests(laneSessions[index]!) === RUNS_PER_HTTP2_SESSION - 1)
       await sleep(20)
     }
     await freeSlot(1)
 
     fake.dropConnection(2)
-    await until(() => fake.streams.at(-1)?.connection === 1 && fake.streams.at(-1)!.bytes === 6)
+    await waitUntil(() => fake.streams.at(-1)?.connection === 1 && fake.streams.at(-1)!.bytes === 6)
     expect(fake.streams.at(-1)!.answer).toBe("hold")
     await freeSlot(0)
     fake.dropNextRequest(0, 0)
@@ -905,7 +901,7 @@ describe("Keepalive PINGs", () => {
     await completedRun()
     const connection = await getSession(ORIGIN)
     fake.muteClient(0)
-    await until(() => connection.destroyed, 3_000)
+    await waitUntil(() => connection.destroyed, 3_000)
     expect(connection.destroyed).toBe(true)
 
     const run = await bidiRunStream("token", { baseURL: ORIGIN })
@@ -937,7 +933,7 @@ describe("Keepalive PINGs", () => {
 
     // Cursor never opened the flow-control window, so the upload ends only with its Run.
     run.destroy()
-    await until(() => connection.destroyed, 3_000)
+    await waitUntil(() => connection.destroyed, 3_000)
     expect(connection.destroyed).toBe(true)
   }, SLOW_TEST_MS)
 
@@ -992,7 +988,7 @@ describe("Keepalive PINGs", () => {
     const close = spyOn(connection, "close")
     setSystemTime(new Date(Date.now() + 16 * 60_000))
 
-    await until(() => close.mock.calls.length > 0)
+    await waitUntil(() => close.mock.calls.length > 0)
     expect(close).toHaveBeenCalled()
     expect(fake.connections).toBe(1)
   }, SLOW_TEST_MS)

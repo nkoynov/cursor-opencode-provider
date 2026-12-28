@@ -32,7 +32,7 @@ npm install cursor-opencode-provider
 # or: bun add cursor-opencode-provider
 ```
 
-If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Cursor Integration**) using this package's entry. Model entries come from the local cache, which is filled after auth and again on startup when the cache is empty but credentials remain.
+If the `cursor` provider block is omitted, the classic plugin auto-registers it on startup (as **Cursor Integration**) using this package's entry. Model entries come from the local cache. After auth, startup and reload recheck Cursor's model list even when that cache is still fresh. If the recheck fails, the cached list stays in place.
 
 ## From a local clone
 
@@ -147,7 +147,8 @@ messages, the provider delivers them, cancels any call without one (saying the
 tool may have run) and waits for Cursor to end the turn. If Cursor has
 checkpointed those replies, the provider summarizes the conversation in place
 once. OpenCode continues with its synthetic "Continue" message on the
-summarized checkpoint. Cursor CLI never compacts a busy conversation from the
+summarized checkpoint; the provider sends the messages OpenCode kept after the
+summary as history before it. Cursor CLI never compacts a busy conversation from the
 client, and OpenCode does not resume the waiting Run after a compaction. If the
 drain ends without a checkpoint covering the delivered replies, the provider
 imports the transcript. When Cursor does not hold the session's history (another
@@ -327,9 +328,9 @@ AwaitShell Cursor ran that slept its whole length or timed out with the shell
 still running, or that was still waiting when the connection dropped. Missing
 results, any other exec the provider answered, any provider answer (but that
 wait's polls of a running shell) or host tool in the interrupted step, or
-unrepresented activity remain final. A poll that read the shell's end and a
-terminal record the model read itself count only in the interrupted step, and a
-polled wait that ended other than by timing out only if that step also polled it.
+unrepresented activity remain final. In the interrupted step a poll that showed
+the shell's end, a polled wait that ended other than by timing out, and a
+terminal record the model read itself are final too.
 A Run whose request upload is cut off is sent again.
 A host note Cursor took into that Run does not block the rebuild while its
 text is still in host history.

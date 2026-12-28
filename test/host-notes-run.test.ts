@@ -52,6 +52,7 @@ import {
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
 import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
+import { waitUntil } from "./wait-until.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
 type ClientMessage = Record<string, any>
@@ -226,6 +227,27 @@ function restartProcess(): void {
   resetConversationBlobsForTests()
   resetFrozenRequestContextsForTests()
 }
+
+it("advertises a unique web alias and keeps competing MCP search tools distinct", () => withTempHostCache(async cacheDir => {
+  cacheHttp2SessionForTests(ORIGIN, client)
+  const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir })
+    .languageModel("composer-2.5")
+  onRun = (run, message) => {
+    if (message.run_request) run.send({ exec_server_message: { id: 1, mcp_state_exec_args: {} } })
+    if (message.exec_client_message?.mcp_state_exec_result) endTurn(run, "Done.")
+  }
+  const names = ["notes_notes_web_search", "other_web_search", "webfetch"]
+  await collect(model, [{ role: "user", content: [{ type: "text", text: "List tools." }] }], "web-aliases",
+    names.map(name => ({ type: "function", name, inputSchema: { type: "object" } })))
+  const messages = runs[0]!.received
+  const context = messages[0]!.run_request.action.user_message_action.request_context
+  const state = messages.find(message => message.exec_client_message?.mcp_state_exec_result)!
+    .exec_client_message.mcp_state_exec_result.success
+  for (const servers of [context.mcp_meta_tool_options.mcp_descriptors, state.servers]) {
+    const tools = servers.flatMap((server: { tools: { tool_name: string }[] }) => server.tools.map(tool => tool.tool_name))
+    expect(tools.sort()).toEqual(["custom_webfetch", "notes_notes_web_search", "other_web_search"])
+  }
+}))
 
 describe("seeded Runs through a full provider Run", () => {
   it.each([false, true])("supersedes a carried deny without reacting to unrelated notes (carriedDeny=%s)", async carriedDeny => {
@@ -687,7 +709,7 @@ describe("history images through a full provider Run", () => {
     const reader = hostReader(stream)
     const drained = (async () => { try { while (!(await reader.read()).done); } catch { /* cancelled */ } })()
     const conversationId = sessionIdToUuid(sessionKey)
-    for (let i = 0; i < 200 && getCheckpoint(conversationId)?.[2] !== 20; i++) await Bun.sleep(10)
+    await waitUntil(() => getCheckpoint(conversationId)?.[2] === 20)
     if (host === 1) {
       // What the AI SDK does when OpenCode 1.x stops a turn.
       stop.abort()
@@ -697,7 +719,7 @@ describe("history images through a full provider Run", () => {
       await notifyHostInterrupt(sessionKey, "user", Date.now())
     }
     await drained
-    for (let i = 0; i < 500 && sessionManager.findOpenByOpenCodeSessionId(sessionKey); i++) await Bun.sleep(10)
+    await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(sessionKey))
     await collect(model(root), [...turn2, assistant("Looking"), user("Try again.")], sessionKey)
 
     expect(runs[1]!.received.filter((message) => message.conversation_action?.cancel_action)).toHaveLength(1)
@@ -2223,7 +2245,7 @@ describe("host notes through a full provider Run", () => {
       const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
       runs[0]!.send({ conversation_checkpoint_update: noteCheckpoint })
       const seen = () => !!held.heldFrames?.length || Buffer.from(getCheckpoint(held.conversationId) ?? []).equals(noteCheckpoint)
-      for (let i = 0; i < 200 && !seen(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      await waitUntil(seen)
 
       await notifyHostInterrupt(sessionKey, "shutdown")
       await settleRunSavesForTests()
@@ -2408,8 +2430,7 @@ describe("host notes through a full provider Run", () => {
       const second = (await collect(model, step, sessionKey)).find((part) => part.type === "tool-call") as { toolCallId: string; input: string }
       const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
       runs[0]!.end("unavailable")
-      for (let i = 0; i < 200 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 5))
-      expect(held.closed).toBe(true)
+      await waitUntil(() => held.closed)
 
       const interrupted: Prompt = [
         ...step,

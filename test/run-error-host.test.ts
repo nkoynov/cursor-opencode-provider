@@ -35,6 +35,7 @@ import { withTempHostCache } from "./host-cache.js"
 import { hostReader } from "./host-reader.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { seedText } from "./seed-text.js"
+import { waitUntil } from "./wait-until.js"
 
 const ORIGIN = "https://agentn.run-error-test.cursor.sh"
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
@@ -413,9 +414,8 @@ describe("checkpoint eligibility across host results", () => {
             return message.conversation_checkpoint_update?.every((byte, index) => byte === checkpoint[index])
               && message.conversation_checkpoint_update.length === checkpoint.length
           }) ?? false
-          for (let i = 0; i < 200 && !arrived(); i++) await new Promise(resolve => setTimeout(resolve, 1))
-          checkpointArrivedDuringDrain = arrived()
-          expect(checkpointArrivedDuringDrain).toBe(true)
+          await waitUntil(arrived)
+          checkpointArrivedDuringDrain = true
           blocked = false
           drainDone()
         }
@@ -493,7 +493,7 @@ describe("checkpoint eligibility across host results", () => {
         expect(requests).toHaveLength(2)
         expect(requests[1]!.action.resume_action).toBeDefined()
         expect(requests[1]!.conversation_id).toBe(requests[0]!.conversation_id)
-        for (let i = 0; i < 200 && contexts.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 1))
+        await waitUntil(() => contexts.length >= 2)
         expect(contexts).toHaveLength(2)
         const beforeContext = decodeMessage<Record<string, unknown>>("RequestContext", contexts[0]!)
         const afterContext = decodeMessage<Record<string, unknown>>("RequestContext", contexts[1]!)
@@ -538,6 +538,8 @@ describe("checkpoint eligibility across host results", () => {
     "soft-denied-background", "soft-denied-background-after-result", "soft-denied-fetch",
     "await-sleep", "await-timed-out", "await-named-poll", "await-finished", "await-woken", "await-short-sleep",
     "await-mismatched-task", "await-mismatched-duration",
+    "held-wait", "held-wait-cut", "held-wait-timed-out", "held-wait-lost-reply", "held-wait-text-lost-reply",
+    "held-wait-woken", "held-wait-shell-ended", "held-wait-own-read",
     "web-fetch", "summarized", "text-message-id", "text-repeated-message-id",
     "spill-write", "spill-write-failed", "spill-write-after-result", "spill-write-cut", "spill-write-then-poll",
     "spill-read", "spill-mcp-read", "spill-read-after-result",
@@ -591,6 +593,11 @@ describe("checkpoint eligibility across host results", () => {
         const spillWrite = (callId: string, content = "large output\n") =>
           send({ exec_server_message: { id: 80, write_args: { path: spillFile(), file_text: content, tool_call_id: callId } } })
         const spillRead = (id: number) => send({ exec_server_message: { id, read_args: { path: spillFile(), tool_call_id: `read-${id}` } } })
+        // An AwaitShell (`wait`) on background shell 7, open beside the second command (#355).
+        const heldWait = (update: 2 | 3, result: number[] = []) => stream.write(frame(Uint8Array.from(bytes(1, bytes(update, [
+          ...text(1, "wait"), ...bytes(2, bytes(42, [...bytes(1, [...text(1, "7"), ...number(2, 30_000)]), ...result])),
+        ])))))
+        const endHeldWait = (extra: number[] = []) => heldWait(3, bytes(2, bytes(4, bytes(2, [...text(1, "7"), ...number(2, 30_000), ...extra]))))
         if (message.run_request) {
           requests.push(message.run_request as RunRequest)
           if (requests.length > (scenario === "followup-before-result" ? 2 : 1)) {
@@ -674,6 +681,12 @@ describe("checkpoint eligibility across host results", () => {
           send({ exec_server_message: { id: 1, [shellVariant]: { command: "echo first", tool_call_id: "first" } } })
         } else if (message.exec_client_message) {
           const id = (message.exec_client_message as { id: number }).id
+          if (scenario.startsWith("held-wait") && id === 51) {
+            if (scenario === "held-wait-timed-out") endHeldWait()
+            if (scenario === "held-wait-woken") endHeldWait(text(7, "user_message"))
+            stream.end()
+            return
+          }
           if (id >= 80) {
             const { write_result: write } = message.exec_client_message as { write_result?: { success?: unknown } }
             spilled.push(!write ? "read" : write.success ? "success" : "error")
@@ -812,6 +825,7 @@ describe("checkpoint eligibility across host results", () => {
               send({ exec_server_message: { id: 60, read_args: { path: "shot.png", tool_call_id: "second" } } })
               send({ exec_server_message: { id: 2, subagent_args: { tool_call_id: "second", prompt: args.prompt, subagent_type: "generalPurpose" } } })
             } else {
+              if (scenario.startsWith("held-wait")) heldWait(2)
               started("second", "echo second")
               send({ exec_server_message: { id: 2, [shellVariant]: { command: "echo second", tool_call_id: "second" } } })
             }
@@ -823,6 +837,25 @@ describe("checkpoint eligibility across host results", () => {
             }
             // The Run can drop before Cursor closes the last call.
             if (scenario !== "announced-open") completed("second", "echo second")
+            if (scenario.startsWith("held-wait")) {
+              const held = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!
+              const env = held.requestContext.env as { project_folder: string }
+              const record = path.join(env.project_folder, "terminals", "7.txt")
+              fs.mkdirSync(path.dirname(record), { recursive: true })
+              fs.writeFileSync(record, scenario === "held-wait-shell-ended"
+                ? "---\npid: 7\nstatus: succeeded\n---\nJOB-DONE\n---\nexit_code: 0\nelapsed_ms: 10\nended_at: 2026-12-26T00:00:00.000Z\n---\n" : "running\n")
+              if (scenario.endsWith("lost-reply")) {
+                held.stream.write = () => { throw Object.assign(new Error("Stream closed"), { code: "ERR_HTTP2_STREAM_ERROR" }) }
+              }
+              if (scenario === "held-wait-text-lost-reply") send({ interaction_update: { text_delta: { text: "new output" } } })
+              for (const poll of [50, 51]) {
+                send({ exec_server_message: { id: poll, read_args: { path: record,
+                  tool_call_id: scenario === "held-wait-own-read" ? `read-${poll}` : "wait" } } })
+              }
+              // Otherwise the cut follows the second reply, or needs none: the reply itself fails.
+              if (scenario === "held-wait-cut") stream.end()
+              return
+            }
             // A poll after the last result belongs to the cut step itself, so the rebuild would lose it.
             if (scenario === "terminal-poll-after-result") {
               const env = sessionManager.findOpenByOpenCodeSessionId(`ses_result_history_${scenario}`)!.requestContext.env as { project_folder: string }
@@ -942,6 +975,9 @@ describe("checkpoint eligibility across host results", () => {
           || scenario === "soft-denied-background"
           // A wait that timed out, or a sleep that ran its whole length, told the model nothing history lacks.
           || scenario === "await-sleep" || scenario === "await-timed-out" || scenario === "await-named-poll"
+          // Polls of a wait that is still open, or that timed out, told the model nothing, replied to or not.
+          || scenario === "held-wait" || scenario === "held-wait-cut" || scenario === "held-wait-timed-out"
+          || scenario === "held-wait-lost-reply" || scenario === "held-wait-text-lost-reply"
           || scenario === "summarized" || scenario === "text-message-id"
           || scenario === "spill-write" || scenario === "spill-write-failed"
           || scenario === "spill-write-after-result" || scenario === "spill-write-cut") {
@@ -964,7 +1000,7 @@ describe("checkpoint eligibility across host results", () => {
           }
           expect(text).toContain("Do not repeat completed work")
           // Shown output stays on screen; the rebuilt step continues it.
-          if (scenario === "new-output") expect(text).toContain("<interrupted_reply>\nnew output\n</interrupted_reply>")
+          if (scenario === "new-output" || scenario === "held-wait-text-lost-reply") expect(text).toContain("<interrupted_reply>\nnew output\n</interrupted_reply>")
           else expect(text).not.toContain("<interrupted_reply>")
         } else if (scenario === "oversized") {
           // The host compacts on this context overflow instead of retrying.
@@ -1447,14 +1483,13 @@ describe("checkpoint eligibility across host results", () => {
         if (mode === "running-held") {
           const open = sessionManager.findOpenByOpenCodeSessionId(key)!
           runStream!.write(frame(abortId(2)))
-          for (let i = 0; i < 200 && !open.pending.get(2)?.aborted; i++) await new Promise(resolve => setTimeout(resolve, 5))
-          expect(open.pending.get(2)?.aborted).toBe(true)
+          await waitUntil(() => open.pending.get(2)?.aborted === true)
           // Cursor closes the stream after aborting step 2; host still delivers step 2's result to doStream.
           runStream!.end()
         } else if (mode === "malformed-held") {
           const open = sessionManager.findOpenByOpenCodeSessionId(key)!
           runStream!.write(frame(abortExtraField(2)))
-          for (let i = 0; i < 200 && (open.heldFrames?.length ?? 0) === 0; i++) await new Promise(resolve => setTimeout(resolve, 5))
+          await waitUntil(() => (open.heldFrames?.length ?? 0) > 0)
           expect(open.pending.get(2)?.aborted).toBeUndefined()
           expect(open.heldFrames?.length).toBe(1)
         }
@@ -3045,8 +3080,7 @@ describe("a Run lost while the host ran its call", () => {
           connection.destroy()
           connection = connect()
         } else first.end()
-        for (let i = 0; i < 500 && !held.closed; i++) await new Promise((resolve) => setTimeout(resolve, 2))
-        expect(held.closed).toBe(true)
+        await waitUntil(() => held.closed)
         expect(sessionManager.classify(held.sessionId, 2)).toEqual({ kind: "terminal", reason: how === "error" ? "remote-error" : "remote-clean-close" })
       }
       await test({ model, options, prompt, requests, key, second, lose })
@@ -3297,9 +3331,8 @@ describe("follow-up checkpoint arrival", () => {
           await reopen(text, signal)
           // Force the replacement's frames into the transport queue while the
           // caller still awaits reopen (as while draining the previous stream).
-          for (let i = 0; i < 100 && lastFrameArrival() === before; i++) await Bun.sleep(1)
-          arrivedBeforeReopenReturned = lastFrameArrival() > before
-          expect(arrivedBeforeReopenReturned).toBe(true)
+          await waitUntil(() => lastFrameArrival() > before)
+          arrivedBeforeReopenReturned = true
         }
         firstRun!.write(frame(encodeMessage("AgentServerMessage", { interaction_update: { turn_ended: {} } })))
       }

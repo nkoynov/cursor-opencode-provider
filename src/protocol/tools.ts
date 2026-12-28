@@ -206,7 +206,7 @@ export type AliasedToolCatalog = {
 export type ToolServerIdentity = {
   /** Cursor MCP server id / provider_identifier (e.g. opencode, github). */
   server: string
-  /** Bare tool name inside that server (Cursor McpArgs.tool_name). */
+  /** Unambiguous tool name inside that server (Cursor McpArgs.tool_name). */
   toolName: string
   /** Full OpenCode tool id used for local execution (e.g. github_create_pull_request). */
   opencodeName: string
@@ -244,7 +244,7 @@ export function resolveToolServerIdentity(
     const bare = opencodeName.slice(prefix.length)
     return {
       server,
-      // Fork: `mcpRealToolName` takes `slack_read` of server `slack` for a full id, so `slack_slack_read` keeps its own.
+      // `mcpRealToolName` takes `slack_read` of server `slack` for a full id, so `slack_slack_read` keeps its own.
       toolName: bare.startsWith(prefix) ? opencodeName : bare,
       opencodeName,
     }
@@ -271,7 +271,7 @@ export function cursorCatalogToolIdentity(
  * Builtins and unknown plugin/custom tools are advertised under the synthetic
  * default server (`opencode`). Tools whose prefixes match configured MCP
  * servers keep those server ids (`github`, …). Composite `name` is
- * `<server>-<bareTool>`; local execution still uses the full OpenCode id
+ * `<server>-<toolName>`; local execution still uses the full OpenCode id
  * reconstructed in `mcpRealToolName`. Emit in advertised order — the epoch
  * catalog owns canonicalization; sorting here would insert on grow.
  */
@@ -350,7 +350,10 @@ const COLLISION_SAFE_ALIASES = new Set([
  * native UI-bound WebSearch/WebFetch interactions. Exact host tools win; a
  * flattened MCP suffix is accepted only when it identifies one unique tool.
  */
-export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedToolCatalog {
+export function buildCustomWebToolAliases(
+  tools: OpencodeToolDef[],
+  knownMcpServers: readonly string[] = [],
+): AliasedToolCatalog {
   const aliases = new Map<string, string>()
   const ambiguous = new Map<string, string[]>()
   const replacements = new Map<string, string>()
@@ -374,6 +377,10 @@ export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedTool
     }
 
     const original = candidates[0]!.name
+    // A real tool called custom_websearch on the same server already owns
+    // that wire identity. Keep both host names in this case.
+    const { server } = resolveToolServerIdentity(original, "opencode", knownMcpServers)
+    if (server !== "opencode" && tools.some(tool => tool.name === `${server}_${rule.alias}`)) continue
     aliases.set(rule.alias, original)
     replacements.set(original, rule.alias)
   }
@@ -391,9 +398,12 @@ export function buildCustomWebToolAliases(tools: OpencodeToolDef[]): AliasedTool
 export function resolveCustomWebToolAlias(
   toolName: string,
   aliases: ToolAliasRegistry | undefined,
+  hostNames?: ReadonlySet<string>,
 ): string {
   const direct = aliases?.get(toolName)
   if (direct) return direct
+  // A suffix alone must never redirect an exact MCP id to a different tool.
+  if (hostNames?.has(toolName)) return toolName
   for (const [alias, original] of aliases ?? []) {
     if (toolName.endsWith(`_${alias}`)) return original
   }
@@ -816,8 +826,8 @@ export function remapNativeSubagentForCatalog(
         agent: subagentType,
         description,
         prompt,
+        // OpenCode 2 always runs a subagent in the background and takes no `background` input.
         ...(resumeAgentId ? { sessionID: resumeAgentId } : {}),
-        ...(parsed.args.background === true ? { background: true } : {}),
       }
     : {
         description,
@@ -1521,6 +1531,7 @@ export function rejectPartialReadMutation(parsed: ParsedExecRequest): void {
 export function parseExecServerMessage(
   msg: Record<string, unknown>,
   dialect: HostToolDialect = OPENCODE_1_TOOL_DIALECT,
+  descriptors?: ReadonlyArray<Record<string, unknown>>,
 ): ParsedExecRequest | undefined {
   const id = msg.id as number | undefined
   if (id === undefined) return undefined
@@ -1607,7 +1618,10 @@ export function parseExecServerMessage(
       args,
       resultField,
       resultMetadata: cursorSubagentType
-        ? { cursor_subagent_type: cursorSubagentType }
+        ? {
+            cursor_subagent_type: cursorSubagentType,
+            ...(raw.run_in_background === true ? { run_in_background: true } : {}),
+          }
         : undefined,
       localError:
         prompt && cursorSubagentType
@@ -1621,8 +1635,18 @@ export function parseExecServerMessage(
     // tool name (Cursor's model may have shortened "opencode-read" → "read") and
     // decode the argument map back into JSON for opencode to execute.
     const m = (msg.mcp_args as Record<string, unknown>) ?? {}
+    const name = mcpCallToolName(m, descriptors)
+    if (!name) return {
+      id, execId, toolName: "mcp", args: {}, resultField,
+      localError: "The combined MCP name is ambiguous or conflicts with its server. Supply provider_identifier and tool_name.",
+    }
     const rawArgs = decodeMcpArgs(m.args)
-    const mapped = mapCursorArgsToOpencode(mcpRealToolName(m), rawArgs, "mcp_args", dialect)
+    const mapped = mapCursorArgsToOpencode(name, rawArgs, "mcp_args", dialect)
+    // A direct host shell call that backgrounds itself needs its handle tracked
+    // so AwaitShell can resolve the numeric id the result reports. The command
+    // itself is forwarded unchanged: only the handle is recorded.
+    const backgroundShell = mapped.toolName === dialect.shellTool && mapped.args.background === true
+      && typeof mapped.args.command === "string"
     return {
       id,
       execId,
@@ -1631,7 +1655,13 @@ export function parseExecServerMessage(
       resultField,
       ...(mapped.toolName === "read"
         ? { resultMetadata: readRequestResultMetadata(rawArgs, mapped.args) }
-        : {}),
+        : backgroundShell
+          ? { resultMetadata: {
+              mcp_shell: true,
+              command: mapped.args.command,
+              working_directory: typeof mapped.args.workdir === "string" ? mapped.args.workdir : "",
+            } }
+          : {}),
     }
   }
 
@@ -2045,6 +2075,27 @@ export function preferCorrelatedTaskDescription(
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * A dash can belong to either half of a combined name. Resolve the name
+ * exactly as advertised before falling back to legacy spellings. Never let
+ * catalog order or a permission change break a tie between two servers.
+ */
+export function mcpCallToolName(
+  args: Record<string, unknown>,
+  descriptors?: ReadonlyArray<Record<string, unknown>>,
+): string | undefined {
+  if (!args.tool_name && args.name && descriptors) {
+    const matches = descriptors.filter(d => d.name === args.name && d.tool_name)
+    if (matches.length) {
+      const candidates = args.provider_identifier
+        ? matches.filter(d => d.provider_identifier === args.provider_identifier)
+        : matches
+      return candidates.length === 1 ? mcpRealToolName(candidates[0]!) : undefined
+    }
+  }
+  return mcpRealToolName(args)
 }
 
 /**
@@ -2520,17 +2571,6 @@ export function buildUnsupportedExecDeny(input: {
             id: execId,
             local_execution_time_ms: 0,
             redacted_read_result: { error: { path: "", error: reason } },
-          },
-        }),
-      )
-      break
-    case "subagent_await_result":
-      frames.push(
-        encodeMessage("AgentClientMessage", {
-          exec_client_message: {
-            id: execId,
-            local_execution_time_ms: 0,
-            subagent_await_result: { error: { error: reason } },
           },
         }),
       )
@@ -3651,6 +3691,15 @@ export function buildTypedExecResult(
       }
     }
     case "subagent_result": {
+      // A launch has no final message, as in Cursor CLI: the host's launch text is
+      // not the child's answer. The id is from OpenCode 2's structured receipt.
+      if (!error && typeof resultMetadata?.hostChildID === "string") {
+        return { success: {
+          agent_id: resultMetadata.hostChildID, tool_call_count: 0, background_reason: BACKGROUND_AGENT_REQUEST,
+          // Cursor IDE names the transcript here; Cursor CLI leaves it out.
+          ...(typeof resultMetadata.hostTranscriptPath === "string" ? { transcript_path: resultMetadata.hostTranscriptPath } : {}),
+        } }
+      }
       const task = parseOpenCodeTaskOutput(output)
       if (error || task.state === "error") {
         return {
@@ -3660,14 +3709,21 @@ export function buildTypedExecResult(
           },
         }
       }
+      if (task.state === "running") {
+        // OpenCode 1.x also returns a foreground task the user moved to the background.
+        return { success: {
+          agent_id: task.agentId ?? "",
+          tool_call_count: 0,
+          background_reason: resultMetadata?.run_in_background === true
+            ? BACKGROUND_AGENT_REQUEST : BACKGROUND_USER_REQUEST,
+        } }
+      }
       return {
         success: {
           agent_id: task.agentId ?? "",
           ...(task.message !== undefined ? { final_message: task.message } : {}),
           tool_call_count: 0,
-          // OpenCode marks an asynchronous launch as state="running". Cursor's
-          // canonical USER_REQUEST enum value is 2; foreground/default is 0.
-          background_reason: task.state === "running" ? 2 : 0,
+          background_reason: 0,
         },
       }
     }
@@ -3676,6 +3732,21 @@ export function buildTypedExecResult(
       if (error) return { error: { error } }
       return { success: { content: output } }
   }
+}
+
+/** Cursor's `SubagentBackgroundReason`: who put the subagent in the background. Cursor tells the model. */
+const BACKGROUND_AGENT_REQUEST = 1
+const BACKGROUND_USER_REQUEST = 2
+
+/**
+ * What OpenCode told the model when it put a subagent in the background: do not
+ * poll or duplicate its work, and its report arrives by itself. The launch reply
+ * has no field for it, so it rides on that result as hook context.
+ */
+export function backgroundLaunchNote(output: string, resultMetadata?: Record<string, unknown>): string | undefined {
+  if (typeof resultMetadata?.hostChildID === "string") return output
+  const task = parseOpenCodeTaskOutput(output)
+  return task.state === "running" ? task.message : undefined
 }
 
 function parseOpenCodeTaskOutput(output: string): {

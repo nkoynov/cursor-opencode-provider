@@ -5,7 +5,7 @@ Run this checklist for changes to CreatePlan, SwitchMode, file-tool substitution
 ## Build/install preflight
 
 - [ ] For a release/version/tag only: follow the [pricing and changelog gate](../AGENTS.md#hard-stop--release--version-bump--tag-gate-non-optional); do not tag first and rely on publish CI
-- [ ] Provider: `bun test && bun run typecheck && bun run build`
+- [ ] Provider: `bun run test && bun run typecheck && bun run build`
 - [ ] Provider: `bun test test/architecture.test.ts` again **after** build (covers `dist/`)
 - [ ] For structural/OCP boundary changes, also build/test OCP and run its architecture checks after build
 - [ ] `git diff --check` in each affected repository
@@ -33,6 +33,9 @@ operator's store. Enable provider debug logs for each run.
    Run and the response completes without `provider.no-route`.
 2. Repeat with the populated cache and compare startup with the cold run.
    Continue a conversation to verify checkpoint and frozen context continuity.
+   With a cache younger than 24 hours, reload and confirm a model or effort
+   level that Cursor now lists appears in the picker. A failed recheck must
+   leave the cached models visible.
 3. Delay AvailableModels and publication independently. Activation must remain
    pending until both finish, bounded by the readiness deadline. A pending
    GetServerConfig warmup must not postpone catalog readiness.

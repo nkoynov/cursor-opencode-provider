@@ -29,6 +29,7 @@ import type { CursorConversationTokenDetails } from "./protocol/token-details.js
 import type { HostToolRun, ModelSwitch } from "./model-fallback.js"
 import type { ContextEpoch } from "./context/epoch.js"
 import type { RunHistoryImages } from "./protocol/sent-history-images.js"
+import type { ChildTasks } from "./child-task.js"
 import type { StepOrderState } from "./step-order.js"
 import type { OpenCodeModelCost } from "./pricing.js"
 import type { RunCostEstimate } from "./billing.js"
@@ -387,7 +388,7 @@ export type CursorSession = {
    * continuity, but must never overwrite its stored checkpoint or blob store.
    */
   readOnlyConversation?: boolean
-  /** Fork: a request without tools beside the session's turns (title, summary). A Run that replaces it is one too. */
+  /** An isolated title, summary or reduced-catalog helper. Replacements keep its isolation. */
   sideRun?: boolean
   /** OpenCode session whose own or descendant activity renews tool leases. */
   openCodeSessionId?: string
@@ -415,7 +416,7 @@ export type CursorSession = {
   toolCatalog?: OpencodeToolDef[]
   /** Configured MCP server ids used to split flattened host tool names. */
   knownMcpServers?: string[]
-  /** The Run's configured plugin entries, so a held-Run context rebuild honours their opt-outs. */
+  /** The Run's plugin/plugins config entries, replayed on held-Run overlay growth. */
   configuredPlugins?: { plugin?: unknown[]; plugins?: unknown[] }
   stream: BidiStream
   frames: AsyncIterator<Frame>
@@ -479,6 +480,14 @@ export type CursorSession = {
   hostToolDialect?: HostToolDialect
   /** Spawnable host agents extracted from this turn's Task/Actor definition. */
   subagentCatalog?: HostSubagentCatalog
+  /** Reads this session's background children; OpenCode 2 only. */
+  childTasks?: ChildTasks
+  /** Cursor's open waits for a background child by exec id; calling one ends its wait as Cursor's abort does. */
+  childWaits?: Map<number, () => void>
+  /** Resume the current frame read's idle timer after the last child reply drains. */
+  resumeAfterChildWait?: () => void
+  /** Fork: when the last of them ended, from which heartbeat-only silence is timed. */
+  childWaitsEndedAt?: number
   /** Full RequestContext for exec #10 replies. */
   requestContext: Record<string, unknown>
   /**
@@ -656,6 +665,11 @@ export class SessionManager {
   private tombstones = new Map<string, Tombstone>()
   /** Fork: what a Run Cursor ended while host calls ran leaves for the rebuild from their results. */
   private lostRuns = new Map<string, LostRun>()
+  /**
+   * Helper Runs that asked for a host tool. Bounded by count and not by age: a
+   * host tool may run for hours, and its result must not reach the parent.
+   */
+  private sideRunIds = new Set<string>()
   /** Early-row tool call id → the exec that bound it. Bounded like the tombstones. */
   private toolCallRoutes = new Map<string, { sessionId: string; execId: number }>()
   private readonly now: () => number
@@ -796,7 +810,7 @@ export class SessionManager {
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
       const key = this.key(session.sessionId, execId)
       this.byExecId.delete(key)
-      this.putTombstone(key, "host-interrupted")
+      this.putTombstone(key, "host-interrupted", session)
     }
     session.pending.clear()
     session.deliveredExecIds = undefined
@@ -828,7 +842,7 @@ export class SessionManager {
       if (!pending.bridged && !pending.aborted && !pending.answered) continue
       if (pending.state === "claimed") continue
       const key = this.key(session.sessionId, execId)
-      this.putTombstone(key, "delivered")
+      this.putTombstone(key, "delivered", session)
       session.pending.delete(execId)
       this.byExecId.delete(key)
       settled++
@@ -1057,7 +1071,7 @@ export class SessionManager {
 
     pending.state = "delivered"
     if (pending.answered) session.answeredContinuation = true
-    this.putTombstone(key, "delivered")
+    this.putTombstone(key, "delivered", session)
     ;(session.deliveredExecIds ??= new Set()).add(execId)
     session.pending.delete(execId)
     this.byExecId.delete(key)
@@ -1079,7 +1093,7 @@ export class SessionManager {
     for (const execId of session.deliveredExecIds) {
       const key = this.key(session.sessionId, execId)
       if (this.getTombstone(key)?.reason === "delivered") {
-        this.putTombstone(key, "delivered", settled)
+        this.putTombstone(key, "delivered", session, settled)
       }
     }
     session.deliveredExecIds = undefined
@@ -1091,6 +1105,11 @@ export class SessionManager {
   ): SettledToolTurn | undefined {
     const settled = this.getTombstone(this.key(result.sessionId, result.execId))?.settled
     return settled && settled.hostSessionId === hostSessionId ? settled : undefined
+  }
+
+  /** A delayed result must rebuild the helper that requested it, even after its stream closed. */
+  wasSideRun(result: { sessionId: string }): boolean {
+    return this.sideRunIds.has(result.sessionId)
   }
 
   /** Find the live session awaiting one of the given exec ids. */
@@ -1108,7 +1127,7 @@ export class SessionManager {
     const s = this.byExecId.get(k)
     if (s) {
       s.pending.delete(execId)
-      this.putTombstone(k, "delivered")
+      this.putTombstone(k, "delivered", s)
       this.scheduleHardDeadline(s)
     }
     this.byExecId.delete(k)
@@ -1221,6 +1240,8 @@ export class SessionManager {
   ): void {
     if (session.closed) return
     session.closed = true
+    for (const abort of session.childWaits?.values() ?? []) abort()
+    session.childWaits?.clear()
     releaseRunAwaitShellCalls(session.sessionId)
     session.closeError = error ?? session.closeError ?? null
     trace(`sessionManager.close: reason=${reason} pendingCount=${session.pending.size} blobs=${session.blobs.size}`)
@@ -1269,7 +1290,7 @@ export class SessionManager {
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
       const key = this.key(session.sessionId, id)
       this.byExecId.delete(key)
-      if (this.isTerminalReason(reason)) this.putTombstone(key, reason)
+      if (this.isTerminalReason(reason)) this.putTombstone(key, reason, session)
     }
     session.pending.clear()
     session.deliveredExecIds = undefined
@@ -1454,8 +1475,16 @@ export class SessionManager {
   private putTombstone(
     key: string,
     reason: ContinuationTerminalReason | "delivered",
+    session: CursorSession,
     settled?: Tombstone["settled"],
   ): void {
+    if (session.sideRun) {
+      this.sideRunIds.delete(session.sessionId)
+      this.sideRunIds.add(session.sessionId)
+      while (this.sideRunIds.size > this.tombstoneLimit) {
+        this.sideRunIds.delete(this.sideRunIds.values().next().value!)
+      }
+    }
     this.tombstones.delete(key)
     this.tombstones.set(key, {
       reason,

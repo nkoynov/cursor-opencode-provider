@@ -10,6 +10,7 @@ import { resetUsageCacheForTests, usageAccountKey, type UsageState } from "../sr
 import { USAGE_CACHE_DIR } from "../src/shared.js"
 import { processShared } from "../src/process-shared.js"
 import { useTempHostCache } from "./host-cache.js"
+import { waitUntil } from "./wait-until.js"
 
 useTempHostCache()
 
@@ -117,14 +118,6 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 5))
 }
 
-async function until(done: () => boolean): Promise<void> {
-  const deadline = Date.now() + 10_000
-  while (!done()) {
-    if (Date.now() > deadline) throw new Error("timed out")
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 describe("cursor.usage RPC", () => {
   it("is skipped by a host without an RPC domain", async () => {
     const { ctx } = harness()
@@ -198,7 +191,7 @@ describe("cursor.usage RPC", () => {
       // File events arrive late or twice on some systems: the last state counts, and no usage follows it.
       expect(await setEnabled(a, false)).toEqual(OFF)
       expect(a.emitted.at(-1)).toEqual(OFF)
-      await until(() => b.emitted.at(-1)?.disabled === true)
+      await waitUntil(() => b.emitted.at(-1)?.disabled === true)
       expect(b.emitted.at(-1)).toEqual(OFF)
       a.emitted.length = b.emitted.length = 0
       expect(await get(b)).toEqual(OFF)
@@ -211,7 +204,7 @@ describe("cursor.usage RPC", () => {
       expect([...a.emitted, ...b.emitted].every((state) => state.disabled)).toBe(true)
 
       await setEnabled(b, true)
-      await until(() => a.emitted.at(-1)?.snapshot != null)
+      await waitUntil(() => a.emitted.at(-1)?.snapshot != null)
       expect(a.emitted.at(-1)?.snapshot?.plan).toEqual({ name: "Pro" })
 
       // A disposed Location follows nothing.
@@ -245,7 +238,9 @@ describe("cursor.usage RPC", () => {
       release()
       expect(await first).toEqual(OFF)
       await settle()
-      expect(h.emitted).toEqual([OFF])
+      // The switch's file event can repeat the same state.
+      expect(h.emitted.length).toBeGreaterThan(0)
+      expect(h.emitted.every((state) => state.disabled && state.snapshot === null)).toBe(true)
       await service.dispose()
     })
 
@@ -454,21 +449,18 @@ describe("cursor.usage RPC", () => {
     now += 31_000
     hold = true
     service.executionEnded("s")
-    await settle()
-    expect(tokens).toHaveLength(6)
+    await waitUntil(() => tokens.length === 6)
     // The login switches meanwhile; the second account's usage is shown.
     const switched = h.emitted.length
     h.token = second
     service.credentialChanged()
-    await settle()
     const shown = () => h.emitted.slice(switched).map(used)
-    expect(shown().at(-1)).toBe(90)
+    await waitUntil(() => shown().at(-1) === 90)
 
     // The slow read ends: it is read again for the second account, never shown as the first's.
     const before = shown().length
     release()
-    await settle()
-    expect(shown().length).toBeGreaterThan(before)
+    await waitUntil(() => shown().length > before)
     expect(new Set(shown())).toEqual(new Set([90]))
     await service.dispose()
   })
@@ -509,8 +501,7 @@ describe("cursor.usage RPC", () => {
       writeFile(file, JSON.stringify({ version: 1, updatedAt, snapshot: { ...snapshot, fetchedAt: updatedAt } }))
     await mkdir(path.dirname(file), { recursive: true })
     await write(Date.now() + 60_000)
-    const deadline = Date.now() + 8_000
-    while (h.emitted.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    await waitUntil(() => h.emitted.length > 0)
     expect(h.emitted).toHaveLength(1)
 
     h.token = undefined

@@ -104,7 +104,7 @@ Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) 
 
 Then use **browser login** (PKCE) or paste a legacy (`crsr_…`) or fine-grained (`grok_…`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). For a fine-grained key, select the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions).
 
-After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). OpenCode 2.x also rechecks the model catalog after expiry on host activity; a failed refresh keeps the last good catalog.
+After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). Startup and reload recheck Cursor's model list even when that file is still fresh. OpenCode 2.x also rechecks it after expiry on host activity. A failed refresh keeps the last good catalog.
 
 ### Paths (host cache)
 
@@ -209,6 +209,8 @@ One credential source, first wins: `getAccessToken` (renewable), then `accessTok
 
 Shell results, terminal files, and `agent-tools/` spills are covered in [OpenCode 1.x](docs/opencode-1.md#shell-failures-and-interruption) and [OpenCode 2.x](docs/opencode-2.md#feature-parity-vs-the-classic-plugin). On OpenCode 2.x, soft-background and spawn use the host shell tool with a synthetic AwaitShell view and filtered host completion notices; OpenCode 1.x keeps the classic supervisor fallback. Retry budgets and `CURSOR_ENDLESS_RETRIES` match Cursor CLI's Run loop with the same safety cutoffs (two stream-without-checkpoint resumes; a 180 s window for stalls with no host step between them). Unlike Cursor CLI, a Run that owes the host nothing and sends only heartbeats for 15 minutes (`continuation.heartbeatOnlyIdleMs`) after its last other frame, delivered result, finished upload, or the block of a Cursor-side AwaitShell, ends with `CURSOR_HEARTBEAT_ONLY_TIMEOUT` and is retried like a server failure (at most 3 per turn); the debug log notes every 5 minutes of such silence.
 
+The OpenCode 2.x plugin supplies `childTasks` to `createCursor` for [background subagent waits and transcripts](docs/opencode-2.md#background-subagents). A direct caller that omits it cannot look up child sessions.
+
 ## Environment variables
 
 | Variable | Description |
@@ -247,7 +249,7 @@ Docs index: [docs/README.md](docs/README.md). Review harness: [docs/review-harne
 bun install
 bun run build
 bun run typecheck
-bun test
+bun run test                # in parallel; a failure leaves its report in test-results/
 bun run test:node-http2
 bun run live-test           # needs CURSOR_API_KEY
 bun run generate:pricing && bun run check:pricing

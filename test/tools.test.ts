@@ -42,8 +42,8 @@ import {
   OPENCODE_2_TOOL_DIALECT,
   misplacedShellCommand,
 } from "../src/protocol/tools.js"
-import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
-import { advertisedToolNamesFromDescriptors } from "../src/protocol/tool-call-bridge.js"
+import { decodeMessage, decodeMessageSparse, encodeMessage } from "../src/protocol/messages.js"
+import { advertisedToolNamesFromDescriptors, parseDisplayToolCall } from "../src/protocol/tool-call-bridge.js"
 import { encodeJsonAsValue } from "../src/protocol/struct.js"
 
 /**
@@ -333,6 +333,14 @@ describe("custom web tool aliases", () => {
     ).toBe("brave-search_brave_web_search")
   })
 
+  it("keeps a server's own custom_websearch distinct from its web search alias", () => {
+    const tools = [{ name: "notes_notes_web_search" }, { name: "notes_custom_websearch" }]
+    const catalog = buildCustomWebToolAliases(tools, ["notes"])
+    expect(catalog.aliases.size).toBe(0)
+    expect(toolsToDescriptors(catalog.advertisedTools, "opencode", ["notes"]).map(d => d.tool_name))
+      .toEqual(["notes_notes_web_search", "custom_websearch"])
+  })
+
   it("fails closed for ambiguous search providers and preserves an existing custom alias", () => {
     const ambiguous = buildCustomWebToolAliases([
       { name: "brave_brave_web_search" },
@@ -481,11 +489,26 @@ describe("mcpRealToolName", () => {
 
   it("brings back a tool whose own name starts with its server's", () => {
     for (const name of ["slack_slack_read_channel", "slack_search", "linear_list_issues"]) {
-      const [descriptor] = toolsToDescriptors([{ name }], "opencode", ["slack", "linear"]) as Array<Record<string, string>>
+      const [descriptor] = toolsToDescriptors([{ name }], "opencode", ["slack", "linear"])
       expect(descriptor!.provider_identifier).toBe(name.split("_")[0]!)
       expect(mcpRealToolName(descriptor!)).toBe(name)
       expect(mcpRealToolName({ name: descriptor!.name })).toBe(name)
       expect(advertisedToolNamesFromDescriptors([descriptor!])).toEqual([name])
+    }
+  })
+
+  it("uses the same combined name for display and exec, independent of descriptor order", () => {
+    const tools = [{ name: "team-docs_list" }, { name: "team_docs-list" }]
+    const descriptors = toolsToDescriptors(tools, "opencode", ["team-docs", "team"])
+    const args = { name: "team-docs-list" }
+    const display = { mcp_tool_call: { args } }
+    expect(parseDisplayToolCall("call", display, undefined, [descriptors[0]!])?.preferredToolName)
+      .toBe("team-docs_list")
+    for (const catalog of [descriptors, descriptors.slice().reverse()]) {
+      expect(parseDisplayToolCall("call", display, undefined, catalog)).toBeUndefined()
+      expect(parseExecServerMessage({ id: 1, mcp_args: args }, undefined, catalog)?.localError).toContain("ambiguous")
+      expect(parseExecServerMessage({ id: 1, mcp_args: { ...args, tool_name: "list", provider_identifier: "team-docs" } },
+        undefined, catalog)?.toolName).toBe("team-docs_list")
     }
   })
 
@@ -1223,9 +1246,11 @@ describe("parseExecServerMessage", () => {
         description: "Inspect the MCP import bridge",
         prompt: "Inspect the MCP import bridge",
         sessionID: "ses_previous",
-        background: true,
       },
+      resultMetadata: { run_in_background: true },
     })
+    // OpenCode 2's `subagent` has no such input: it always runs in the background.
+    expect(parsed!.args.background).toBeUndefined()
     expect(parsed!.args.subagent_type).toBeUndefined()
     expect(parsed!.args.task_id).toBeUndefined()
   })
@@ -1490,6 +1515,59 @@ describe("parseExecServerMessage", () => {
     expect(parsed!.args).toEqual({ pattern: "TODO", path: "/src", include: "*.ts" })
   })
 
+  it("marks a direct MCP background shell call for handle tracking without wrapping it", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 12,
+      mcp_args: {
+        name: "opencode-shell",
+        tool_name: "shell",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "sleep 30"), mcpArgEntry("background", true)],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm, OPENCODE_2_TOOL_DIALECT)
+    expect(parsed!.toolName).toBe("shell")
+    expect(parsed!.args).toEqual({ command: "sleep 30", background: true })
+    expect(parsed!.resultField).toBe("mcp_result")
+    expect(parsed!.resultMetadata).toEqual({ mcp_shell: true, command: "sleep 30", working_directory: "" })
+  })
+
+  it("leaves a foreground direct MCP shell call untracked", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 13,
+      mcp_args: {
+        name: "opencode-shell",
+        tool_name: "shell",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "echo hi")],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm, OPENCODE_2_TOOL_DIALECT)
+    expect(parsed!.toolName).toBe("shell")
+    expect(parsed!.args).toEqual({ command: "echo hi" })
+    expect(parsed!.resultMetadata).toBeUndefined()
+  })
+
+  it("marks a direct MCP background bash call on the 1.x dialect", () => {
+    const bytes = encodeMessage("ExecServerMessage", {
+      id: 14,
+      mcp_args: {
+        name: "opencode-bash",
+        tool_name: "bash",
+        provider_identifier: "opencode",
+        args: [mcpArgEntry("command", "sleep 30"), mcpArgEntry("background", true)],
+      },
+    })
+    const esm = decodeMessage<any>("ExecServerMessage", bytes)
+    const parsed = parseExecServerMessage(esm)
+    expect(parsed!.toolName).toBe("bash")
+    expect(parsed!.args).toEqual({ command: "sleep 30", background: true })
+    expect(parsed!.resultField).toBe("mcp_result")
+    expect(parsed!.resultMetadata).toEqual({ mcp_shell: true, command: "sleep 30", working_directory: "" })
+  })
+
   it("MCP empty-pattern grep remaps to glob and keeps mcp_result", () => {
     const bytes = encodeMessage("ExecServerMessage", {
       id: 11,
@@ -1673,19 +1751,20 @@ describe("buildExecClientMessages", () => {
     })
   })
 
-  it("marks asynchronous OpenCode task launch as background USER_REQUEST", () => {
+  it.each([
+    ["AGENT_REQUEST when Cursor asked for it", { run_in_background: true }, 1],
+    ["USER_REQUEST when the user moved a foreground task", undefined, 2],
+  ] as const)("marks a background OpenCode 1.x task as %s, without its launch text as the answer", (_name, resultMetadata, reason) => {
     const frames = buildExecClientMessages({
       execId: 37,
       resultField: "subagent_result",
-      output: '<task id="ses_bg" name="explore" state="running">',
+      // OpenCode 1.19.6 packages/opencode/src/tool/task.ts `renderOutput` + BACKGROUND_STARTED.
+      output: '<task id="ses_bg" state="running">\n<summary>Background task started</summary>\n<task_result>\nThe task is working in the background.\n</task_result>\n</task>',
       toolName: "task",
+      resultMetadata,
     })
-    const success = decodeMessage<any>("AgentClientMessage", frames[0])
-      .exec_client_message.subagent_result.success
-    expect(success).toMatchObject({
-      agent_id: "ses_bg",
-      background_reason: 2,
-    })
+    const { success } = decodeMessageSparse<any>("AgentClientMessage", frames[0]!).exec_client_message.subagent_result
+    expect(success).toEqual({ agent_id: "ses_bg", tool_call_count: 0, background_reason: reason })
   })
 
   it("uses read_result success oneof (agent.v1), not flat content", () => {
