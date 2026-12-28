@@ -4396,11 +4396,19 @@ describe("opencode2 running tool tracking", () => {
     const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Write the essay" }] }]
     const start = { liveStart: 1, checkpoint: Uint8Array.of(1) }
     try {
-      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at: 1, owner: Symbol("copy") })
-      noteStoppedRequest("ses_undo", { checkpoint: start.checkpoint, held: false })
+      noteOpenRequest("ses_undo", prompt, prompt, { carried: undefined, at: 10, checkpoint: start.checkpoint })
+      noteStoppedRequest("ses_undo", 11)
+      expect(missingStoppedRequests("ses_undo", prompt, start)).toHaveLength(1)
+      const taken = (inboxID: string, text: string, created: number) =>
+        ({ type: "session.inbox.enqueued", created, data: { sessionID: "ses_undo", inboxID, item: { type: "user", delivery: "queue", payload: { text } } } })
+      const undone = (to: string, created: number) => ({ type: "session.revert.committed", created, data: { sessionID: "ses_undo", to } })
+      await withPluginEvents(
+        [taken("msg_1", "Write the essay", 9), taken("msg_2", "Thanks", 20), undone("msg_2", 30), { type: "session.created", data: { sessionID: "ses_undo_end" } }],
+        () => sessionActivity.lastActivityAt("ses_undo_end") !== undefined,
+      )
       expect(missingStoppedRequests("ses_undo", prompt, start)).toHaveLength(1)
       await withPluginEvents(
-        [{ id: "evt_undo", type: "session.revert.committed", created: Date.now(), data: { sessionID: "ses_undo", to: "msg_1" } }],
+        [undone("msg_1", 50)],
         () => missingStoppedRequests("ses_undo", prompt, start).length === 0,
       )
       expect(missingStoppedRequests("ses_undo", prompt, start)).toEqual([])

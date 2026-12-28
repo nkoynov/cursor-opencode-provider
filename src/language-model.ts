@@ -266,8 +266,8 @@ import {
   markStoppedMessages,
   missingStoppedRequests,
   noteOpenRequest,
-  noteOpenRequestLost,
   noteOpenSteers,
+  notePromptOfHost,
   noteStoppedCheckpoint,
   noteStoppedRequest,
   resetStoppedRequestsForTests,
@@ -2769,7 +2769,10 @@ async function doStreamImpl(
         hostPrompt, sessionKeyForCall, callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
       )
   if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
-  if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
+  if (withoutAnswered) {
+    callOptions = { ...callOptions, prompt: withoutAnswered }
+    notePromptOfHost(withoutAnswered, hostPrompt)
+  }
   const prompt = callOptions.prompt
   // Every Run this call opens resolves its own token, recovery Runs after a
   // long-held tool included. A held Run being continued keeps the token it was
@@ -4605,7 +4608,9 @@ async function startSession(
     }
     const asked = turnMessages.filter((message) => !isHostSummary(message))
     if (liveTurn) {
-      noteOpenRequest(sessionKey, prompt, asked, { carried: carriedEarlier, at: startOptions?.requestedAt ?? Date.now(), owner: thisCopy })
+      noteOpenRequest(sessionKey, prompt, asked, {
+        carried: carriedEarlier, at: startOptions?.requestedAt ?? Date.now(), checkpoint: conversationState,
+      })
     }
   }
   // Cursor's checkpoint holds the summary alone. Send what the host kept beside
@@ -4787,8 +4792,8 @@ async function startSession(
         part.type !== "file" || (!isPdfPart(part) && !part.mediaType.startsWith("video/"))) }
     : lastUser
   // A wake is not told of a stopped request, so its images wait for the message that is.
-  const untoldStopped = new Set(computesLiveTurn && conversationState?.length && turnMessages.length === 0
-    ? missingStoppedRequests(sessionKey, prompt, { liveStart, checkpoint: conversationState }).flatMap(({ messages }) => messages)
+  const untoldStopped = new Set(computesLiveTurn && turnMessages.length === 0
+    ? missingStoppedRequests(sessionKey, prompt, { liveStart, checkpoint: conversationState }).map(({ message }) => message)
     : [])
   const imageExtraction = resuming
     ? { images: [], hashes: [], duplicateCount: 0, omittedCount: 0 }
@@ -5862,12 +5867,7 @@ async function cancelRun(session: CursorSession, reason: string, opts?: { graceM
     }
   }
   trace(`host interrupt: Run sessionId=${session.sessionId} outcome=${outcome} afterMs=${Date.now() - startedAt}`)
-  if (session.openCodeSessionId && !session.readOnlyConversation) {
-    noteStoppedRequest(session.openCodeSessionId, {
-      checkpoint: getCheckpoint(session.conversationId),
-      held: !!session.requestCheckpointed,
-    })
-  }
+  if (session.openCodeSessionId) noteStoppedRequest(session.openCodeSessionId, startedAt)
   const saved = outcome === "turn-ended" || outcome === "cancelled"
   if (!saved) keepUndeliveredHostNotes(session)
   // No checkpoint holds the request, so the deferred notes it carried go with the next one, saved or not:
@@ -5950,15 +5950,8 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   hostInterrupts.set(openCodeSessionId, { at, reason })
   const open = sessionManager.openSessionsStoppedWith(openCodeSessionId)
   if (!compactingSessions.has(openCodeSessionId)) {
-    const conversationId = peekConversationId(openCodeSessionId)
-    const checkpoint = getCheckpoint(conversationId)
     // Stopped while the host waited to send a failed turn again: no Run reports it, in this copy or another.
-    if (open.length === 0 && conversationId && !sessionManager.hasOpenRunElsewhere(openCodeSessionId)) {
-      noteStoppedRequest(openCodeSessionId, {
-        checkpoint, held: !!checkpoint?.length && !hasLostRequest(openCodeSessionId), retryWait: { stoppedAt: at, owner: thisCopy },
-      })
-    }
-    if (hasLostRequest(openCodeSessionId)) noteOpenRequestLost(openCodeSessionId)
+    if (open.length === 0 && !sessionManager.hasOpenRunElsewhere(openCodeSessionId)) noteStoppedRequest(openCodeSessionId, at)
     dropLostRequest(openCodeSessionId)
   }
   for (const session of open) {
@@ -6166,7 +6159,7 @@ export async function drainSessionUntilTurnEnded(
           recordCheckpointedHostNotes(session, bytes)
           if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
           noteCheckpoint(session.openCodeSessionId, bytes)
-          if (!session.readOnlyConversation) noteStoppedCheckpoint(session.openCodeSessionId, bytes)
+          noteStoppedCheckpoint(session.openCodeSessionId, bytes)
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
@@ -6193,7 +6186,7 @@ export async function drainSessionUntilTurnEnded(
         keepUndeliveredHostNotes(session)
         // A cancelled turn's last checkpoint may not hold the request it cancelled.
         if (!cancelled) confirmRunImagesAtTurnEnd(session)
-        settleEarlySteers(session.openCodeSessionId, session.sessionId)
+        settleEarlySteers(session.openCodeSessionId, session.sessionId, cancelled)
         if (session.openCodeSessionId && !session.readOnlyConversation) clearActiveTurnRequest(session.openCodeSessionId)
         if (!cancelled) clearOpenRequest(session.openCodeSessionId)
         await saveTurnEnd()
@@ -7903,7 +7896,7 @@ export function continuationAfterEarlySteers(
   }
   noteOpenSteers(sessionKey!, prompt, [
     ...copies, ...added.map((steer, offset) => ({ index: newIndexes[offset]!, injectionId: steer.injectionId })),
-  ].sort((a, b) => a.index - b.index), { at: held.requestedAt ?? held.createdAt, owner: thisCopy })
+  ].sort((a, b) => a.index - b.index))
   trace(
     `continuation: ${results.length} trailing tool result(s) before ${steers.length} early steer(s) ` +
       `the held Run already has inboxIDs=${steers.map((steer) => steer.inboxID).join(",")} ` +
@@ -9517,7 +9510,7 @@ export async function pump(
         recordCheckpointedHostNotes(session, bytes)
         if (!session.readOnlyConversation) setCheckpoint(session.conversationId, bytes, observation)
         noteCheckpoint(session.openCodeSessionId, bytes)
-        if (!session.readOnlyConversation) noteStoppedCheckpoint(session.openCodeSessionId, bytes)
+        noteStoppedCheckpoint(session.openCodeSessionId, bytes)
         const accepted = !isPlanTurnEnding() && acceptResumeCheckpoint(session, bytes, frame)
         if (switchGuard && accepted) switchGuard.latestCheckpoint = Uint8Array.from(bytes)
         noteRunImageCheckpoint(session, bytes, frame)

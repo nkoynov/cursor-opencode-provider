@@ -31,7 +31,7 @@ import { resolveAgentUrl } from "./agent-url.js"
 import { unaryWorstCaseMs } from "./transport/connect.js"
 import { applyHostPromptEvent, applyHostToolEvent, sessionActivity } from "./activity.js"
 import { notifyHostInterrupt } from "./host-interrupt.js"
-import { noteHostRevert } from "./stopped-request.js"
+import { forgetHostMessages, forgetStoppedInboxMessage, noteHostMessage, noteHostRevert } from "./stopped-request.js"
 import {
   announceHostSteer,
   forgetEarlySteerOfInbox,
@@ -1165,7 +1165,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
       const id = payload?.sessionID
       if (typeof id !== "string") break
       sessionActivity.recordActivity(id)
-      if (typeof event.id === "string") noteHostRevert(id, event.id, typeof event.created === "number" ? event.created : Date.now())
+      if (typeof payload.to === "string") noteHostRevert(id, payload.to, typeof event.created === "number" ? event.created : Date.now())
       break
     }
     case "session.deleted": {
@@ -1175,6 +1175,7 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
         sessionActivity.removeSession(id)
         clearSessionTodos(id)
         forgetEarlySteers(id)
+        forgetHostMessages(id)
         clearActiveCursorMode(id)
         cancelHostAgentModeSwitch(id)
         for (const waiter of [...(switchReactionWaiters.get(id) ?? [])]) waiter.cancel()
@@ -1209,6 +1210,9 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
           if (text.startsWith(`<system-reminder>\n${prefix}`)) waiter.reacted()
         }
       }
+      if (typeof id === "string" && typeof payload?.inboxID === "string" && typeof payload.item?.payload?.text === "string") {
+        noteHostMessage(id, payload.inboxID, payload.item.payload.text, typeof event.created === "number" ? event.created : Date.now())
+      }
       const steer = inboxSteer(id, payload?.inboxID, payload?.item)
       if (!steer) break
       if (payload.item.delivery === "steer") announceInboxSteer(steer)
@@ -1229,7 +1233,10 @@ function applySessionActivity(event: any, onCredentialSwitch?: () => void): void
       if (id) sessionActivity.recordActivity(id)
       if (typeof payload?.inboxID !== "string") break
       takeQueuedSteer(payload.inboxID)
-      if (event.type === "session.inbox.cancelled" && typeof id === "string") forgetEarlySteerOfInbox(id, payload.inboxID)
+      if (event.type === "session.inbox.cancelled" && typeof id === "string") {
+        forgetEarlySteerOfInbox(id, payload.inboxID)
+        forgetStoppedInboxMessage(id, payload.inboxID)
+      }
       break
     }
     case "session.execution.succeeded":

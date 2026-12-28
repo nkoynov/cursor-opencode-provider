@@ -566,10 +566,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   Cursor's checkpoint lacks it, the user's next message tells the model once, in
   `<stopped_request>`; a wake doesn't. A history Cursor gets marks it in place, a
   compaction's import included. It is known by its text and the message before it, so
-  the same text sent again stays live, also after a compaction; OpenCode 2's
-  `session.revert.committed` forgets the latest one. A steer the Run took is one too.
-  Only the copy that sent the request records a Stop in the retry wait: the others
-  don't know the checkpoint.
+  the same text sent again stays live, also after a compaction. An undo
+  (`session.revert.committed`) forgets the requests from the message it names on. A
+  steer Cursor took is one too, also when OpenCode lists it only after the Stop.
   Memory only, and never part of the remembered request: an older build would send
   what a snapshot holds as a live request.
 - Host notes and detached media beside tool results continue that Run. Inject

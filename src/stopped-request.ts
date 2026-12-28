@@ -1,6 +1,6 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { createHash } from "node:crypto"
-import { findEarlySteer } from "./host-steer.js"
+import { carriesSteer, earlySteerRecords, findEarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
 import { processShared } from "./process-shared.js"
 import { isSystemReminder } from "./protocol/host-tail-note.js"
@@ -12,25 +12,32 @@ type Message = Prompt[number]
 type MessageRef = { text: string; nth: number; after: string }
 
 type HostRequest = {
-  messages: MessageRef[]
+  message: MessageRef
+  /** When the host took the message. */
+  at: number
   /** Text of an earlier failed request this one carried, which Cursor does not hold either. */
   carried?: string
 }
 
-type OpenRequest = HostRequest & {
+type OpenRequest = {
+  requests: HostRequest[]
+  /** When the host asked for the turn. */
   at: number
-  /** The copy of this package that sent it: only there is Cursor's checkpoint known. */
-  owner: symbol
-  /** Another copy heard of the Stop first, when Cursor was not known to hold the request. */
-  lost?: boolean
+  /** Cursor's latest checkpoint, and whether it came after the request. */
+  checkpointKey: string
+  held: boolean
   /** Messages the Run took while it worked. */
-  steers?: Array<{ injectionId: string; message: MessageRef }>
+  steers?: Array<HostRequest & { injectionId: string }>
 }
 
-type StoppedRequest = HostRequest & {
+type StoppedRequest = (HostRequest | {
+  /** A message Cursor took from the host's inbox, by its id there: the host lists it only with a later turn. */
+  inboxID: string
+  text: string
+  at: number
+}) & {
   /** Cursor's checkpoint holds it. */
   held: boolean
-  stoppedAt: number
 }
 
 type StoppedRecord = {
@@ -43,6 +50,7 @@ type StoppedRecord = {
 
 const MAX_SESSIONS = 1_024
 const MAX_REQUESTS = 16
+const MAX_MESSAGES = 256
 
 /**
  * Requests the user stopped, by OpenCode session id. In memory only: a build that does not know the record would send
@@ -51,8 +59,10 @@ const MAX_REQUESTS = 16
 const stoppedBySession = () => processShared("stopped-request.v1", () => new Map<string, StoppedRecord>())
 /** The request of the turn in progress, by OpenCode session id. */
 const openRequests = () => processShared("open-request.v1", () => new Map<string, OpenRequest>())
-/** The last undo handled per OpenCode session: every copy of this package hears of each. */
-const handledReverts = () => processShared("stopped-request-reverts.v1", () => new Map<string, string>())
+/** The messages the host took, by OpenCode session id and message id. */
+const hostMessages = () => processShared("host-messages.v1", () => new Map<string, Map<string, { at: number; textHash: string }>>())
+/** The host's own list, for a prompt some of its messages were left out of. */
+const hostPrompts = new WeakMap<Prompt, Prompt>()
 
 function setBounded<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key)
@@ -67,11 +77,17 @@ function firstText(message: Message): string {
   return message.content.flatMap((part) => part.type === "file" ? [part.filename ?? part.mediaType] : []).join("\n")
 }
 
+/** `prompt` is the host's without some messages: what a message follows is still read from the host's list. */
+export function notePromptOfHost(prompt: Prompt, host: Prompt): void {
+  hostPrompts.set(prompt, host)
+}
+
 function messageRef(prompt: Prompt, message: Message): MessageRef {
+  const host = hostPrompts.get(prompt) ?? prompt
   const text = firstText(message)
-  const index = prompt.indexOf(message)
-  const nth = prompt.slice(0, index).filter((candidate) => candidate.role === "user" && firstText(candidate) === text).length
-  const previous = prompt[index - 1]
+  const index = host.indexOf(message)
+  const nth = host.slice(0, index).filter((candidate) => candidate.role === "user" && firstText(candidate) === text).length
+  const previous = host[index - 1]
   // The host rewrites a system message between turns.
   const before = !previous || previous.role === "system" ? [] : [previous.role, firstText(previous),
     ...(typeof previous.content === "string" ? [] : previous.content.flatMap((part) => "toolCallId" in part ? [part.toolCallId] : []))]
@@ -80,36 +96,44 @@ function messageRef(prompt: Prompt, message: Message): MessageRef {
 
 function findMessage(prompt: Prompt, ref: MessageRef): Message | undefined {
   let nth = 0
-  const found = prompt.find((message) => message.role === "user" && firstText(message) === ref.text && nth++ === ref.nth)
-  return found && messageRef(prompt, found).after === ref.after ? found : undefined
+  const found = (hostPrompts.get(prompt) ?? prompt)
+    .find((message) => message.role === "user" && firstText(message) === ref.text && nth++ === ref.nth)
+  return found && prompt.includes(found) && messageRef(prompt, found).after === ref.after ? found : undefined
+}
+
+const textHash = (text: string) => createHash("sha256").update(text).digest("hex")
+
+/** When the host took a message with this text, or `at` when it did not say. */
+function takenAt(sessionKey: string, text: string, at: number): number {
+  const hash = textHash(text)
+  return [...hostMessages().get(sessionKey)?.values() ?? []].filter((message) => message.textHash === hash && message.at <= at).at(-1)?.at ?? at
 }
 
 /** The turn's own user messages, once its Run is about to open; none for a turn the user did not start. */
 export function noteOpenRequest(sessionKey: string, prompt: Prompt, own: readonly Message[], input: {
   carried: string | undefined
   at: number
-  owner: symbol
+  checkpoint: Uint8Array | undefined
 }): void {
-  if (own.length === 0) {
-    openRequests().delete(sessionKey)
-    return
-  }
-  const { carried, ...rest } = input
   setBounded(openRequests(), sessionKey, {
-    messages: own.map((message) => messageRef(prompt, message)), ...rest, ...(carried ? { carried } : {}),
+    requests: own.map((message, index) => {
+      const ref = messageRef(prompt, message)
+      return { message: ref, at: takenAt(sessionKey, ref.text, input.at), ...(index === 0 && input.carried ? { carried: input.carried } : {}) }
+    }),
+    at: input.at, checkpointKey: checkpointKey(input.checkpoint), held: false,
   })
 }
 
-/** Messages the turn's Run takes while it works; `at` and `owner` for a turn the user did not start. */
-export function noteOpenSteers(sessionKey: string, prompt: Prompt, steers: ReadonlyArray<{ index: number; injectionId: string }>, input: {
-  at: number
-  owner: symbol
-}): void {
-  const open: OpenRequest = openRequests().get(sessionKey) ?? { messages: [], ...input }
+/** Messages the turn's Run takes while it works. */
+export function noteOpenSteers(sessionKey: string, prompt: Prompt, steers: ReadonlyArray<{ index: number; injectionId: string }>): void {
+  const open = openRequests().get(sessionKey)
+  if (!open) return
   const known = new Set(open.steers?.map((steer) => steer.injectionId))
   open.steers = [...open.steers ?? [], ...steers.filter((steer) => !known.has(steer.injectionId))
-    .map(({ index, injectionId }) => ({ injectionId, message: messageRef(prompt, prompt[index]!) }))]
-  setBounded(openRequests(), sessionKey, open)
+    .map(({ index, injectionId }) => {
+      const message = messageRef(prompt, prompt[index]!)
+      return { injectionId, message, at: takenAt(sessionKey, message.text, Date.now()) }
+    })]
 }
 
 /** A steer Cursor has answered is no open request. */
@@ -125,74 +149,90 @@ export function clearOpenRequest(sessionKey: string | undefined): void {
   const open = sessionKey ? openRequests().get(sessionKey) : undefined
   if (!sessionKey || !open) return
   const steers = unansweredSteers(sessionKey, open)
-  if (steers.length > 0) openRequests().set(sessionKey, { messages: [], at: open.at, owner: open.owner, steers })
+  if (steers.length > 0) openRequests().set(sessionKey, { ...open, requests: [], steers })
   else openRequests().delete(sessionKey)
 }
 
-/** Before a copy of this package drops the lost request at a Stop: the owner of the turn may hear of the Stop later. */
-export function noteOpenRequestLost(sessionKey: string): void {
-  const open = openRequests().get(sessionKey)
-  if (open) open.lost = true
+export function noteHostMessage(sessionKey: string, messageId: string, text: string, at: number): void {
+  const messages = hostMessages().get(sessionKey) ?? new Map<string, { at: number; textHash: string }>()
+  messages.set(messageId, { at, textHash: textHash(text) })
+  if (messages.size > MAX_MESSAGES) messages.delete(messages.keys().next().value!)
+  setBounded(hostMessages(), sessionKey, messages)
 }
 
-/** The user took back the latest messages. One sent again after that is a new request, also with the same text. */
-export function noteHostRevert(sessionKey: string, eventId: string, at: number): void {
-  if (handledReverts().get(sessionKey) === eventId) return
-  setBounded(handledReverts(), sessionKey, eventId)
+export function forgetHostMessages(sessionKey: string): void {
+  hostMessages().delete(sessionKey)
+}
+
+/** The user withdrew a message the host had not listed yet. */
+export function forgetStoppedInboxMessage(sessionKey: string, inboxID: string): void {
+  const record = stoppedBySession().get(sessionKey)
+  if (record) record.requests = record.requests.filter((request) => !("inboxID" in request && request.inboxID === inboxID))
+}
+
+/** The user took back the message `to` and all after it. One of them sent again is a new request, also with the same text. */
+export function noteHostRevert(sessionKey: string, to: string, at: number): void {
+  // An unknown message is older than every request known here.
+  const from = hostMessages().get(sessionKey)?.get(to)?.at ?? 0
+  const stays = (request: { at: number }) => request.at < from || request.at > at
   const open = openRequests().get(sessionKey)
-  if (open && open.at <= at) {
-    openRequests().delete(sessionKey)
-    return
+  if (open) {
+    open.requests = open.requests.filter(stays)
+    open.steers = open.steers?.filter(stays)
   }
   const record = stoppedBySession().get(sessionKey)
-  if (record && record.requests.at(-1)!.stoppedAt <= at) record.requests.pop()
-  if (record?.requests.length === 0) stoppedBySession().delete(sessionKey)
+  if (record) record.requests = record.requests.filter(stays)
 }
 
-/** The user stopped the turn. `retryWait`: no Run of the turn is open to report it. */
-export function noteStoppedRequest(sessionKey: string, input: {
-  checkpoint: Uint8Array | undefined
-  held: boolean
-  retryWait?: { stoppedAt: number; owner: symbol }
-}): void {
+/** The user stopped the turn. */
+export function noteStoppedRequest(sessionKey: string, stoppedAt: number): void {
   const open = openRequests().get(sessionKey)
-  if (!open || (input.retryWait && (open.at >= input.retryWait.stoppedAt || open.owner !== input.retryWait.owner))) return
+  if (!open || open.at >= stoppedAt) return
   openRequests().delete(sessionKey)
-  const earlier = stoppedBySession().get(sessionKey)
-  const key = checkpointKey(input.checkpoint)
-  const stoppedAt = input.retryWait?.stoppedAt ?? Date.now()
-  const requests = [
-    ...(earlier?.requests ?? []).map((request) => ({ ...request, held: request.held && earlier!.checkpointKey === key })),
-    ...(open.messages.length > 0 ? [{
-      messages: open.messages, ...(open.carried ? { carried: open.carried } : {}),
-      held: input.held && !(input.retryWait && open.lost), stoppedAt,
-    }] : []),
-    ...unansweredSteers(sessionKey, open).map(({ message }) => ({ messages: [message], held: false, stoppedAt })),
-  ].slice(-MAX_REQUESTS)
-  if (requests.length > 0) setBounded(stoppedBySession(), sessionKey, { checkpointKey: key, requests, told: false })
+  const stopped: StoppedRequest[] = [
+    ...open.requests.map((request) => ({ ...request, held: open.held })),
+    ...unansweredSteers(sessionKey, open).map(({ message, at }) => ({ message, at, held: false })),
+    ...earlySteerRecords(sessionKey).filter((steer) => steer.delivered && !steer.answered && !steer.promoted)
+      .map(({ inboxID, text }) => ({ inboxID, text, at: takenAt(sessionKey, text, stoppedAt), held: false })),
+  ]
+  if (stopped.length === 0) return
+  const earlier = stoppedBySession().get(sessionKey)?.requests ?? []
+  setBounded(stoppedBySession(), sessionKey, {
+    checkpointKey: open.checkpointKey, requests: [...earlier, ...stopped].slice(-MAX_REQUESTS), told: false,
+  })
 }
 
-/** A Run of the session saved a checkpoint: it holds every stopped request the Run was told of. */
+/** A Run of the session saved a checkpoint: it holds the Run's request, and every stopped one the Run was told of. */
 export function noteStoppedCheckpoint(sessionKey: string | undefined, bytes: Uint8Array): void {
-  const record = sessionKey ? stoppedBySession().get(sessionKey) : undefined
+  if (!sessionKey) return
   const key = checkpointKey(bytes)
+  const open = openRequests().get(sessionKey)
+  if (open && key !== open.checkpointKey) {
+    open.checkpointKey = key
+    open.held = true
+  }
+  const record = stoppedBySession().get(sessionKey)
   if (!record || key === record.checkpointKey) return
   record.checkpointKey = key
   if (record.told) for (const request of record.requests) request.held = true
 }
 
 /** Requests Cursor lacks, oldest first. */
-type MissingRequests = ReadonlyArray<{ messages: readonly Message[]; carried?: string }>
+type MissingRequests = ReadonlyArray<{ message: Message; carried?: string }>
 
-type Located = { request: StoppedRequest; messages: Message[]; live: boolean }
+type Located = { request: HostRequest & { held: boolean }; message: Message; live: boolean }
 
 function locate(sessionKey: string, prompt: Prompt, liveStart: number): Located[] {
   const live = new Set(prompt.slice(liveStart))
+  const found = new Set<Message>()
   return (stoppedBySession().get(sessionKey)?.requests ?? []).flatMap((request) => {
-    const messages = request.messages.flatMap((ref) => findMessage(prompt, ref) ?? [])
+    const message = "message" in request ? findMessage(prompt, request.message)
+      : [...live].find((candidate) => candidate.role === "user" && !found.has(candidate) && carriesSteer(firstText(candidate), request.text))
     // Reverted or compacted away: the host dropped it.
-    if (messages.length < request.messages.length) return []
-    return [{ request, messages, live: live.has(messages.at(-1)!) }]
+    if (!message) return []
+    found.add(message)
+    const { held, at } = request
+    return [{ request: "message" in request ? request : { message: messageRef(prompt, message), at, held }, message, live: live.has(message) }]
   })
 }
 
@@ -204,7 +244,7 @@ export function stoppedLiveMessages(
   sessionKey: string | undefined, prompt: Prompt, liveStart: number, input?: { alone: boolean },
 ): ReadonlySet<Message> {
   if (!sessionKey) return new Set()
-  const stopped = new Set(locate(sessionKey, prompt, liveStart).filter(({ live }) => live).flatMap(({ messages }) => messages))
+  const stopped = new Set(locate(sessionKey, prompt, liveStart).filter(({ live }) => live).map(({ message }) => message))
   const newest = prompt.map((message) => stopped.has(message)).lastIndexOf(false)
   return input?.alone ? stopped : new Set(prompt.slice(liveStart, Math.max(liveStart, newest)).filter((message) => stopped.has(message)))
 }
@@ -212,10 +252,10 @@ export function stoppedLiveMessages(
 /** The host's messages with those of stopped requests marked in place, for a history sent to Cursor. */
 export function markStoppedMessages(sessionKey: string | undefined, prompt: Prompt): Prompt {
   if (!sessionKey) return prompt
-  const stopped = new Set(locate(sessionKey, prompt, prompt.length).flatMap(({ messages }) => messages))
+  const stopped = new Set(locate(sessionKey, prompt, prompt.length).map(({ message }) => message))
   if (stopped.size === 0) return prompt
   return prompt.map((message) => stopped.has(message)
-    ? { role: "user", content: [{ type: "text", text: stoppedRequestNote([{ messages: [message] }]) }] }
+    ? { role: "user", content: [{ type: "text", text: stoppedRequestNote([{ message }]) }] }
     : message)
 }
 
@@ -232,12 +272,12 @@ function standing(sessionKey: string, prompt: Prompt, input: RunStart): Located[
   const known = record.checkpointKey === checkpointKey(input.checkpoint)
   const skip = stoppedLiveMessages(sessionKey, prompt, input.liveStart)
   return locate(sessionKey, prompt, input.liveStart)
-    .filter(({ live, messages }) => !live || messages.some((message) => skip.has(message)))
+    .filter(({ live, message }) => !live || skip.has(message))
     .map((entry) => ({ ...entry, request: { ...entry.request, held: input.checkpoint?.length ? known && entry.request.held : !entry.live } }))
 }
 
 const missing = (requests: readonly Located[]): MissingRequests => requests.filter(({ request }) => !request.held)
-  .map(({ request, messages }) => ({ messages, ...(request.carried ? { carried: request.carried } : {}) }))
+  .map(({ request, message }) => ({ message, ...(request.carried ? { carried: request.carried } : {}) }))
 
 /** The stopped requests a Run started so lacks. */
 export function missingStoppedRequests(sessionKey: string | undefined, prompt: Prompt, input: RunStart): MissingRequests {
@@ -261,9 +301,9 @@ export function takeStoppedRequests(sessionKey: string, prompt: Prompt, input: R
   return input.tell ? missing(kept) : []
 }
 
-function attachmentLine(messages: readonly Message[]): string | undefined {
-  const files = messages.flatMap((message) => typeof message.content === "string" ? [] : message.content
-    .flatMap((part) => part.type === "file" ? [{ name: part.filename || part.mediaType, image: part.mediaType.startsWith("image/") }] : []))
+function attachmentLine(message: Message): string | undefined {
+  const files = typeof message.content === "string" ? [] : message.content
+    .flatMap((part) => part.type === "file" ? [{ name: part.filename || part.mediaType, image: part.mediaType.startsWith("image/") }] : [])
   const names = (image: boolean) => files.filter((file) => file.image === image).map((file) => file.name).join(", ")
   return [
     names(true) && `[Attached image: ${names(true)}]`,
@@ -271,10 +311,10 @@ function attachmentLine(messages: readonly Message[]): string | undefined {
   ].filter(Boolean).join("\n") || undefined
 }
 
-function requestText(messages: readonly Message[], carried?: string): string {
-  const own = messages.map((message) => typeof message.content === "string" ? message.content : message.content
-    .flatMap((part) => part.type === "text" && !isSystemReminder(part.text) ? [part.text] : []).join("\n"))
-  return [carried, ...own, attachmentLine(messages)].filter(Boolean).join("\n\n")
+function requestText(message: Message, carried?: string): string {
+  const own = typeof message.content === "string" ? message.content : message.content
+    .flatMap((part) => part.type === "text" && !isSystemReminder(part.text) ? [part.text] : []).join("\n")
+  return [carried, own, attachmentLine(message)].filter(Boolean).join("\n\n")
 }
 
 /** What the model hears of requests the user stopped. */
@@ -284,12 +324,12 @@ export function stoppedRequestNote(requests: MissingRequests): string {
   return `<stopped_request>\nThe user sent ${many ? "these messages" : "this message"} earlier and then stopped you. `
     + `${many ? "They are" : "It is"} here only so that you know what was asked. Do not act on ${many ? "them" : "it"} `
     + "unless the user's message below asks you to. Work you had begun is not listed here and may have left changes.\n"
-    + requests.map(({ messages, carried }) => `<message>\n${requestText(messages, carried)}\n</message>`).join("\n")
+    + requests.map(({ message, carried }) => `<message>\n${requestText(message, carried)}\n</message>`).join("\n")
     + "\n</stopped_request>"
 }
 
 export function resetStoppedRequestsForTests(): void {
   stoppedBySession().clear()
   openRequests().clear()
-  handledReverts().clear()
+  hostMessages().clear()
 }

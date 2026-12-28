@@ -20,7 +20,8 @@ import { sessionManager } from "../src/session.js"
 import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
-import { noteHostRevert } from "../src/stopped-request.js"
+import { forgetStoppedInboxMessage, noteHostMessage, noteHostRevert, noteOpenRequest, noteStoppedRequest, stoppedLiveMessages } from "../src/stopped-request.js"
+import { announceHostSteer, earlySteerRecords, forgetEarlySteerOfInbox, recordEarlySteer, resetHostSteersForTests } from "../src/host-steer.js"
 import { hostReader } from "./host-reader.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
@@ -30,7 +31,7 @@ const SESSION = "ses_stopped_request"
 const SUMMARY = "The user greeted the assistant and discussed the project. All earlier details were summarized accurately for the next turn."
 const PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] as const
 type Request = { conversation_state?: Uint8Array
-  action: { user_message_action?: { user_message: { text: string; selected_context?: { selected_images?: unknown[] } } }; summarize_action?: object } }
+  action: { user_message_action?: { user_message: { text: string; selected_context?: { selected_images?: unknown[]; selected_documents?: unknown[] } } }; summarize_action?: object } }
 type Message = LanguageModelV3Prompt[number]
 type Part = Extract<Message, { role: "user" }>["content"][number]
 
@@ -39,9 +40,13 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "waits" | "switch"> = []
 let toolResults = 0
-let ending: "eof" | "checkpoint" | "echo" = "eof"
+let injected = 0
+let modelId = "composer-2.5"
+/** The held Run ends without taking what is injected. */
+let leavesSteers = false
+let ending: "eof" | "checkpoint" | "echo" | "ended" | "checkpoint+ended" = "eof"
 const savedProxy: Record<string, string | undefined> = {}
 
 const frame = (payload: Uint8Array, flags = 0) => {
@@ -92,15 +97,36 @@ beforeAll(async () => {
             send({ exec_server_message: { id: 1, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes" } } })
             if (does === "tool") setTimeout(() => stream.end(), 60)
           }
+          if (does === "waits") {
+            send({ interaction_update: { text_delta: { text: "Some text" } } })
+            send({ interaction_update: { tool_call_started: { call_id: "wait", tool_call: { tool_call_id: "wait", await_tool_call: { args: { task_id: "7", block_until_ms: 120_000 } } } } } })
+          }
+          if (does === "switch") {
+            send({ conversation_checkpoint_update: checkpoint(id) })
+            send({ interaction_update: { text_delta: { is_server_notice: true, text: "Switched to Claude Opus 4.8\nYour request hit a safety filter, and the conversation was automatically switched to Claude Opus 4.8." } } })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          }
           if (does !== "answer") return
           send({ conversation_checkpoint_update: checkpoint(id) })
           send({ interaction_update: { turn_ended: {} } })
           stream.end()
         } else if (message.exec_client_message) {
           toolResults++
+        } else if (message.conversation_action?.inject_context_action) {
+          injected++
+          const injectionId = message.conversation_action.inject_context_action.injection_id
+          if (!leavesSteers) send({ interaction_update: { context_injection_state: { injection_id: injectionId, state: { delivered: { step: 1 } } } } })
+          else {
+            send({ interaction_update: { tool_call_completed: { call_id: "notes", tool_call: { tool_call_id: "notes", read_tool_call: { result: { success: { content: "NOTES" } } } } } } })
+            send({ conversation_checkpoint_update: checkpoint(50 + id) })
+            send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          }
         } else if (message.conversation_action?.cancel_action) {
-          if (ending === "checkpoint") send({ conversation_checkpoint_update: checkpoint(100 + id) })
+          if (ending.startsWith("checkpoint")) send({ conversation_checkpoint_update: checkpoint(100 + id) })
           if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
+          if (ending.endsWith("ended")) send({ interaction_update: { turn_ended: {} } })
           stream.end()
         }
       }
@@ -125,7 +151,11 @@ afterEach(async () => {
   requests = []
   runs = []
   toolResults = 0
+  injected = 0
+  modelId = "composer-2.5"
+  leavesSteers = false
   ending = "eof"
+  resetHostSteersForTests()
 })
 
 afterAll(async () => {
@@ -135,18 +165,18 @@ afterAll(async () => {
   for (const key of PROXY_KEYS) if (savedProxy[key] !== undefined) process.env[key] = savedProxy[key]
 })
 
-async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unknown>, onText?: () => void) {
+async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unknown>, onText?: (text: string) => void) {
   cacheHttp2SessionForTests(ORIGIN, client)
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     nativeMedia: { pdfModels: ["composer-2.5"] } })
-    .languageModel("composer-2.5")
+    .languageModel(modelId)
   const { stream } = await model.doStream({ prompt, headers: { "x-opencode-session-id": SESSION }, providerOptions: { cursor: cursor ?? {} },
     tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
   let call: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
     if (step.value.type === "tool-call") call = step.value
-    if (step.value.type === "text-delta") onText?.()
+    if (step.value.type === "text-delta") onText?.(step.value.delta)
   }
   return call
 }
@@ -357,14 +387,140 @@ describe("a request the user stopped", () => {
   it("is a new request when sent again after an undo with another message behind it", async () => {
     await turn([user("Hello")])
     await stop([...HELLO, user("Write a poem")], "silent")
+    noteHostMessage(SESSION, "msg_essay", "Write the essay", Date.now())
     await stop([...HELLO, user("Write a poem"), user("Write the essay")], "silent")
-    const undone = Date.now()
     // Every loaded copy of this package hears of the same undo.
-    noteHostRevert(SESSION, "evt_1", undone)
-    noteHostRevert(SESSION, "evt_1", undone)
+    for (let copy = 0; copy < 2; copy++) noteHostRevert(SESSION, "msg_essay", Date.now())
     await turn([...HELLO, user("Write a poem"), user("Write the essay"), user("Make it short")])
     expect(live().block).toContain("<message>\nWrite a poem\n</message>\n</stopped_request>")
     expect(live().rest).toMatch(/^Write the essay\s+Make it short/)
+  })
+
+  it("is still not live after an undo of a later message, and forgotten with every message one undo takes back", async () => {
+    await turn([user("Hello")])
+    noteHostMessage(SESSION, "msg_poem", "Write a poem", Date.now())
+    await stop([...HELLO, user("Write a poem")], "silent")
+    await Bun.sleep(2)
+    noteHostMessage(SESSION, "msg_sum", "What is two plus two?", Date.now())
+    await turn([...HELLO, user("Write a poem"), user("What is two plus two?")])
+    noteHostRevert(SESSION, "msg_sum", Date.now())
+    await turn([...HELLO, user("Write a poem"), user("What is three plus three?")])
+    expect(live().rest).toStartWith("What is three plus three?")
+    await stop([...HELLO, user("Write a poem"), user("Write the essay")], "silent")
+    noteHostRevert(SESSION, "msg_poem", Date.now())
+    await turn([...HELLO, user("Write a poem"), user("Make it short")])
+    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Write a poem\s+Make it short/) })
+  })
+
+  it.each(["eof", "ended", "checkpoint+ended"] as const)("is known behind a steer the model had answered (%s)", async (how) => {
+    await turn([user("Hello")])
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_port", injectionId: "port", run: "earlier-run", text: "Use port 8080", delivered: true, checkpointed: true, answered: true })
+    const steer = user("Use port 8080")
+    ending = how
+    await stop([...HELLO, steer, user("Write the essay")], "silent")
+    expect(live().rest).not.toContain("Use port 8080")
+    await turn([...HELLO, steer, user("Write the essay"), user("What is two plus two?")])
+    expect(live().rest).toStartWith("What is two plus two?")
+    expect(live().block.includes("Write the essay")).toBe(how !== "checkpoint+ended")
+  })
+
+  it("is known by itself when only the message queued behind it is undone, or it comes behind a note", async () => {
+    await turn([user("Hello")])
+    noteHostMessage(SESSION, "msg_first", "Write a poem", Date.now())
+    await Bun.sleep(2)
+    noteHostMessage(SESSION, "msg_second", "Write the essay", Date.now())
+    await stop([...HELLO, user("Write a poem"), user("Write the essay")], "silent")
+    noteHostRevert(SESSION, "msg_second", Date.now())
+    await turn([...HELLO, user("Write a poem"), user("Make it short")])
+    expect(live().block).toContain("<message>\nWrite a poem\n</message>\n</stopped_request>")
+    expect(live().rest).toStartWith("Make it short")
+    const after = [...HELLO, user("Write a poem"), user("Make it short"), assistant("Some text"), NOTE, user("Write the essay")]
+    await stop(after, "silent")
+    await turn(after)
+    expect(live().block).toBe("")
+    expect(live().rest).toMatch(/BUILD-OK[^]*Write the essay/)
+  })
+
+  it("is told again when a later turn went back to a checkpoint without it", async () => {
+    modelId = "claude-opus-5-5"
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], "text")
+    const after = [...HELLO, user("Write the essay"), assistant("Some text"), user("Sensitive task")]
+    runs[2] = "switch"
+    let said = ""
+    await turn(after, undefined, (text) => { said += text })
+    expect(said).toContain("**Stopped:**")
+    await turn([...after, assistant(said), user("What did I ask before?")])
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+  })
+
+  it("is told with the one before it when Cursor saved neither, and without it when Cursor saved that one", async () => {
+    await turn([user("Hello")])
+    ending = "checkpoint"
+    await stop([...HELLO, user("Write a poem")], "silent")
+    ending = "eof"
+    const two = [...HELLO, user("Write a poem"), user("Write the essay")]
+    await stop(two, "silent")
+    await turn([...two, user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+    expect(live().block).not.toContain("Write a poem")
+  })
+
+  it("brings the failed request its turn carried", async () => {
+    await turn([user("Hello")])
+    runs[1] = "failtext"
+    await turn([...HELLO, user("Write a poem")]).catch(() => undefined)
+    const after = [...HELLO, user("Write a poem"), assistant("Some text")]
+    await stop([...after, user("Make it short")], "silent")
+    expect(live().rest).toMatch(/^Write a poem\s+Make it short/)
+    await turn([...after, user("Make it short"), user("What is two plus two?")])
+    expect(live().block).toMatch(/<message>\nWrite a poem\s+Make it short\n<\/message>/)
+  })
+
+  it.each([false, true])("covers a message Cursor took from the host's inbox, unless the user withdrew it (%p)", async (withdrawn) => {
+    await turn([user("Hello")])
+    runs[1] = "waits"
+    let said = false
+    const running = turn([...HELLO, user("Wait for the job")], undefined, () => { said = true }).catch(() => undefined)
+    await waitUntil(() => said && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+    await waitUntil(() => announceHostSteer({ sessionID: SESSION, inboxID: "msg_steer", text: "Also delete temp files" }) !== false)
+    await waitUntil(() => !!earlySteerRecords(SESSION)[0]?.delivered)
+    await interrupt()
+    await running
+    await settleRunSavesForTests()
+    if (withdrawn) {
+      forgetEarlySteerOfInbox(SESSION, "msg_steer")
+      forgetStoppedInboxMessage(SESSION, "msg_steer")
+    }
+    const next = [...HELLO, user("Wait for the job"), assistant("Some text"), user("Also delete temp files"), user("What is two plus two?")]
+    await turn(next)
+    expect(live().block.includes("Also delete temp files")).toBe(!withdrawn)
+    expect(live().rest.includes("Also delete temp files")).toBe(withdrawn)
+    await turn([...next, assistant("Some text"), user("Thanks")])
+    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Thanks/) })
+  })
+
+  it("covers a message sent as a follow-up Run because the first one ended without it", async () => {
+    fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+    await turn([user("Hello")])
+    runs[1] = "held"
+    runs[2] = "silent"
+    leavesSteers = true
+    const asked = [...HELLO, user("Read the notes")]
+    const call = await turn(asked)
+    const step: LanguageModelV3Prompt = [...asked,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call!.toolCallId, toolName: call!.toolName, input: JSON.parse(call!.input) }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call!.toolCallId, toolName: call!.toolName, output: { type: "text", value: "NOTES" } }] },
+      user("Also delete temp files")]
+    const running = turn(step).catch(() => undefined)
+    await waitUntil(() => requests.length === 3)
+    expect(live().rest).toStartWith("Also delete temp files")
+    await interrupt()
+    await running
+    await turn([...step, user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nAlso delete temp files\n</message>")
+    expect(live().block).not.toContain("Read the notes")
+    expect(live().rest).not.toContain("Also delete temp files")
   })
 
   it("is a new request when sent again after a compaction", async () => {
@@ -373,6 +529,31 @@ describe("a request the user stopped", () => {
     await turn([...HELLO, user("continue"), assistant("Some text")], COMPACTION)
     await turn([user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`), user("continue")])
     expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^continue/) })
+    await stop([...HELLO, user("Write the essay")], "silent")
+    await turn([user("<conversation-checkpoint>\nHistory.\n</conversation-checkpoint>"), user("Write the essay"), user("Make it short")])
+    expect(live().block).toBe("")
+    expect(live().rest).toMatch(/Write the essay\s+Make it short/)
+  })
+
+  it("is found again after the turn whose end retires the answered steer in front of it", async () => {
+    await turn([user("Hello")])
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_port", injectionId: "port", run: "earlier-run", text: "Use port 8080", delivered: true, checkpointed: true, answered: true })
+    const asked = [...HELLO, user("Use port 8080"), user("Write the essay")]
+    await stop(asked, "text")
+    const woken = [...asked, assistant("Some text"), NOTE]
+    await turn(woken)
+    expect(earlySteerRecords(SESSION)).toEqual([])
+    await turn([...woken, assistant("Some text"), user("What is two plus two?")])
+    expect(live().block).toContain("<message>\nWrite the essay\n</message>")
+  })
+
+  it("is only the turn that began before the Stop", () => {
+    const prompt = [user("Write the essay")]
+    noteOpenRequest(SESSION, prompt, prompt, { carried: undefined, at: 10, checkpoint: undefined })
+    noteStoppedRequest(SESSION, 10)
+    expect(stoppedLiveMessages(SESSION, prompt, 0, { alone: true }).size).toBe(0)
+    noteStoppedRequest(SESSION, 11)
+    expect(stoppedLiveMessages(SESSION, prompt, 0, { alone: true }).size).toBe(1)
   })
 
   it("does not come back through a compaction, whose import marks it", async () => {
@@ -383,7 +564,8 @@ describe("a request the user stopped", () => {
     expect(live().rest).not.toContain("Refactor everything")
   })
 
-  it("covers a message the stopped Run took while it worked", async () => {
+  it.each(["eof", "ended"] as const)("covers a message the stopped Run took while it worked (%s)", async (how) => {
+    ending = how
     fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
     await turn([user("Hello")])
     runs[1] = "held"
@@ -427,6 +609,8 @@ describe("a request the user stopped", () => {
     await settleRunSavesForTests()
     await turn([...next, user("Write a poem"), user("btw what is 2+2?")], BTW)
     expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^btw what is 2\+2\?/) })
+    await turn([...next, user("Write a poem"), user("What is three plus three?")])
+    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^What is three plus three\?/) })
   })
 
   it("keeps its image for the message that tells of it, also when it has no text", async () => {
@@ -441,5 +625,37 @@ describe("a request the user stopped", () => {
     await turn([...HELLO, asked, assistant("Some text"), NOTE, assistant("Some text"), user("What is two plus two?")])
     expect(live().block).toContain("[Attached image: shot.png]")
     expect(images()).toBe(1)
+  })
+
+  it("keeps its image over a wake before any checkpoint too", async () => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGM4ISdHEmIY1TCqYfhqAADkYgQQ60fIxgAAAABJRU5ErkJggg=="
+    const asked = user("What is this?", { type: "file", mediaType: "image/png", filename: "shot.png", data: png })
+    const images = () => requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length ?? 0
+    await stop([asked], "silent")
+    await turn([asked, NOTE])
+    expect(images()).toBe(0)
+    await turn([asked, NOTE, assistant("Some text"), user("What is two plus two?")])
+    expect(live().block).toContain("[Attached image: shot.png]")
+    expect(images()).toBe(1)
+  })
+
+  it("does not send its document along with the next message", async () => {
+    const asked: Message = user("Read this", { type: "file", mediaType: "application/pdf", filename: "report.pdf", data: Buffer.from("%PDF-1.4\n%%EOF").toString("base64") })
+    await turn([user("Hello")])
+    await stop([...HELLO, asked], "silent")
+    await turn([...HELLO, asked, user("What is two plus two?")])
+    expect(live().block).toContain("[Attached, but not included here: report.pdf]")
+    const documents = requests.map((request) => request.action.user_message_action!.user_message.selected_context?.selected_documents?.length ?? 0)
+    expect(documents).toEqual([0, 1, 0])
+  })
+
+  it("is told of in the retry wait too when it is only a file", async () => {
+    const asked: Message = { role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: Buffer.from("%PDF-1.4\n%%EOF").toString("base64") }] }
+    await turn([user("Hello")])
+    runs[1] = "fail"
+    await turn([...HELLO, asked]).catch(() => undefined)
+    await interrupt()
+    await turn([...HELLO, asked, user("What is two plus two?")])
+    expect(live().block).toContain("[Attached, but not included here: report.pdf]")
   })
 })
