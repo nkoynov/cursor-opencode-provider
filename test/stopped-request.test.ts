@@ -357,8 +357,11 @@ describe("a request the user stopped", () => {
     expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images).toHaveLength(1)
   })
   it("covers it for a separately loaded copy too, whichever copy hears of the Stop first", async () => {
-    const listeners = (globalThis as unknown as Record<symbol, Set<unknown>>)[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
+    const globals = globalThis as unknown as Record<symbol, unknown>
+    const listeners = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")] as Set<unknown>
+    const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")] as Map<string, unknown>
     const own = [...listeners]
+    const ownHandoffs = new Set(handoffs.keys())
     await import(`../src/language-model.js?copy=${crypto.randomUUID()}`)
     const others = [...listeners].filter((listener) => !own.includes(listener))
     expect(others).toHaveLength(1)
@@ -373,6 +376,7 @@ describe("a request the user stopped", () => {
       expect(live().block).toContain("<message>\nWrite the essay\n</message>")
     } finally {
       for (const listener of others) listeners.delete(listener)
+      for (const id of [...handoffs.keys()]) if (!ownHandoffs.has(id)) handoffs.delete(id)
     }
   })
 
