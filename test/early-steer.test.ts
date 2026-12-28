@@ -489,6 +489,15 @@ describe("host steer registry", () => {
     expect(matchEarlySteers("ses_registry", ["also check 3.ts"], (r) => r === a)).toEqual([a])
   })
 
+  it("goes by OpenCode's id when both sides have one, whatever the text", () => {
+    const steer = record({ text: "also check 3.ts" })
+    expect(matchEarlySteers("ses_registry", [{ id: "msg_other", text: steer.text }], () => true)).toEqual([])
+    expect(matchEarlySteers("ses_registry", [{ id: steer.inboxID, text: "Also check 3.ts, please" }], () => true)).toEqual([steer])
+    expect(matchEarlySteers("ses_registry", [{ text: steer.text }], () => true)).toEqual([steer])
+    const unnamed = record({ text: "then stop", inventedID: true })
+    expect(matchEarlySteers("ses_registry", [{ id: "msg_other", text: "then stop" }], () => true)).toEqual([unnamed])
+  })
+
   it("forgets an injection Cursor never accepted, but not one it delivered or one OpenCode no longer holds", () => {
     const lost = record({ text: "lost" })
     const delivered = record({ text: "delivered", delivered: true })
@@ -1528,7 +1537,9 @@ describe("steer restart and mixed-message regressions", () => {
       ...steer("ses_receipt_validation", "RECEIPT"), injectionId: "injection", run: "run",
       delivered: true, checkpointed: true, answered: true, hostTurn: "a".repeat(64),
     }
+    const unnamed: EarlySteer = { ...record, inventedID: true, injectionId: "injection-2", text: "UNNAMED" }
     expect(recordEarlySteer(record)).toBe(true)
+    expect(recordEarlySteer(unnamed)).toBe(true)
     const encoded = serializeEarlySteers(record.sessionID)
     await coldMemory()
     for (const invalid of ["{", "null", JSON.stringify({ version: 2, records: [record] }), JSON.stringify({ version: 1, records: [record, {}] })]) {
@@ -1538,7 +1549,7 @@ describe("steer restart and mixed-message regressions", () => {
     restoreEarlySteers("ses_another", encoded)
     expect(matchEarlySteers("ses_another", [record.text], () => true)).toEqual([])
     restoreEarlySteers(record.sessionID, encoded)
-    expect(matchEarlySteers(record.sessionID, [record.text], () => true)).toEqual([record])
+    expect(matchEarlySteers(record.sessionID, [record.text, unnamed.text], () => true)).toEqual([record, unnamed])
   })
 
   it("does not resend an answered steer after a simulated process restart before its host copy", async () => {

@@ -269,9 +269,6 @@ class Sequence {
   private latest: Array<[Entry, Status]> = []
   /** Names more than one message had, undone ones included: Cursor may hold the other one. */
   private readonly shared = new Set<string>()
-  private readonly midTurn = new Set<string>()
-  /** Has the words of an answered mid-turn message that was undone, whose copy it is taken for by its text. */
-  private readonly copies = new Set<string>()
   /** The user resumed its turn. */
   private readonly resumed = new Set<string>()
   /** Failed messages that a turn stopped later had in its text or history: they may be marked too. */
@@ -300,8 +297,7 @@ class Sequence {
     this.add(user(`<background-result kind="shell" id="sh_${this.seed}_${this.count}" state="completed" command="make">\nBUILD-OK\n</background-result>`), { note: true })
   }
 
-  private fault(kind: string, detail: string, same: readonly Entry[] = []): void {
-    if (same.some((entry) => this.copies.has(entry.id))) kind = `COPY-${kind}`
+  private fault(kind: string, detail: string): void {
     this.faults.push(`${kind} ${detail}`)
   }
 
@@ -326,23 +322,23 @@ class Sequence {
       const at = `${turn.label} run${run.id} ${name}[${same.map((entry) => entry.status ?? "own")}] held=${run.base ? holds : "-"} `
         + `live=${lives} told=${times(told, name)} seed=${times(seeded, name)} marks=${times(seededMarks, name)}`
       if (same.some((entry) => entry.note)) {
-        if (marks) this.fault("OWN-MARKED", at, same)
+        if (marks) this.fault("OWN-MARKED", at)
         continue
       }
-      if (marks > stopped + taken) this.fault(wanted ? "WANTED-MARKED" : stopped ? "STOPPED-TWICE" : "ANSWERED-OR-FAILED-MARKED", at, same)
+      if (marks > stopped + taken) this.fault(wanted ? "WANTED-MARKED" : stopped ? "STOPPED-TWICE" : "ANSWERED-OR-FAILED-MARKED", at)
       // Cursor has a picture sent before. A Run that goes on with the turn may have the request in its history.
       if (lives + (turn.first && !turn.resumed ? 0 : times(seeded, name)) < wanted && !((same[0]!.file || !turn.first || turn.resumed) && holds)) {
-        this.fault("WANTED-NOT-LIVE", at, same)
+        this.fault("WANTED-NOT-LIVE", at)
       }
-      if (turn.first ? lives > wanted + having("open") : lives && !wanted && !having("open")) this.fault(stopped ? "STOPPED-LIVE" : same[0]!.file ? "PICTURE-AGAIN" : having("open") ? "FAILED-TWICE" : "ANSWERED-LIVE", at, same)
-      if (!run.base && times(seeded, name) > same.length - having("stopped")) this.fault("STOPPED-UNMARKED", at, same)
-      if (!turn.asks && times(told, name) && !states.includes("open")) this.fault("WAKE-TOLD", at, same)
+      if (turn.first ? lives > wanted + having("open") : lives && !wanted && !having("open")) this.fault(stopped ? "STOPPED-LIVE" : same[0]!.file ? "PICTURE-AGAIN" : having("open") ? "FAILED-TWICE" : "ANSWERED-LIVE", at)
+      if (!run.base && times(seeded, name) > same.length - having("stopped")) this.fault("STOPPED-UNMARKED", at)
+      if (!turn.asks && times(told, name) && !states.includes("open")) this.fault("WAKE-TOLD", at)
       if (turn.asks && !holds && (pictures || times(run.images, name)) + times(live, name) + times(seeded, name) + marks < having("stopped", "open")) {
-        this.fault(having("open") ? any(this.heardLate) ? "FAILED-LOST-LATE" : any(this.resumed) ? "FAILED-LOST-RESUMED" : "FAILED-LOST" : "STOPPED-MISSING", at, same)
+        this.fault(having("open") ? any(this.heardLate) ? "FAILED-LOST-LATE" : any(this.resumed) ? "FAILED-LOST-RESUMED" : "FAILED-LOST" : "STOPPED-MISSING", at)
       }
       // Cursor may hold another message with the same words.
       if (holds && times(told, name) && !this.shared.has(name)) {
-        this.fault(any(this.delivered) ? "TOLD-THOUGH-HELD-DELIVERED" : any(this.unanswered) ? "TOLD-THOUGH-HELD-UNANSWERED" : "TOLD-THOUGH-HELD", at, same)
+        this.fault(any(this.delivered) ? "TOLD-THOUGH-HELD-DELIVERED" : any(this.unanswered) ? "TOLD-THOUGH-HELD-UNANSWERED" : "TOLD-THOUGH-HELD", at)
       }
     }
   }
@@ -406,7 +402,6 @@ class Sequence {
         const early = plan.early ? { id: `msg_${this.seed}_${++this.count}`, name: `REQ${this.count}` } : undefined
         takes = plan.takes
         if (early && own.length === 0) this.latest = []
-        if (early) this.midTurn.add(early.id)
         const behind: Entry | undefined = early && plan.delivers && plan.behind === "message"
           ? { id: `msg_${this.seed}_${++this.count}`, name: `REQ${this.count}`, message: user(`Do REQ${this.count} now`), status: "waiting" } : undefined
         for (const waits of [early, behind]) if (waits) noteSentMessage(SESSION, waits.id)
@@ -444,7 +439,6 @@ class Sequence {
           const steer = this.request()
           if (own.length === 0) this.latest = []
           own.push(steer)
-          this.midTurn.add(steer.id)
           this.log.push(`   sent mid-turn ${steer.name}`)
         }
         continue
@@ -461,7 +455,7 @@ class Sequence {
       break
     }
     const opened = runs.slice(start)
-    if (opened.length === 0 && asks) this.fault("WANTED-NO-RUN", label, own)
+    if (opened.length === 0 && asks) this.fault("WANTED-NO-RUN", label)
     opened.forEach((run, index) => this.check(run, before, states, { asks, first: index === 0, resumed, afterStop, label }))
   }
 
@@ -617,16 +611,14 @@ class Sequence {
     const at = sent.at(-1 - plan.back) ?? sent.at(-1)
     if (at === undefined) return
     await settleRunSavesForTests()
-    const { id, name, file, status } = this.history[at]!
-    const copied = this.copies.has(id) || (this.midTurn.has(id) && status === "done")
+    const { name, file } = this.history[at]!
     this.history = this.history.slice(0, at)
     const answers = this.history.map(({ message }) => message.role === "assistant" && !(message.content as Array<{ type: string }>).some((part) => part.type === "tool-call"))
     for (const entry of this.history.slice(answers.lastIndexOf(true) + 1)) if (entry.status === "done") {
       entry.status = "open"
       this.unanswered.add(entry.id)
     }
-    const again = this.request(op === "undo" ? undefined : name, op !== "undo" && file)
-    if (copied && op !== "undo") this.copies.add(again.id)
+    this.request(op === "undo" ? undefined : name, op !== "undo" && file)
     if (op === "resendmore") this.request()
     if (op === "resendwake") this.wake()
     return this.turn(plan, `${label} from ${name}`)
@@ -635,7 +627,6 @@ class Sequence {
 
 /** What stays as it was, one line each. */
 const ACCEPTED: Array<{ why: string; is: RegExp }> = [
-  { why: "the words of an answered mid-turn message, sent again after an undo, are taken for its copy", is: /^COPY-/ },
   { why: "a failed request can go out twice, listed by the host and carried by us", is: /^FAILED-TWICE/ },
   { why: "a resumed turn that fails with nothing of the user's live is not carried", is: /^FAILED-LOST-RESUMED/ },
   { why: "a failed request goes in front of the next message, also when an undo made the host list it again", is: /^ANSWERED-LIVE #\d+ (undo|resend)/ },
