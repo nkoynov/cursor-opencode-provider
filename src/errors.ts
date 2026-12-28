@@ -153,6 +153,11 @@ function statusForConnectCode(error: CursorProviderError): number {
   return CONNECT_CODE_HTTP_STATUS[error.code]!
 }
 
+/** Cursor refused the request itself (`invalid_argument` and the like), so the same request fails again. */
+export function isRequestFault(error: CursorProviderError): boolean {
+  return error.origin === "server" && !error.transient && error.code !== undefined && statusForConnectCode(error) < 500
+}
+
 /**
  * The error the host receives. Like Cursor CLI, a request Cursor declared not
  * retryable (see `cursorCliRetryable`), a spent/unsafe provider retry, or an

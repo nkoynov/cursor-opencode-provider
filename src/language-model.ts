@@ -387,6 +387,7 @@ import {
   CursorTransportError,
   cursorFailureKind,
   isHostLimitRefusal,
+  isRequestFault,
   failedAfterCursorAnswered,
   hostErrorResponseBody,
   hostFacingError,
@@ -3567,7 +3568,11 @@ export async function pumpWithRecovery(input: {
         attempt--
         continue
       }
-      if (!failure.transient) throw failure
+      if (!failure.transient) {
+        // The text can come from an earlier attempt of the step, which this one resumed.
+        if (answer.text && isRequestFault(failure)) failure.retryable ??= false
+        throw failure
+      }
       // Fork: a Cursor-side tool call this pass finished moved the Run on to a new step.
       if ((pumpedSession.stepActivityAt ?? 0) >= pumpStartedAt) retryBudget.lateFailures = undefined
       const streamedMs = Date.now() - Math.max(pumpStartedAt, pumpedSession.stepActivityAt ?? 0)
@@ -8186,7 +8191,7 @@ export async function pump(
       return failure
     }
     // Hosts send a turn again on an error that doesn't say whether it is final, which would repeat what this one showed or did.
-    if (failure.origin === "server" && !failure.transient && !replaySafety.untouched) failure.retryable ??= false
+    if (isRequestFault(failure) && !replaySafety.untouched) failure.retryable ??= false
     return replaySafety.applyTo(failure)
   }
   // Rotated whenever a span ends mid-Run, so a later span never reuses an ended
@@ -11036,7 +11041,8 @@ export async function pump(
         closeOpenSpans()
         // Closing the spans can show buffered reasoning, which counts as output.
         const refused = verdict && (verdict.retryable === false || verdict.origin === "auth"
-          || (verdict.transient ? replaySafety.untouched && !unreadWork : !replaySafety.untouched || !!unreadWork))
+          || (verdict.transient ? replaySafety.untouched && !unreadWork
+            : isRequestFault(verdict) && (!replaySafety.untouched || !!unreadWork)))
         if (!refused) throw cut
         trace(`pump: reply failed (${e.message}); Cursor had ended the Run: ${verdict.message}`)
         if (unreadWork) replaySafety.markBarrier(unreadWork)
