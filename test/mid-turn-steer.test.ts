@@ -12,6 +12,7 @@ import {
   type CursorRunRecovery,
 } from "../src/language-model.js"
 import { needsHostHistory, recordEarlySteer } from "../src/host-steer.js"
+import { setHostMessageId } from "../src/host-message-ids.js"
 import { CursorRunInterruptedError, lastFrameArrival, recordFrameArrivalForTests } from "../src/transport/connect.js"
 import { createCursor } from "../src/index.js"
 import { billingLedger } from "../src/billing.js"
@@ -196,6 +197,22 @@ describe("mid-turn user message after a complete step", () => {
     const prompt = steer("repeated", user("also check 3.ts"))
     expect(steered(prompt)).toMatchObject({ messages: ["also check 3.ts"], reaches: true })
     // The held Run already has it: not injected again, but it still reaches Cursor before anything queued.
+    expect(steered(prompt)).toMatchObject({ messages: [], reaches: true })
+  })
+
+  it("injects a message with the same words as one the held Run has when the host says it is another one", () => {
+    heldReads("other-id")
+    promoted("other-id", "go on", { delivered: true })
+    const prompt = steer("other-id", user("go on"))
+    setHostMessageId(prompt.at(-1)!, "msg_second")
+    expect(steered(prompt)).toMatchObject({ messages: ["go on"], reaches: true })
+  })
+
+  it("knows a message it injected before the host told its id", () => {
+    heldReads("later-id")
+    const prompt = steer("later-id", user("go on"))
+    expect(steered(prompt)).toMatchObject({ messages: ["go on"], reaches: true })
+    setHostMessageId(prompt.at(-1)!, "msg_later")
     expect(steered(prompt)).toMatchObject({ messages: [], reaches: true })
   })
 
