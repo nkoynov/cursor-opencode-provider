@@ -4,6 +4,8 @@ import { processShared } from "./process-shared.js"
 export type HostSteer = { sessionID: string; inboxID: string; text: string }
 
 export type EarlySteer = HostSteer & {
+  /** The host did not say its id: `inboxID` is made up, as older builds restore no record without one. */
+  inventedID?: true
   injectionId: string
   /** The Cursor Run (`CursorSession.sessionId`) it was injected into, or the Run resumed from its checkpoint. */
   run: string
@@ -181,19 +183,25 @@ export function handOverEarlySteers(sessionID: string | undefined, from: string,
 
 const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g
 
+/** A user message of the host's list. No `id` when the host did not say. */
+export type HostCopy = { id?: string; text: string }
+
 /**
- * The host may add `<system-reminder>` parts to the newest user message only: to a promoted copy, and to a message
- * injected as it was promoted, whose later copy lacks them. Any other difference is another message.
+ * With an id on both sides the id decides, else the text. The host may add `<system-reminder>` parts to the newest user
+ * message only: to a promoted copy, and to a message injected as it was promoted, whose later copy lacks them. Any other
+ * difference is another message.
  */
-export function carriesSteer(message: string, text: string): boolean {
+export function carriesSteer(message: string | HostCopy, steer: Pick<EarlySteer, "inboxID" | "inventedID" | "text">): boolean {
+  const { id, text }: HostCopy = typeof message === "string" ? { text: message } : message
+  if (id && !steer.inventedID) return id === steer.inboxID
   const own = (value: string) => value.replace(SYSTEM_REMINDER, "").trim()
-  return own(message) === own(text)
+  return own(text) === own(steer.text)
 }
 
 /** The record each message carries, or nothing unless every message carries one. */
 export function matchEarlySteers(
   sessionID: string | undefined,
-  messages: readonly string[],
+  messages: ReadonlyArray<string | HostCopy>,
   accept: (record: EarlySteer) => boolean,
 ): EarlySteer[] {
   const records = sessionID ? state.injected.get(sessionID) : undefined
@@ -201,7 +209,7 @@ export function matchEarlySteers(
   const candidates = [...records]
   const matched: EarlySteer[] = []
   for (const message of messages) {
-    const index = candidates.findIndex((record) => accept(record) && carriesSteer(message, record.text))
+    const index = candidates.findIndex((record) => accept(record) && carriesSteer(message, record))
     if (index === -1) return []
     matched.push(...candidates.splice(index, 1))
   }
@@ -251,7 +259,7 @@ export function restoreEarlySteers(sessionID: string, encoded: string | undefine
       || (record.promoted !== undefined && typeof record.promoted !== "boolean")
       || (record.hostTurn !== undefined && (typeof record.hostTurn !== "string" || !/^[a-f0-9]{64}$/.test(record.hostTurn)))) return
     records.push({
-      sessionID, inboxID: record.inboxID, injectionId: record.injectionId, run: record.run, text: record.text,
+      sessionID, inboxID: record.inboxID, ...(record.inventedID === true ? { inventedID: true } : {}), injectionId: record.injectionId, run: record.run, text: record.text,
       delivered: record.delivered, checkpointed: record.checkpointed, answered: record.answered,
       ...(record.promoted !== undefined ? { promoted: record.promoted } : {}),
       ...(record.hostTurn !== undefined ? { hostTurn: record.hostTurn } : {}),

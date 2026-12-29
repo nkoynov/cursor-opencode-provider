@@ -49,6 +49,7 @@ import {
   settleEarlySteers,
   serializeEarlySteers,
   type EarlySteer,
+  type HostCopy,
   type HostSteer,
 } from "./host-steer.js"
 import { isDebugEnabled, trace, traceRequestContextPaths, traceToolList, traceVerbose } from "./debug.js"
@@ -59,7 +60,7 @@ import { awaitChildTask, childWaitRefusal, childWaitRequest } from "./child-task
 import { refreshMentionedTranscripts } from "./child-transcript.js"
 import { buildRunRequest, buildHeartbeat, buildExecHeartbeat, buildCancelAction } from "./protocol/request.js"
 import { onHostInterrupt } from "./host-interrupt.js"
-import { hostMessageId, isHostsOwnMessage, matchHostMessages } from "./host-message-ids.js"
+import { hostMessageId, isHostsOwnMessage, matchHostMessages, sentMessageId } from "./host-message-ids.js"
 import { onRunHandoff, requestRunHandoff } from "./run-handoff.js"
 import {
   hostToolErrorText,
@@ -2582,7 +2583,7 @@ function unsentRequest(
       continue
     }
     const text = extractUserText(message)
-    const [steer] = matchEarlySteers(sessionKey, [text], (record) =>
+    const [steer] = matchEarlySteers(sessionKey, [{ id: hostMessageId(message), text }], (record) =>
       !steers.includes(record) && (!record.answered || !record.hostTurn || record.hostTurn === hostTurn))
     if (steer) steers.push(steer)
     if (steer?.answered) continue
@@ -7587,14 +7588,14 @@ function injectHostSteer(session: CursorSession, steer: HostSteer): boolean {
 /** Match only wholly textual messages; keep attachment-bearing neighbors opaque and intact. */
 function trailingUserTexts(prompt: LanguageModelV3CallOptions["prompt"]): {
   start: number
-  texts: Array<{ index: number; id?: string; text: string }>
+  texts: Array<HostCopy & { index: number }>
   nonText: number[]
   notes: LanguageModelV3CallOptions["prompt"]
 } | undefined {
   let start = prompt.length
   while (start > 0 && (prompt[start - 1].role === "user" || prompt[start - 1].role === "system")) start--
   if (start === prompt.length) return undefined
-  const texts: Array<{ index: number; id?: string; text: string }> = []
+  const texts: Array<HostCopy & { index: number }> = []
   const nonText: number[] = []
   const notes: LanguageModelV3CallOptions["prompt"] = []
   for (let index = start; index < prompt.length; index++) {
@@ -7660,7 +7661,8 @@ function compactionSteerCopies(
   receipts: readonly EarlySteer[],
 ): Set<EarlySteer> {
   const kept = new Set(history)
-  const copies: Array<{ text: string; hostTurn: string; trailing: boolean; kept: boolean }> = []
+  const copies: Array<HostCopy & { hostTurn: string; trailing: boolean; kept: boolean }> = []
+  const listed = new Set(prompt.map(hostMessageId))
   const tail = trailingUserTexts(prompt)
   const tailStart = tail && ["assistant", "tool"].includes(prompt[tail.start - 1]?.role) ? tail.start : prompt.length
   let start = 0
@@ -7673,15 +7675,17 @@ function compactionSteerCopies(
     const seed = seeds.get(index)
     if (message.role !== "user" || !seed) continue
     if (start > 0) hostTurn ||= steerHostTurn(prompt, start)
-    copies.push({ text: extractUserText(message), hostTurn, trailing: index >= tailStart, kept: kept.has(seed) })
+    copies.push({ id: hostMessageId(message), text: extractUserText(message), hostTurn, trailing: index >= tailStart, kept: kept.has(seed) })
   }
 
-  const promoted = receipts.filter((steer) => steer.promoted && !steer.answered)
+  // The host no longer lists a message the user took back.
+  const promoted = receipts.filter((steer) => steer.promoted && !steer.answered
+    && (!sentMessageId(steer.sessionID, steer.inboxID) || listed.has(steer.inboxID)))
   // Matching text alone cannot identify a host copy that has yet to arrive.
   const answered = receipts.filter((steer) => steer.answered && steer.hostTurn)
   const covered = new Set<EarlySteer>()
   for (const steer of [...promoted, ...answered]) {
-    const matching = copies.filter((copy) => (!steer.answered || copy.trailing) && carriesSteer(copy.text, steer.text))
+    const matching = copies.filter((copy) => (!steer.answered || copy.trailing) && carriesSteer(copy, steer))
     const copy = steer.hostTurn
       ? matching.find((candidate) => candidate.hostTurn === steer.hostTurn)
         // A receipt saved by an older version has another boundary hash.
@@ -7752,7 +7756,7 @@ async function leaveOutAnsweredEarlySteers(
 /** The answered early steer each trailing user message is the host's copy of, by prompt index. */
 function answeredSteerCopies(
   sessionKey: string | undefined,
-  texts: ReadonlyArray<{ index: number; id?: string; text: string }>,
+  texts: ReadonlyArray<HostCopy & { index: number }>,
   hostTurn: string,
 ): Map<number, EarlySteer> {
   const answered = new Map<number, EarlySteer>()
@@ -7760,9 +7764,8 @@ function answeredSteerCopies(
     // Cursor ended its turn only because the user stopped it.
     if (isStoppedMessage(sessionKey, id)) continue
     const taken = [...answered.values()]
-    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
-      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate)
-      && !(id && isStoppedMessage(sessionKey, candidate.inboxID)))
+    const [record] = matchEarlySteers(sessionKey, [{ id, text }], (candidate) =>
+      candidate.answered && (!candidate.hostTurn || candidate.hostTurn === hostTurn) && !taken.includes(candidate))
     if (record) answered.set(index, record)
   }
   return answered
@@ -7901,14 +7904,14 @@ export function continuationAfterEarlySteers(
   if (!tail || tail.nonText.length || prompt[tail.start - 1]?.role !== "tool") return undefined
   const hostTurn = steerHostTurn(prompt, tail.start)
   const steers: EarlySteer[] = []
-  const newMessages: Array<Pick<EarlySteer, "text" | "inboxID">> = []
+  const newMessages: Array<Pick<EarlySteer, "text" | "inboxID" | "inventedID">> = []
   for (const { id, text } of tail.texts) {
     // A copy promoted at an earlier boundary is not this message, even with the same words.
-    const [record] = matchEarlySteers(sessionKey, [text], (candidate) =>
+    const [record] = matchEarlySteers(sessionKey, [{ id, text }], (candidate) =>
       candidate.run === held.sessionId && !candidate.answered && !steers.includes(candidate)
       && (!candidate.hostTurn || candidate.hostTurn === hostTurn))
     if (record) steers.push(record)
-    else newMessages.push({ text, inboxID: id ?? crypto.randomUUID() })
+    else newMessages.push({ text, ...(id ? { inboxID: id } : { inboxID: crypto.randomUUID(), inventedID: true }) })
   }
   if (steers.length === 0 && newMessages.length === 0) return undefined
   const results = extractTrailingToolResults([...prompt.slice(0, tail.start), ...tail.notes])
@@ -7989,7 +7992,7 @@ function appendedInjectionsInRebuild(
     if (injection.kind === "steer") {
       const record = findEarlySteer(sessionKey, injection.injectionId)
       const copy = record?.delivered && record.promoted && record.hostTurn
-        ? copies.findIndex(({ index, text }) => carriesSteer(text, record.text)
+        ? copies.findIndex(({ index, text }) => carriesSteer(text, record)
           && steerHostTurn(prompt, blockStart(index)) === record.hostTurn)
         : -1
       if (copy === -1) {

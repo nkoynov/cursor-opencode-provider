@@ -610,11 +610,12 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   the message holds a note the model has not seen (a self-killed shell's, or one beside
   the results of a turn stopped for a model switch, whose calls the pending stop names).
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
-  promoted copies at their host boundary, preserve later identical requests and
+  promoted copies at their host boundary (fork: by OpenCode's message id where both
+  sides have one, else by text: `carriesSteer`), preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed
   recovery; a compaction imports host history over such a receipt and clears it
   once the import is adopted. Compaction fails if that import would discard a
-  promoted steer. When adopting an import, retain answered receipts only for
+  promoted steer (fork: unless the user took it back). When adopting an import, retain answered receipts only for
   host copies already observed at their boundary and included in the imported
   seed. After compaction, omit only the summary itself from the first matching
   host `<conversation-checkpoint>` message, and only when Cursor updated its
