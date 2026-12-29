@@ -73,7 +73,7 @@ import { emptyLanguageModelV3Usage } from "../src/usage.js"
 import { setSummarizeReadIdleMsForTests } from "../src/language-model.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
-import { announceHostSteer, recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
+import { announceHostSteer, earlySteerRecords, recordEarlySteer, resetHostSteersForTests, serializeEarlySteers } from "../src/host-steer.js"
 import { hasLostRequest, peekLostRequest, rememberLostRequest, resetLostRequestsForTests } from "../src/lost-request.js"
 import { setOfflineClockForTests } from "../src/offline.js"
 import { noteHostHistoryRewrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
@@ -83,7 +83,8 @@ import { CursorPlugin } from "../src/plugin.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { textBlock } from "../scripts/lib/cursor-frames.mjs"
 import { seedText } from "./seed-text.js"
-import { hostCall } from "./host-messages.js"
+import { hostCall, type HostMessage } from "./host-messages.js"
+import { noteSentMessage } from "../src/host-message-ids.js"
 import { hostReader } from "./host-reader.js"
 import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
@@ -1073,6 +1074,24 @@ describe("native compaction", () => {
     expect(next.conversation_state?.length ?? 0).toBeGreaterThan(0)
     // The turn it steered is over, so it is the request now.
     expect(next.action.user_message_action.user_message.text).toStartWith("Also check the tests")
+  })
+
+  it("sends a message after the compaction that says the same as one answered before and then taken back", async () => {
+    script = (run, message) => answer(run, message)
+    const hello = [{ id: "msg_hello", message: user("Hello") }, { id: "msg_answer", message: assistant("Cursor answer") }]
+    await read({ ...hostCall(SESSION, hello.slice(0, 1)), tools })
+    const history = [...hello, { id: "msg_again", message: user("Also check the tests") }]
+    const hostTurn = steerHostTurn(hello.map(({ message }) => message), 2)
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_answered", text: "Also check the tests", injectionId: "inj_answered",
+      run: "run-gone", delivered: true, checkpointed: true, answered: true, hostTurn })
+    // Makes the compaction import the history.
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_unanswered", text: "Something else", injectionId: "inj_unanswered",
+      run: "run-gone", delivered: true, checkpointed: true, answered: false })
+    await read({ ...hostCall(SESSION, history, { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }), tools: [] })
+    expect(runs[1]!.request.action.user_message_action.user_message.text).toBe(HISTORY_IMPORT_ACK)
+    expect(earlySteerRecords(SESSION)).toEqual([])
+    await read({ prompt: [carrierOnly()], tools })
+    expect(runs[3]!.request.action.user_message_action.user_message.text).toStartWith("Also check the tests")
   })
 
   it("imports the history when a host Stop leaves the held turn for the compaction to end", async () => {
@@ -6270,6 +6289,29 @@ describe("native compaction edge cases", () => {
     const attempt = () => compaction(history, settings).then(() => "OK", (error: unknown) => String(error))
     expect(await attempt()).toContain("would discard a promoted steer")
     expect(await attempt()).toContain("would discard a promoted steer")
+  })
+
+  it.each(["taken back", "listed", "sent before a restart"])("goes on without a promoted steer only when the user took it back (%s)", async (what) => {
+    script = heldFirst({ endsWithoutTurnEnded: true })
+    const asked = { id: "msg_asked", message: user("Run make") }
+    const first = await read({ ...hostCall(SESSION, [asked]), tools })
+    const call = first.find((part) => part.type === "tool-call")
+    if (!call || call.type !== "tool-call") throw new Error("Expected the held shell call")
+    const inboxID = what === "sent before a restart" ? "msg_unknown" : "msg_promoted"
+    recordEarlySteer({ sessionID: SESSION, inboxID, text: "Also check the tests", injectionId: "inj_promoted",
+      run: "run-gone", delivered: true, checkpointed: false, answered: false, promoted: true })
+    noteSentMessage(SESSION, "msg_promoted")
+    const history: HostMessage[] = [
+      { id: "msg_context", message: { role: "system", content: "Additional context. ".repeat(what === "listed" ? 12_000 : 1) } },
+      asked,
+      { id: "msg_call", message: { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "bash", input: { command: "make" } }] } },
+      { id: "msg_result", message: { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "bash", output: { type: "text", value: "BUILT-RESULT" } }] } },
+      ...(what === "listed" ? [{ id: "msg_promoted", message: user("Also check the tests") }] : []),
+    ]
+    const options = { [CURSOR_COMPACTION_OPTION]: true, ...hook, [CURSOR_WIRE_MODEL_ID_KEY]: "gpt-5.4-mini" }
+    const outcome = await read({ ...hostCall(SESSION, history, options), tools: [] }).then(textOf, (error: unknown) => String(error))
+    if (what === "taken back") expect(outcome).toBe("CURSOR SUMMARY")
+    else expect(outcome).toContain("would discard a promoted steer")
   })
 
   it("does not resend an answered steer a retried import seeded after an unfinished held turn and a failed summary", async () => {

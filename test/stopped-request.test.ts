@@ -1166,6 +1166,14 @@ describe("a request the user stopped", () => {
     })
   })
 
+  it("is a new request when sent again after an undo of a mid-turn message Cursor had answered", async () => {
+    await turn([user("Hello")])
+    recordEarlySteer({ sessionID: SESSION, inboxID: "msg_Use port 8080", injectionId: "port", run: "earlier-run", text: "Use port 8080", delivered: true, checkpointed: true, answered: true })
+    await turn([...HELLO, again(user("Use port 8080"))])
+    expect(requests).toHaveLength(2)
+    expect(live().rest).toStartWith("Use port 8080")
+  })
+
   it.each(["alone", "with another"])("is a new request when the words of a stopped mid-turn message are sent again (%s)", async (how) => {
     await turn([user("Hello")])
     const does = how === "alone" ? "silent" : "text"
