@@ -3,7 +3,7 @@
  * → bidiRunStream → pump, against a local HTTP/2 server that plays Cursor's
  * Run endpoint. No network access.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import fs from "node:fs"
 import http2 from "node:http2"
 import net from "node:net"
@@ -35,7 +35,7 @@ import { decodePersistedHostNotes, encodePersistedHostNotes } from "../src/proto
 import { seedText } from "./seed-text.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { getActiveCursorMode, resetActiveCursorModesForTests, setActiveCursorMode, takeActiveCursorModeReminder } from "../src/protocol/switch-mode.js"
-import { peekConversationId, resetConversationBindingsForTests, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
+import { peekConversationId, resetConversationBindingsForTests, restoreConversationBinding, sessionIdToUuid } from "../src/protocol/conversation-bind.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import {
   getPersistedConversation,
@@ -162,6 +162,7 @@ function openStream(
   abortSignal?: AbortSignal,
   tools?: LanguageModelV3CallOptions["tools"],
   providerOptions?: LanguageModelV3CallOptions["providerOptions"],
+  headers?: Record<string, string>,
 ) {
   return model.doStream({
     prompt,
@@ -178,13 +179,13 @@ function openStream(
         additionalProperties: false,
       },
     }],
-    headers: { "x-opencode-session-id": sessionKey },
+    headers: { "x-opencode-session-id": sessionKey, ...headers },
   } as LanguageModelV3CallOptions)
 }
 
 async function collect(model: ReturnType<ReturnType<typeof createCursor>["languageModel"]>, prompt: Prompt, sessionKey: string,
-  tools?: LanguageModelV3CallOptions["tools"], providerOptions?: LanguageModelV3CallOptions["providerOptions"]) {
-  const { stream } = await openStream(model, prompt, sessionKey, undefined, tools, providerOptions)
+  tools?: LanguageModelV3CallOptions["tools"], providerOptions?: LanguageModelV3CallOptions["providerOptions"], headers?: Record<string, string>) {
+  const { stream } = await openStream(model, prompt, sessionKey, undefined, tools, providerOptions, headers)
   const parts: LanguageModelV3StreamPart[] = []
   const reader = hostReader(stream)
   for (;;) {
@@ -1481,6 +1482,178 @@ describe("host notes through a full provider Run", () => {
       fs.rmSync(root, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it.each([
+    { host: "OpenCode 2", headers: { "x-opencode-session": "ses_2" }, last: "text", finish: "tool-calls" },
+    { host: "OpenCode 2", headers: { "x-opencode-session": "ses_2" }, last: "reasoning", finish: "tool-calls" },
+    { host: "an OpenCode 2 subagent", headers: { "x-opencode-session": "ses_2", "x-opencode-parent-session-id": "ses_1" }, last: "text", finish: "stop" },
+    { host: "an OpenCode 2 subagent", headers: { "x-opencode-session": "ses_2", "x-opencode-parent-session-id": "ses_1" }, last: "reasoning", finish: "stop" },
+    { host: "OpenCode 1.x", headers: undefined, last: "text", finish: "stop" },
+  ] as { host: string; headers?: Record<string, string>; last: "text" | "reasoning"; finish: string }[])("a settled wake after a step of $last finishes with $finish on $host", async ({ headers, last, finish }) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-settled-wake-")))
+    cacheHttp2SessionForTests(ORIGIN, client)
+    try {
+      const sessionKey = "ses_settled_wake"
+      const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root }).languageModel("composer-2.5")
+      const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+      const send = (prompt: Prompt) => collect(model, prompt, sessionKey, undefined, undefined, headers)
+      onRun = (run, message) => {
+        if (message.run_request) endTurn(run, "Ready.")
+      }
+      const hostShellId = "sh_settled"
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, "output"), command: "make", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "make", hostShellId, view })
+      await send([user("Run the build.")])
+      recordNativeShellExit(hostShellId, "exited", 0)
+      markShellCompletionSeen(sessionKey, view.shellId)
+      const notice = `<background-result kind="shell" id="${hostShellId}" state="completed" command="make">\nBUILT\n\nExit code: 0\n</background-result>`
+      const wake: Prompt = [user("Run the build."), { role: "assistant", content: [{ type: last, text: "Ready." }] }, user(notice)]
+      const parts = await send(wake)
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: finish } })
+      expect(textOf(parts)).toBe("")
+      expect(runs).toHaveLength(1)
+      const reasoning = parts.flatMap((part) => part.type === "reasoning-delta" ? [part.delta] : []).join("")
+      if (finish === "stop") {
+        expect(reasoning).toBe("")
+        return
+      }
+
+      // The watch that knows the notice is settled does not survive a restart; the host's history does.
+      await settleRunSavesForTests()
+      restartProcess()
+      await send([...wake, ...(reasoning ? [{ role: "assistant" as const, content: [{ type: "reasoning" as const, text: reasoning }] }] : []), user("Thanks.")])
+      const text = runs.at(-1)!.received[0]!.run_request.action.user_message_action.user_message.text as string
+      expect(text).toStartWith("Thanks.")
+      expect(text).not.toContain("BUILT")
+    } finally {
+      resetNativeShellViews()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  describe("the note of a shell the session's own command killed, on OpenCode 2", () => {
+    const user = (text: string): Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+    const history = [user("Start the servers."), { role: "assistant" as const, content: [{ type: "text" as const, text: "Ready." }] }]
+    const noticeOf = (hostShellId: string) => `<background-result kind="shell" id="${hostShellId}" state="completed" command="serve">\nbye ${hostShellId}\n</background-result>`
+    let root: string
+    let failLogin: boolean
+    let send: (prompt: Prompt, providerOptions?: LanguageModelV3CallOptions["providerOptions"]) => Promise<LanguageModelV3StreamPart[]>
+    const sessionKey = "ses_killed_note"
+
+    beforeEach(() => {
+      root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-killed-note-")))
+      cacheHttp2SessionForTests(ORIGIN, client)
+      failLogin = false
+      const model = createCursor({ name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, getAccessToken: async () => {
+        if (failLogin) throw new Error("login failed")
+        return "example-token"
+      } }).languageModel("composer-2.5")
+      send = (prompt, providerOptions) => collect(model, prompt, sessionKey, undefined, providerOptions, { "x-opencode-session": sessionKey })
+      onRun = (run, message) => {
+        if (!message.run_request) return
+        run.send({ interaction_update: { text_delta: { text: "Ready." } } })
+        run.send({ conversation_checkpoint_update: Uint8Array.from([0x98, 0x06, 0x10 + runs.length]) })
+        run.send({ interaction_update: { turn_ended: { input_tokens: 10, output_tokens: 2 } } })
+      }
+    })
+    afterEach(async () => {
+      setConversationPersistenceHookForTests()
+      resetNativeShellViews()
+      await settleRunSavesForTests()
+      fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    function startShell(hostShellId: string) {
+      const view = registerNativeBackgroundedShell({
+        sessionKey, hostShellId, outputFile: path.join(root, hostShellId), command: "serve", workingDirectory: root, terminalsRoot: root,
+      })!
+      trackNativeShellNotice({ sessionKey, shellId: view.shellId, command: "serve", hostShellId, view })
+    }
+    function killShell(hostShellId: string) {
+      beginShellKillCall(`kill_${hostShellId}`, sessionKey, "kill 4242")
+      recordNativeShellExit(hostShellId, "exited", undefined)
+      endShellKillCall(`kill_${hostShellId}`)
+    }
+    /** An empty step, which OpenCode leaves out of its history, and no Run. */
+    async function endsEmpty(prompt: Prompt, providerOptions?: LanguageModelV3CallOptions["providerOptions"]) {
+      const before = runs.length
+      const parts = await send(prompt, providerOptions)
+      expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"])
+      expect(parts.at(-1)).toMatchObject({ finishReason: { unified: "tool-calls" } })
+      expect(runs).toHaveLength(before)
+    }
+    async function restart() {
+      setConversationPersistenceHookForTests()
+      await settleRunSavesForTests()
+      restartProcess()
+    }
+    /** The next message brings each notice once, and the one after it none. */
+    async function arriveOnce(prompt: Prompt, notices: string[]) {
+      setConversationPersistenceHookForTests()
+      const sent = () => JSON.stringify(runs.at(-1)!.received[0]!.run_request, (_key, value) => value instanceof Uint8Array ? undefined : value)
+      await send([...prompt, user("Thanks.")])
+      for (const notice of notices) expect(sent().split(JSON.stringify(notice).slice(1, -1))).toHaveLength(2)
+      await send([...prompt, user("Thanks."), { role: "assistant", content: [{ type: "text", text: "Ready." }] }, user("Bye.")])
+      for (const notice of notices) expect(sent()).not.toContain(JSON.stringify(notice).slice(1, -1))
+    }
+
+    it.each(["saved", "superseded before the save", "superseded during the save", "snapshot unreadable", "disk full"].flatMap((save) => [
+      { save, restarts: false }, { save, restarts: true },
+    ]))("arrives once with the next message ($save, restart: $restarts)", async ({ save, restarts }) => {
+      startShell("sh_a")
+      await send(history.slice(0, 1))
+      await settleRunSavesForTests()
+      killShell("sh_a")
+      const takeOver = () => restoreConversationBinding(sessionKey, "conv-newer")
+      setConversationPersistenceHookForTests((phase) => {
+        if (save === "superseded during the save" && phase === "full-decode") takeOver()
+        if (save === "snapshot unreadable" && phase === "full-decode") throw new Error("unreadable")
+        if (save === "disk full" && (phase === "before-write" || phase === "before-invalidate")) throw new Error("disk full")
+      })
+      const wake = [...history, user(noticeOf("sh_a"))]
+      await endsEmpty(wake, {
+        // Read after the wake looked up its conversation and before its save.
+        get cursor() {
+          if (save === "superseded before the save" && new Error().stack?.includes("endQuietShellWake")) takeOver()
+          return {}
+        },
+      })
+      if (restarts) await restart()
+      await arriveOnce(wake, [noticeOf("sh_a")])
+    }, 30_000)
+
+    it.each([false, true])("arrives once after a second such wake (restart: %p)", async (restarts) => {
+      startShell("sh_a")
+      startShell("sh_b")
+      await send(history.slice(0, 1))
+      killShell("sh_a")
+      await endsEmpty([...history, user(noticeOf("sh_a"))])
+      killShell("sh_b")
+      const wake = [...history, user(noticeOf("sh_a")), user(noticeOf("sh_b"))]
+      await endsEmpty(wake)
+      await endsEmpty(wake)
+      if (restarts) await restart()
+      await arriveOnce(wake, [noticeOf("sh_a"), noticeOf("sh_b")])
+    }, 30_000)
+
+    it.each([false, true])("arrives once when the Run of an unread notice beside it fails before it is sent (restart: %p)", async (restarts) => {
+      startShell("sh_a")
+      startShell("sh_new")
+      await send(history.slice(0, 1))
+      killShell("sh_a")
+      recordNativeShellExit("sh_new", "exited", 0)
+      const wake = [...history, user(noticeOf("sh_a")), user(noticeOf("sh_new"))]
+      failLogin = true
+      for (let attempt = 0; attempt < 2; attempt++) await expect(send(wake)).rejects.toThrow("setup failed")
+      failLogin = false
+      expect(runs).toHaveLength(1)
+      if (restarts) await restart()
+      await arriveOnce(wake, [noticeOf("sh_a"), noticeOf("sh_new")])
+    }, 30_000)
+  })
 
   it.each(["seen", "new"] as const)("settles a background result OpenCode wraps in a system update as a bare one (%s)", async (state) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-wrapped-notice-")))

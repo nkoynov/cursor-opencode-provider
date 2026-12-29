@@ -577,6 +577,14 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   (`endQuietShellWake`). The notice of a shell the session's own command killed
   opens no turn and rides with the next user message. Any other note, media, an
   open Run or a retry of a failed delivery still opens one.
+- Fork: a step that needs no Run (`finishedHostStepStream`) and has no notice to show
+  ends as a tool step without calls where the host accepts that (`mayFinishWithoutText`:
+  top-level OpenCode 2.x), since 2.x asks the model again after an empty `stop`. Its
+  only part, the reasoning `ALREADY_ANSWERED`, keeps the answered message out of the
+  next live turn, also after a restart. It is no answer: skip it (`endedAsAnswered`)
+  when looking for the model's last one. Leave the step empty, which 2.x drops, when
+  the message holds a note the model has not seen (a self-killed shell's, or one beside
+  the results of a turn stopped for a model switch, whose calls the pending stop names).
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary, preserve later identical requests and
   attachments, rebuild an unanswered promoted/checkpointed steer after failed

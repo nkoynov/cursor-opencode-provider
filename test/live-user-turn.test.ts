@@ -22,6 +22,7 @@ import { opencodeGlobalCacheDir, setHostCacheDirOverride } from "../src/context/
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { systemInstructionsRule } from "../src/context/build.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
+import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { hostReader } from "./host-reader.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
@@ -145,7 +146,7 @@ describe("the user turn of a fresh Run", () => {
   }
 
   /** Run one step; returns the Run request Cursor got, if the step opened one. */
-  async function step(sessionKey: string, prompt: Prompt, options: { toolsAllowed?: boolean; tools?: [] } = {}): Promise<any> {
+  async function step(sessionKey: string, prompt: Prompt, options: { toolsAllowed?: boolean; tools?: []; headers?: Record<string, string> } = {}): Promise<any> {
     const realFetch = globalThis.fetch
     globalThis.fetch = (async () => { throw new Error("no network in this test") }) as unknown as typeof fetch
     try {
@@ -158,7 +159,7 @@ describe("the user turn of a fresh Run", () => {
       const before = cursor.runs.length
       const result = await model.doStream({
         prompt,
-        headers: { "x-opencode-session-id": sessionKey, "x-opencode-session": sessionKey },
+        headers: { "x-opencode-session-id": sessionKey, "x-opencode-session": sessionKey, ...options.headers },
         tools: options.tools ?? [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
         ...(options.toolsAllowed === false ? { toolChoice: { type: "none" } } : {}),
       } as LanguageModelV3CallOptions)
@@ -309,6 +310,16 @@ describe("the user turn of a fresh Run", () => {
 
     expect(userText(run)).toStartWith(QUESTION)
     expect(userText(run)).not.toContain(STEER)
+  })
+
+  it("ends an already answered step without a request for text, except in a subagent, which owes its parent a report", async () => {
+    for (const [headers, finish] of [[{}, "tool-calls"], [{ "x-opencode-parent-session-id": "ses_0" }, "stop"], [{ "x-opencode-session": "" }, "stop"]] as const) {
+      const sessionKey = newSession({ checkpointed: true })
+      answeredEarly(sessionKey, STEER)
+      expect(await step(sessionKey, [user("Read the docs"), assistant("Read them, and the README too."), user(STEER)] as Prompt, { headers })).toBeUndefined()
+      expect(streamed.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: finish } })
+      expect(streamed.some((part) => part.type === "text-delta")).toBe(false)
+    }
   })
 
   it("leaves an answered steer out of the replay and the request of a Run without a checkpoint", async () => {
@@ -469,6 +480,20 @@ describe("the user turn of a fresh Run", () => {
       const run = await step(sessionKey, [...history, check(1), quiet, check(2)] as Prompt)
       expect(userText(run)).toContain("Payload 2")
       expect(userText(run)).not.toContain("Payload 1")
+      expect(finish()).toBe("tool-calls")
+    })
+
+    it("may follow a wake that ended because the model had already seen its shell end", async () => {
+      const sessionKey = newSession({ checkpointed: true })
+      trackNativeShellNotice({ sessionKey, shellId: 7, command: "make", hostShellId: "sh_seen" })
+      markShellCompletionSeen(sessionKey, 7)
+      const wake = [...history, check(1), assistant("Payload 1 is fine."),
+        user('<background-result kind="shell" id="sh_seen" state="completed" command="make">\nBUILT\n</background-result>')] as Prompt
+      expect(await step(sessionKey, wake)).toBeUndefined()
+      const left = streamed.filter((part) => part.type === "reasoning-delta").map((part) => ({ type: "reasoning", text: part.delta }))
+      const run = await step(sessionKey, [...wake, ...(left.length ? [{ role: "assistant", content: left }] : []), check(2)] as Prompt)
+      expect(userText(run)).toContain("Payload 2")
+      expect(userText(run)).not.toContain("BUILT")
       expect(finish()).toBe("tool-calls")
     })
 

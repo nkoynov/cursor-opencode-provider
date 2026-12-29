@@ -1,4 +1,5 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { endedAsAnswered } from "./protocol/quiet-turn.js"
 
 // Cursor's safety filter can answer a request with another model (Claude Opus
 // 4.8 for Opus 5.5) without telling the client while it streams. Cursor only
@@ -211,6 +212,8 @@ export type ModelFallbackStop = {
   unrecordedTools: HostToolRun[]
   /** The stop text the turn ended with; finding it in the host history ties the reply to this stop. */
   message: string
+  /** Calls the stopped step handed to the host: their results must not reopen the turn, also after a restart. */
+  toolCallIds?: string[]
 }
 
 const stopsBySession = new Map<string, ModelFallbackStop>()
@@ -254,6 +257,7 @@ export function parseModelFallbackStop(raw: string): ModelFallbackStop | undefin
         ? v.unrecordedTools.filter((r): r is HostToolRun => typeof r?.toolName === "string" && typeof r?.input === "string")
         : [],
       message: v.message,
+      ...(Array.isArray(v.toolCallIds) ? { toolCallIds: v.toolCallIds } : {}),
     }
   } catch {
     return undefined
@@ -298,6 +302,10 @@ export type ModelFallbackReply = {
   stopIndex: number
 }
 
+function lastAnswerIndex(prompt: Prompt): number {
+  return prompt.map((message) => message.role === "assistant" && !endedAsAnswered(message)).lastIndexOf(true)
+}
+
 /**
  * Tie a user turn to the session's pending stop. The stop counts only while the
  * host history's latest assistant message still holds its text and a user reply
@@ -312,13 +320,7 @@ export function matchModelFallbackReply(
 ): ModelFallbackReply | undefined {
   const stop = stopsBySession.get(sessionKey)
   if (!stop) return undefined
-  let stopIndex = -1
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    if (prompt[i]!.role === "assistant") {
-      stopIndex = i
-      break
-    }
-  }
+  const stopIndex = lastAnswerIndex(prompt)
   if (stopIndex < 0 || !messageText(prompt[stopIndex]!).includes(stop.message)) {
     stopsBySession.delete(sessionKey)
     return undefined

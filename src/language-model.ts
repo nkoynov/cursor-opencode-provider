@@ -135,7 +135,7 @@ import {
   progressOnlyContinuationPrompt,
   shouldContinueProgressOnlyTurn,
 } from "./protocol/progress-continuation.js"
-import { mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
+import { ALREADY_ANSWERED, mayEndQuietly, mayFinishWithoutText, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
 import {
   advertisedToolNamesFromDescriptors,
   displayNativeDiscoveryError,
@@ -2753,7 +2753,7 @@ async function doStreamImpl(
     : await leaveOutAnsweredEarlySteers(
         hostPrompt, sessionKeyForCall, callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
       )
-  if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
+  if (withoutAnswered === "all") return { stream: finishedHostStepStream(callOptions) }
   if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
   const prompt = callOptions.prompt
   // Every Run this call opens resolves its own token, recovery Runs after a
@@ -2822,11 +2822,16 @@ async function doStreamImpl(
       steeredPrompt = true
     }
   }
-  if (trailingToolResults.length > 0 && trailingToolResults.every((r) => toolCallsOfStoppedTurns.has(r.toolCallId))) {
-    trace(`model switch: ${trailingToolResults.length} result(s) of the stopped turn — not continuing it`)
-    return { stream: finishedHostStepStream() }
-  }
   session = steeredSession ?? findContinuationSession(trailingToolResults)
+  // The pending stop still names its step's calls after a restart.
+  const stoppedCalls = session ? undefined : peekModelFallbackStop(opencodeSessionKey(callOptions) ?? "")?.toolCallIds
+  if (trailingToolResults.length > 0 && (trailingToolResults.every((r) => toolCallsOfStoppedTurns.has(r.toolCallId))
+    || trailingToolResults.every((r) => stoppedCalls?.includes(r.toolCallId)))) {
+    trace(`model switch: ${trailingToolResults.length} result(s) of the stopped turn — not continuing it`)
+    // OpenCode drops an empty step, so a note that came with the results still opens the next live turn.
+    const unread = trailingToolResults.some((result) => result.notes?.length)
+    return { stream: finishedHostStepStream(callOptions, undefined, { empty: unread }) }
+  }
   if (!session && trailingToolResults.length > 0) {
     const sessionKey = opencodeSessionKey(callOptions)
     const settled = trailingToolResults.map(result => sessionManager.settledResult(sessionKey, result))
@@ -2860,12 +2865,13 @@ async function doStreamImpl(
         return undefined
       })
       trace("continuation: host repeated settled tool results — ending without opening a Run")
-      return { stream: finishedHostStepStream(last.notice) }
+      return { stream: finishedHostStepStream(callOptions, last.notice) }
     }
   }
-  if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
+  const quietWake = !session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)
+  if (quietWake) {
     trace("fresh turn: every background notice is already settled — ending without opening a Run")
-    return { stream: finishedHostStepStream() }
+    return { stream: finishedHostStepStream(callOptions, undefined, { empty: quietWake === "waiting" }) }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
@@ -2875,7 +2881,7 @@ async function doStreamImpl(
   const lostRunHolds = trailingToolResults.some((result) => !!sessionManager.lostRun(result.sessionId))
   if (!session && !lostRunHolds
     && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
-    return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+    return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
   }
   const lastResult = trailingToolResults.at(-1)
   admission.sideRun ||= session ? !!session.sideRun
@@ -2945,7 +2951,7 @@ async function doStreamImpl(
   if (!session) {
     const sessionKey = opencodeSessionKey(callOptions)
     if (trailingToolResults.length === 0 && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
-      return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+      return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
     }
     if (!session && trailingToolResults.length > 0) {
       // True continuation (prompt ends with tool results) but the held-open Run
@@ -2988,7 +2994,7 @@ async function doStreamImpl(
       // Cursor may already hold an ambiguously delivered review answer, so that error wins.
       if (!ambiguous && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
         keepLostRunNotes()
-        return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+        return { stream: finishedHostStepStream(callOptions, PLAN_INTERRUPTED_NOTICE) }
       }
       // An echo of an earlier pass came before results the Run went on from, so only the interrupted pass's are looked for.
       const why = ambiguous
@@ -7706,9 +7712,10 @@ function unansweredUserText(
 /**
  * OpenCode 2 wakes an idle session for each background completion. When no
  * notice in the turn needs the model, a Run would hold an empty user message,
- * and the model answers that. Deferred notices ride with the next message.
+ * and the model answers that. Deferred notices ride with the next message,
+ * which also finds the host's copy as long as the step leaves nothing ("waiting").
  */
-async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promise<boolean> {
+async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promise<"seen" | "waiting" | false> {
   const sessionKey = opencodeSessionKey(callOptions)
   const { prompt } = callOptions
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
@@ -7719,16 +7726,16 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   const conversationId = peekConversationId(sessionKey)
   const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION]
   if (detectForeignHistory({ sessionKey, conversationId, prompt, latestAnswer })) return false
-  if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
   // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
-  await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
+  if (notes.some((note) => quietShellNotice(sessionKey, note) === "defer")) await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
     const deferred = notes.filter((note) => quietShellNotice(sessionKey, note) === "defer")
     for (const note of deferred) deferShellNotice(sessionKey, note)
     if (deferred.length === 0) return undefined
     appendUndeliveredHostNotes(sessionKey, [{ notes: deferred, order: nextHostNoteOrder++ }])
     return { hostNote: encodePersistedHostNotes(undeliveredHostNotes(sessionKey)) }
   })
-  return true
+  const undelivered = undeliveredHostNotes(sessionKey)
+  return notes.every((note) => quietShellNotice(sessionKey, note) === "drop" && !undelivered.includes(note)) ? "seen" : "waiting"
 }
 
 const PLAN_INTERRUPTED_NOTICE = "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue."
@@ -7756,7 +7763,10 @@ function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"
   return priorCall >= 0 || extractToolResults(prompt).some(result => calls.has(result.toolCallId))
 }
 
-function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
+function finishedHostStepStream(
+  { headers }: LanguageModelV3CallOptions, notice?: string, options?: { empty: boolean },
+): ReadableStream<V3Part> {
+  const silent = !notice && mayFinishWithoutText(headers)
   return new ReadableStream<V3Part>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] } as V3Part)
@@ -7764,10 +7774,14 @@ function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
         controller.enqueue({ type: "text-start", id: "finished-host-step" })
         controller.enqueue({ type: "text-delta", id: "finished-host-step", delta: notice })
         controller.enqueue({ type: "text-end", id: "finished-host-step" })
+      } else if (silent && !options?.empty) {
+        controller.enqueue({ type: "reasoning-start", id: "finished-host-step" })
+        controller.enqueue({ type: "reasoning-delta", id: "finished-host-step", delta: ALREADY_ANSWERED })
+        controller.enqueue({ type: "reasoning-end", id: "finished-host-step" })
       }
       controller.enqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw: undefined },
+        finishReason: { unified: silent ? "tool-calls" : "stop", raw: undefined },
         usage: emptyLanguageModelV3Usage(),
         providerMetadata: { copilot: { totalNanoAiu: 0 }, cursor: { usageVersion: 3, occupancyOnly: true } },
       } as V3Part)
@@ -9037,6 +9051,7 @@ export async function pump(
       checkpointHoldsTurn: detected.holdsTurn,
       unrecordedTools: detected.holdsTurn ? detected.toolsSwitched : [...detected.toolsKept, ...detected.toolsSwitched],
       message,
+      toolCallIds: passToolCallIds,
     }
     rememberModelFallbackStop(sessionKey, stop)
     trace(
