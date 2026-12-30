@@ -405,8 +405,8 @@ describe("a request the user stopped", () => {
     expect(seed).toMatch(/<stopped_request>[^]*Write the essay[^]*<\/stopped_request>[^]*Read the notes[^]*NOTES/)
   })
 
-  it.each(["silent", "fail"] as const)("never counts OpenCode's note of a reloaded folder as the user's (%s)", async (does) => {
-    const reloaded = user("The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work.")
+  it.each([["silent", "The location reloaded"], ["fail", "The location reloaded"], ["silent", "The server restarted"], ["fail", "The server restarted"]] as const)("never counts OpenCode's note of a reloaded folder or a restart as the user's (%s, %s)", async (does, starts) => {
+    const reloaded = user(`${starts} while you were working. ${starts === "The location reloaded" ? "The user did not stop the turn or reject the tool use. " : ""}Continue from where you left off without repeating completed work.`)
     fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
     await turn([user("Hello")])
     runs[1] = "held"
@@ -418,19 +418,19 @@ describe("a request the user stopped", () => {
     const open = [...HELLO, user("Read the notes"), ...step, reloaded]
     if (does === "silent") {
       await stop(open, "silent")
-      expect(seedText(requests.at(-1)!.action.user_message_action).split("The location reloaded")).toHaveLength(2)
+      expect(seedText(requests.at(-1)!.action.user_message_action).split(starts)).toHaveLength(2)
       await turn([...open, NOTE])
       expect(live().rest).toContain("BUILD-OK")
-      expect(live().rest).not.toContain("The location reloaded")
+      expect(live().rest).not.toContain(starts)
     } else {
       runs[2] = "fail"
       await turn([...open, user("What is two plus two?")]).catch(() => undefined)
       expect(peekLostRequest(SESSION)?.text).toEndWith("What is two plus two?")
-      expect(serializeLostRequest(SESSION)).not.toContain("The location reloaded")
+      expect(serializeLostRequest(SESSION)).not.toContain(starts)
     }
     await turn([...open, user("What is two plus two?")])
     expect(live().rest).toContain("What is two plus two?")
-    expect(live().block + live().rest).not.toContain("The location reloaded")
+    expect(live().block + live().rest).not.toContain(starts)
   })
 
   it("is left out once the user took the message back", async () => {

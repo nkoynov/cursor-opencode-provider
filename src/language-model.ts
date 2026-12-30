@@ -341,7 +341,7 @@ import {
 import {
   hostTailNote,
   isHostNoteText,
-  isReloadNote,
+  isContinueNote,
   OPENCODE_INSTRUCTIONS,
   SYSTEM_UPDATE_CLOSE,
   SYSTEM_UPDATE_OPEN,
@@ -4509,7 +4509,7 @@ async function startSession(
   const isSettledNote = (text: string) => !!backgroundNotes?.settled.has(text.trim())
   const liveTurn = computesLiveTurn
     ? liveUserTurn(prompt, { skip: stoppedMessages,
-        omit: (text) => isSettledNote(text) || omitSummary(text) || (isTurnStopped(sessionKey) && isReloadNote(text)) })
+        omit: (text) => isSettledNote(text) || omitSummary(text) || (isTurnStopped(sessionKey) && isContinueNote(text)) })
     : undefined
   // Only the summary copy and host notes: the turn goes on, the notes ride along.
   const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) =>
@@ -12420,9 +12420,9 @@ export function liveUserTurn(
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
     const note = hostTailNote(message)
     if (note && note.notes === undefined) {
-      // With no message of the user's, as in a step taken over from another model, the reload note says why the turn goes on.
+      // With no message of the user's, as in a step taken over from another model, OpenCode's own note says why the turn goes on.
       return onlyNotes && typeof message.content !== "string" ? message.content.flatMap((part) =>
-        part.type === "text" && isReloadNote(part.text) && !opts?.omit?.(part.text) ? [part.text] : []) : []
+        part.type === "text" && isContinueNote(part.text) && !opts?.omit?.(part.text) ? [part.text] : []) : []
     }
     const parts = opts?.omit && message.role === "user" && Array.isArray(message.content)
       ? message.content.filter((part) => part.type !== "text" || !opts.omit!(part.text))

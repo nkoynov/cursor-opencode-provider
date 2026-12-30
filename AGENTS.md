@@ -595,8 +595,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
 - Host notes and detached media beside tool results continue that Run. Inject
   instructions as `user_context`, keep acknowledgements and ordered fallback,
   and reserve hook context for notices about a result. Never use `system_context`.
-  Fork: OpenCode 2.7's note after a folder reload (`isReloadNote`) is true only where it
-  stands. A history Cursor gets tells it there. A live turn tells it only when it holds nothing but
+  Fork: OpenCode's note after a server restart or, from 2.7, a folder reload (`isContinueNote`)
+  is true only where it stands. A history Cursor gets tells it there. A live turn tells it only when it holds nothing but
   host notes, as in a step taken over from another model. It is never injected, kept or carried on.
   Attribute images only to proven pending owners under one 20 MiB continuation
   budget; remember hashes after delivery and preserve cancellation.

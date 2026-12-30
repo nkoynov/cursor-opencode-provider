@@ -32,6 +32,7 @@ const QUESTION = "Is cursor cli better than open code"
 const TASK_NOTE = '<task id="ses_bg" state="completed">\n<summary>Background task completed: run the tests</summary>\n<task_result>\nAll 12 tests pass.\n</task_result>\n</task>'
 const SYSTEM_UPDATE = "<system-update>\nThe available tools have changed.\n</system-update>"
 const STEER = "Also check the README"
+const RESTARTED = "The server restarted while you were working. Continue from where you left off without repeating completed work."
 const RELOADED = "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
 const SYSTEM = "You are a coding agent."
 
@@ -489,7 +490,7 @@ describe("the user turn of a fresh Run", () => {
     expect(userText(run)).toStartWith(`${STEER}\n\n${TASK_NOTE}`)
   })
 
-  describe("after OpenCode reloaded the folder under an open question", () => {
+  describe.each([["reloaded the folder", RELOADED], ["restarted", RESTARTED]])("after OpenCode %s under an open question", (_what, RELOADED) => {
     const REMINDER = "<system-reminder>\nBe concise.\n</system-reminder>"
     const id = (exec: number) => `cursor_00000000-0000-4000-8000-000000000001_${exec}`
     const calls = (...tools: Array<[number, string]>) => ({ role: "assistant",
@@ -580,6 +581,7 @@ describe("the user turn of a fresh Run", () => {
         for (const [behind, told] of [[[user(SYSTEM_UPDATE)], [SYSTEM_UPDATE]], [[user(REMINDER)], []], [[user(SYSTEM_UPDATE), user(REMINDER)], [SYSTEM_UPDATE]]] as const) {
           const { transcript, live } = splitTranscript(await step(newSession(), [...theirs, note, ...behind] as Prompt))
           for (const text of [RELOADED, ...told]) expect(occurrences(live, text)).toBe(1)
+          expect(live).not.toContain("Be concise.")
           expect(transcript).not.toContain(RELOADED)
         }
         const { live } = splitTranscript(await step(newSession(), [...theirs, note, user(SYSTEM_UPDATE), user("Use teal")] as Prompt))
@@ -603,6 +605,15 @@ describe("the user turn of a fresh Run", () => {
         delete process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX
       }
     })
+  })
+
+  it("goes on after a restart that cut an answer or came before one", async () => {
+    const cut = [{ role: "system", content: SYSTEM }, user("Hello"), assistant("Hi."), user(QUESTION)]
+    const before = await step(newSession({ checkpointed: true }), [...cut, user(RESTARTED)] as Prompt)
+    expect(userText(before)).toStartWith(QUESTION)
+    expect(userText(before)).not.toContain(RESTARTED)
+    const within = await step(newSession({ checkpointed: true }), [...cut, assistant("It depends"), user(RESTARTED)] as Prompt)
+    expect(userText(within)).toStartWith(RESTARTED)
   })
 
   describe("a turn that ends without a reply", () => {

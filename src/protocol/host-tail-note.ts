@@ -12,11 +12,14 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 export const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
-// OpenCode 2.7 session/runner/llm.ts, CONTINUE_AFTER_RELOAD.
-const RELOAD_NOTE =
-  "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
+// OpenCode's notes when it goes on with a turn it cut: session/execution/restart.ts, CONTINUE_AFTER_SERVER_RESTART,
+// and from 2.7 session/runner/llm.ts, CONTINUE_AFTER_RELOAD.
+const CONTINUE_NOTES = new Set([
+  "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+  "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work.",
+])
 /** Bare, or in the `<system-update>` a host plugin puts around it. */
-export const isReloadNote = (text: string): boolean => hostNoteBody(text) === RELOAD_NOTE
+export const isContinueNote = (text: string): boolean => CONTINUE_NOTES.has(hostNoteBody(text))
 type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 export function wrappedHostNote(text: string, open: string, close: string): boolean {
@@ -44,8 +47,8 @@ export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][numbe
   for (const part of message.content) {
     if (part.type !== "text") return undefined
     const text = part.text.trim()
-    // The reload note is true only where it stands, so a rebuilt history tells it and nothing carries it on.
-    if (isSystemReminder(text) || isReloadNote(text)) {
+    // Such a note is true only where it stands, so a rebuilt history tells it and nothing carries it on.
+    if (isSystemReminder(text) || isContinueNote(text)) {
       reminderOnly = true
       continue
     }
