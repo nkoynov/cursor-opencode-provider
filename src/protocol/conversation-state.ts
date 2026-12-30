@@ -71,6 +71,7 @@ import {
   type PersistedConversationLoad,
 } from "./conversation-persistence.js"
 import { encodeShellCompletions, restoreShellCompletions } from "../shell-completion.js"
+import { encodeMessage } from "./messages.js"
 
 // Every snapshot write or delete that lands gets a process-wide generation, and writes still queued are counted per
 // module copy; each copy's entry in `held` is the generation it last wrote (landed or failed), restored or adopted.
@@ -251,6 +252,8 @@ type IdleConversation = {
   savedAt: number
   usedAt: number
   reading?: Promise<boolean>
+  /** Its read-back failed. It counts as released until the restore that follows is done, also for a second call. */
+  forgotten?: true
 }
 // Per module copy, like the blobs.
 const idleConversations = new Map<string, IdleConversation>()
@@ -336,13 +339,13 @@ async function restoreReleased(cacheDir: string, key: string): Promise<void> {
   const entry = idleConversations.get(key)
   if (!entry) return
   entry.usedAt = Date.now()
-  if (entry.checkpoint) return
+  if (entry.checkpoint || entry.forgotten) return
   entry.reading ??= readReleased(cacheDir, key, entry).catch((error) => {
     trace(`conversation memory: could not read back sessionKey=${entry.sessionKey}: ${String(error)}`)
     return false
   }).finally(() => { entry.reading = undefined })
-  if (await entry.reading || idleConversations.get(key) !== entry) return
-  idleConversations.delete(key)
+  if (await entry.reading || idleConversations.get(key) !== entry || entry.forgotten) return
+  entry.forgotten = true
   forgetConversation(entry.sessionKey, entry.conversationId)
   existingRecord(key)?.held.delete(copyId)
 }
@@ -353,10 +356,18 @@ export function isConversationReleased(cacheDir: string, sessionKey: string): bo
 }
 
 /** Restore one OpenCode session before its conversation binding is resolved. */
-export async function hydrateConversationState(
-  cacheDir: string,
-  sessionKey: string,
-): Promise<{
+export async function hydrateConversationState(cacheDir: string, sessionKey: string): Promise<RestoredConversationState | undefined> {
+  const key = snapshotKey(cacheDir, sessionKey)
+  await restoreReleased(cacheDir, key)
+  const forgotten = idleConversations.get(key)
+  try {
+    return await hydrateFromSnapshot(cacheDir, sessionKey)
+  } finally {
+    if (forgotten?.forgotten && idleConversations.get(key) === forgotten) idleConversations.delete(key)
+  }
+}
+
+type RestoredConversationState = {
   conversationId: string
   postCompactionRebase: boolean
   toolCatalog: OpencodeToolDef[]
@@ -367,11 +378,12 @@ export async function hydrateConversationState(
   runHostNote?: string
   /** Another copy advanced this binding: the snapshot replaces this copy's per-session turn state. */
   replacesCopyState?: true
-} | undefined> {
+}
+
+async function hydrateFromSnapshot(cacheDir: string, sessionKey: string): Promise<RestoredConversationState | undefined> {
   // Bindings are process-shared but checkpoints and frozen contexts live per module copy (one per
   // Location): a copy behind the latest snapshot any copy saved restores it.
   const key = snapshotKey(cacheDir, sessionKey)
-  await restoreReleased(cacheDir, key)
   const bound = boundConversationId(sessionKey)
   let generation = 0
   let loaded: PersistedConversationLoad | undefined
@@ -571,6 +583,8 @@ function supersededTurnEnd(input: ConversationStateInput): boolean {
   return true
 }
 
+const isEmptyRequestContext = (context: Record<string, unknown>) => encodeMessage("RequestContext", context).length === 0
+
 /** Fork: capture now, as turn-end saves are not awaited; a queued capture could compact away a later Run's blobs. */
 function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): () => Promise<boolean> {
   const key = snapshotKey(cacheDir, input.sessionKey)
@@ -629,9 +643,16 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
       )
       return true
     }
+    let requestContext = snapshot.requestContext
+    if (isEmptyRequestContext(requestContext)) {
+      // The context LRU evicted it. Without one the snapshot could not be read back.
+      const saved = await getPersistedConversation(cacheDir, input.sessionKey).catch(() => undefined)
+      requestContext = saved?.requestContext ?? requestContext
+    }
     try {
       await persistConversation(cacheDir, {
         ...snapshot,
+        requestContext,
         postCompactionRebase: input.postCompactionRebase || hasHostHistoryRewrite(cacheDir, input.sessionKey),
       })
     } catch (error) {
@@ -655,7 +676,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
     )
     if (newestCaptures.get(key) === capture) {
       newestCaptures.delete(key)
-      if (checkpoint?.length && !input.runInProgress) {
+      if (checkpoint?.length && !input.runInProgress && !isEmptyRequestContext(requestContext)) {
         noteIdleConversation(key, input.sessionKey, input.conversationId, checkpoint, blobCompaction.afterCount, blobCompaction.afterBytes)
       }
     }

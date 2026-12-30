@@ -11,7 +11,7 @@ import path from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createCursor } from "../src/index.js"
 import { resetContextEpochsForTests } from "../src/context/epoch.js"
-import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
+import { resetFrozenRequestContextsForTests, setFrozenRequestContext } from "../src/context/frozen.js"
 import { getHostCacheDirOverride } from "../src/context/paths.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { resetHostSteersForTests } from "../src/host-steer.js"
@@ -21,7 +21,9 @@ import { setOfflineClockForTests } from "../src/offline.js"
 import { conversationBlobTotals, resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
-import { conversationCacheFilePath, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import {
+  conversationCacheFilePath, resetConversationPersistenceForTests, setConversationPersistenceHookForTests,
+} from "../src/protocol/conversation-persistence.js"
 import {
   IDLE_CONVERSATION_MS, persistConversationState, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
 } from "../src/protocol/conversation-state.js"
@@ -211,6 +213,7 @@ const aside = { cursor: { [CURSOR_SESSION_GENERATE_OPTION]: true } }
 const A = "ses_a"
 const first = [user("One")]
 const second = [...first, assistant("T1"), user("Two")]
+const afterSummary = [user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`), user("Next")]
 const third = [...second, assistant("T2"), user("Three")]
 /** A turn ends and `pause` follows while its helper waits for the network; the helper's next Run then stays open. Returns the next prompt. */
 async function pauseUnderHelper(pause: () => void, tools?: string[]): Promise<Message[]> {
@@ -249,7 +252,7 @@ const CASES: Record<string, Case> = {
   } },
   "a compaction, then the next message": { play: async (pause) => {
     await call(A, second); pause(); await call(A, second, { cursor: summarize }); pause()
-    await call(A, [user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`), user("Next")])
+    await call(A, afterSummary)
   } },
   "a fork, then the original": { play: async (pause) => {
     await call(A, first); await call(A, second); pause(); await call("ses_fork", third); pause(); await call(A, third)
@@ -370,6 +373,48 @@ it("beside a helper's Run, and after hundreds of other sessions, a released conv
   const { request, blobs } = sent.at(-1) as { request: Fields; blobs: number[] }
   expect(request.conversation_state?.length ?? 0).toBeGreaterThan(0)
   expect(blobs).toEqual([2007, 2009])
+})
+
+it("two calls at once beside a helper's Run both get a conversation that takes long to read", async () => {
+  script = ["tool", "drop", "tool"]
+  sent = []
+  runs = 0
+  const next = await pauseUnderHelper(() => {
+    releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+  })
+  await saveOtherSessions()
+  let finish!: () => void
+  const gate = new Promise<void>((resolve) => { finish = resolve })
+  let reading!: () => void
+  const read = new Promise<void>((resolve) => { reading = resolve })
+  setConversationPersistenceHookForTests(async (phase) => { if (phase === "full-decode") { reading(); await gate } })
+  try {
+    const side = call(A, next, aside)
+    await read
+    const message = call(A, next)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    finish()
+    await Promise.all([side, message])
+  } finally {
+    setConversationPersistenceHookForTests()
+  }
+  const main = (sent[0] as { request: Fields }).request.conversation_id
+  const after = (sent as Array<{ request: Fields; blobs: number[] }>).slice(-2).filter(({ request }) => request.conversation_id === main)
+  expect(after.length).toBeGreaterThan(0)
+  for (const { blobs } of after) expect(blobs).toEqual([2007, 2009])
+})
+
+it("a compaction whose frozen context was evicted leaves a snapshot that brings the conversation back", async () => {
+  script = []
+  sent = []
+  runs = 0
+  await call(A, second)
+  for (let i = 0; i < 300; i++) setFrozenRequestContext(`other-${i}`, { rules_info_complete: true })
+  await call(A, second, { cursor: summarize })
+  releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+  expect(conversationBlobTotals().conversations).toBe(0)
+  await call(A, afterSummary)
+  expect((sent.at(-1) as { blobs: number[] }).blobs).toHaveLength(1)
 })
 
 it("with its snapshot missing, a released conversation keeps nothing of its old turns beside a helper's Run either", async () => {
