@@ -67,6 +67,7 @@
 
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - A scheduled turn no longer ends without a reply when a background report came in after one of its tool calls and an OpenCode plugin had wrapped it in `<system-update>`. A subagent's question could go unanswered that way
+- OpenCode 2.7: after a compaction whose summary or waiting message quotes a closing tag such as `</summary>`, the model no longer gets the summary or that message twice, and it continues the task as before. OpenCode 2.7 escapes such tags
 - OpenCode 2.7: the note it adds when it reloads a folder under an open question, permission request or plan review no longer counts as your message. An open plan stays unapproved, and the model hears of the question and of every tool that had already run instead of running it again
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).

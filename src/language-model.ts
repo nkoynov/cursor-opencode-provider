@@ -12100,6 +12100,11 @@ type PromptHistoryOptions = {
 const RECENT_CONTEXT_OPEN = "<recent-context>\n"
 const RECENT_CONTEXT_CLOSE = "\n</recent-context>"
 
+/** OpenCode 2.7 `session/runner/to-llm-message.ts`, `escapeCheckpoint`: how it stores closing tags in that message. */
+function escapeCheckpointTags(text: string): string {
+  return text.replace(/<\/(conversation-checkpoint|summary|recent-context|subagents|background-work)(?=[\s/>])([^>]*)>/gi, "&lt;/$1$2&gt;")
+}
+
 /**
  * OpenCode 2's message for a compaction (2.6.7 `session/runner/to-llm-message.ts`)
  * without its `<summary>` block, "" when it holds nothing else, or undefined when
@@ -12111,7 +12116,7 @@ function withoutSummary(text: string, summary: string): string | undefined {
   const close = "\n</conversation-checkpoint>"
   if (!text.startsWith("<conversation-checkpoint>\n") || !text.endsWith(close)) return undefined
   // OpenCode keeps the hook's summary verbatim; a host that trims it keeps the trimmed text.
-  const block = [summary, summary.trim()].map((held) => `\n<summary>\n${held}\n</summary>\n`)
+  const block = [summary, summary.trim(), escapeCheckpointTags(summary), escapeCheckpointTags(summary.trim())].map((held) => `\n<summary>\n${held}\n</summary>\n`)
     .find((held) => text.includes(held))
   if (block === undefined) return undefined
   const at = text.indexOf(block)
@@ -12126,11 +12131,11 @@ function withoutWaitingRequest(kept: string, waiting: string): string {
   if (start < 0 || end < start) return kept
   let body = kept.slice(start + RECENT_CONTEXT_OPEN.length, end)
   const label = "[User]: "
-  for (let left = waiting; left;) {
+  for (let left = escapeCheckpointTags(waiting); left;) {
     const gap = body.lastIndexOf(`\n\n${label}`)
     const at = gap >= 0 ? gap + 2 : body.startsWith(label) ? 0 : -1
     if (at < 0) break
-    const text = body.slice(at + label.length)
+    const text = escapeCheckpointTags(body.slice(at + label.length))
     if (left !== text && !left.endsWith(`\n\n${text}`)) break
     left = left.slice(0, -text.length).trimEnd()
     body = body.slice(0, at).trimEnd()

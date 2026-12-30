@@ -256,6 +256,9 @@ const connectEndFrame = (payload: string) => {
 }
 const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string): LanguageModelV3Prompt[number] => ({ role: "assistant", content: [{ type: "text", text }] })
+/** OpenCode 2.7.0 `session/runner/to-llm-message.ts`, `escapeCheckpoint`. */
+const escapeTags = (text: string) => text.replace(
+  /<\/(conversation-checkpoint|summary|recent-context|subagents|background-work)(?=[\s/>])([^>]*)>/gi, "&lt;/$1$2&gt;")
 const tools = [{ type: "function" as const, name: "bash", description: "Run a shell command", inputSchema: { type: "object", properties: { command: { type: "string" } } } }]
 const SESSION = "ses_native_compaction"
 
@@ -873,6 +876,54 @@ describe("native compaction", () => {
     expect(sent(3)).toContain("Later")
     expect(sent(3)).not.toContain(LISTS)
   })
+
+  describe.each([["as they are", (text: string) => text], ["escaped, as OpenCode 2.7 does", escapeTags]] as const)(
+    "closing tags the host stores %s", (_form, stored) => {
+      const SUMMARY = "Wrap it in `<details><summary>Raw</summary>`, then close </Recent-Context > and </conversation-checkpoint>."
+      const copyOf = (kept: string) => user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${stored(SUMMARY)}\n</summary>${kept}\n</conversation-checkpoint>`)
+      const recent = (text: string) => `\n\n<recent-context>\n${stored(text)}\n</recent-context>`
+      const compact = async (summary: string, ...waiting: string[]) => {
+        script = (run, message) => answer(run, message, summary)
+        await read({ prompt: [user("Hello")], tools })
+        await compaction([user("Hello"), assistant("Cursor answer"), ...waiting.map(user)], { [CURSOR_COMPACTION_HOOK_OPTION]: "hook" })
+      }
+
+      it.each([["", SUMMARY], [" the host trims", `\n${SUMMARY}\n\n`]])("leaves out a summary%s, mid-task and before a new message", async (_what, summary) => {
+        await compact(summary)
+        await read({ prompt: [copyOf("")], tools })
+        expect(sent(2)).toStartWith(COMPACTION_CONTINUE_TEXT)
+        await compact(summary)
+        await read({ prompt: [copyOf(""), user("Next")], tools })
+        expect(sent(5)).toStartWith("Next")
+        for (const run of [2, 5]) expect(sent(run)).not.toContain("Wrap it in")
+      })
+
+      it("sends what was kept beside the summary once, as the host wrote it", async () => {
+        await compact(SUMMARY)
+        const kept = recent("[User]: Close </summary> first")
+        const lists = `<subagents>\n${stored('- ses_child (running): Look for "</subagents>"')}\n</subagents>`
+        await read({ prompt: [copyOf(`${kept}\n\n${lists}`), user("Next")], tools })
+        expect(sent(2)).toContain(`History.\n\n${kept.trim()}\n\n${lists}\n</conversation-checkpoint>\n\nNext`)
+        expect(sent(2)).not.toContain("Wrap it in")
+      })
+
+      it("leaves the summary out for a side question too", async () => {
+        await compact(SUMMARY)
+        await read({ prompt: [copyOf(""), user("Why?")], tools,
+          providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: false, [CURSOR_SESSION_GENERATE_OPTION]: true } } })
+        expect(sent(2)).toContain("Why?")
+        expect(sent(2)).not.toContain("Wrap it in")
+      })
+
+      it("sends requests that waited once, though they quote such a tag", async () => {
+        await compact(SUMMARY, "What does </summary> close?", "And </subagents >?")
+        const context = "[User]: Hello\n\n[Assistant]: Cursor answer"
+        await read({ prompt: [copyOf(recent(`${context}\n\n[User]: What does </summary> close?\n\n[User]: And </subagents >?`))], tools })
+        expect(sent(2)).toContain(`${recent(context).trim()}\n</conversation-checkpoint>\n\nWhat does </summary> close?\n\nAnd </subagents >?`)
+        expect(sent(2).split("What does")).toHaveLength(2)
+        expect(sent(2).split("subagents >?")).toHaveLength(2)
+      })
+    })
 
   it.each([
     ["mid-task", [] as LanguageModelV3Prompt],
