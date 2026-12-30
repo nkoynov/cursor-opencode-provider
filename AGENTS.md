@@ -351,7 +351,7 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   checkpoint together, if its newest save was a turn end that landed
   (`releaseIdleConversations`). Read a checkpoint or blob only after
   `restoreSessionState`, and hold a conversation while a call waits without an
-  open Run (`SessionManager.holdConversation`).
+  open Run (`SessionManager.whileHeld`).
   A >100 MiB or incomplete transfer graph warns and warm-reuses; it never remints.
   Track the host notes the checkpoint holds (field 22), across turns, deduplicated
   and bounded, and send them again when it is replaced. A note counts as held once

@@ -680,9 +680,9 @@ export class SessionManager {
   private readonly tombstoneLimit: number
   private readonly maxOpenSessions: number
 
-  /** By conversation id, also of Runs without an OpenCode session. */
-  private readonly conversationClosedAt = new Map<string, number>()
-  private readonly heldConversations = new Map<string, number>()
+  /** By conversation id, also of Runs without an OpenCode session, and by OpenCode session id. */
+  private readonly usedAt = new Map<string, number>()
+  private readonly held = new Map<string, number>()
 
   constructor(options: SessionManagerOptions = {}) {
     this.now = options.now ?? Date.now
@@ -708,28 +708,35 @@ export class SessionManager {
 
   /** When a Run on this conversation last ended: Infinity while one is open. */
   lastConversationUse(openCodeSessionId: string, conversationId: string): number {
-    if (openRunsBySession.has(openCodeSessionId) || this.heldConversations.has(conversationId)) return Infinity
+    if (openRunsBySession.has(openCodeSessionId) || this.held.has(conversationId) || this.held.has(openCodeSessionId)) return Infinity
     for (const session of this.sessions) {
       if (session.conversationId === conversationId || stoppedWith(session) === openCodeSessionId) return Infinity
     }
-    return this.conversationClosedAt.get(conversationId) ?? 0
+    return Math.max(this.usedAt.get(conversationId) ?? 0, this.usedAt.get(openCodeSessionId) ?? 0)
   }
 
-  /** Keep a conversation in use although no Run on it may be open, as between a call's attempts. Returns the end of it. */
-  holdConversation(conversationId: string): () => void {
-    this.heldConversations.set(conversationId, (this.heldConversations.get(conversationId) ?? 0) + 1)
-    return () => {
-      const left = this.heldConversations.get(conversationId)! - 1
-      if (left > 0) this.heldConversations.set(conversationId, left)
-      else this.heldConversations.delete(conversationId)
-      this.noteConversationUse(conversationId)
+  /**
+   * Keep a conversation, by its own id or its OpenCode session's, in use although no Run on it may be open: while a call
+   * sets its Run up, and between a call's attempts.
+   */
+  async whileHeld<T>(id: string | undefined, work: () => Promise<T>): Promise<T> {
+    if (!id) return work()
+    this.held.set(id, (this.held.get(id) ?? 0) + 1)
+    try {
+      return await work()
+    } finally {
+      const left = this.held.get(id)! - 1
+      if (left > 0) this.held.set(id, left)
+      else this.held.delete(id)
+      this.noteUse(id)
     }
   }
 
-  private noteConversationUse(conversationId: string): void {
-    this.conversationClosedAt.delete(conversationId)
-    this.conversationClosedAt.set(conversationId, Date.now())
-    if (this.conversationClosedAt.size > 1_024) this.conversationClosedAt.delete(this.conversationClosedAt.keys().next().value!)
+  private noteUse(id: string | undefined): void {
+    if (!id) return
+    this.usedAt.delete(id)
+    this.usedAt.set(id, Date.now())
+    if (this.usedAt.size > 2_048) this.usedAt.delete(this.usedAt.keys().next().value!)
   }
 
   registerSession(session: CursorSession): void {
@@ -1337,7 +1344,8 @@ export class SessionManager {
     session.mirroredTodos = undefined
     session.blobs?.clear()
     this.sessions.delete(session)
-    this.noteConversationUse(session.conversationId)
+    this.noteUse(session.conversationId)
+    this.noteUse(stoppedWith(session))
     if (session.openCodeSessionId) {
       const runs = openRunsBySession.get(session.openCodeSessionId)
       runs?.delete(session.sessionId)

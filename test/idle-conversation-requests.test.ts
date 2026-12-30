@@ -52,6 +52,8 @@ let sent: unknown[] = []
 let runs = 0
 let failing = 0
 let onSummary: (() => void) | undefined
+/** Runs while a call gets its token, between reading its conversation back and opening its Run. */
+let onSetup: (() => void) | undefined
 
 const frame = (payload: Uint8Array, flags = 0) => {
   const header = Buffer.alloc(5)
@@ -189,6 +191,7 @@ async function call(session: string, prompt: Message[], more: { cursor?: Fields;
   const root = getHostCacheDirOverride()!
   const model = createCursor({ name: "cursor", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root, retry: { baseDelayMs: 1, maxDelayMs: 2 },
     getAccessToken: async () => {
+      onSetup?.()
       if (failing-- > 0) throw Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" })
       return "example-token"
     } }).languageModel("claude-opus-5-5")
@@ -314,6 +317,31 @@ it("the minute's sweep releases a conversation only read from disk, but none dur
   await call(A, second, { cursor: summarize })
   onSummary = undefined
   expect(during).toBe(1)
+})
+
+it("a message beside a helper's Run keeps its conversation when that Run ends during the message's setup", async () => {
+  script = ["tool", "tool"]
+  sent = []
+  runs = 0
+  const step = await call(A, first)
+  await call(A, [user("Check the docs")], { tools: ["bash"] })
+  const turn = [...first, step!, result(step!)]
+  await call(A, turn)
+  const helper = sessionManager.openSessionsStoppedWith(A)
+  expect(helper).toHaveLength(1)
+  let swept = 0
+  onSetup = () => {
+    for (const run of helper) sessionManager.close(run)
+    releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+    swept++
+  }
+  try {
+    await call(A, [...turn, assistant("T1"), user("Two")])
+  } finally {
+    onSetup = undefined
+  }
+  expect(swept).toBeGreaterThan(0)
+  expect((sent.at(-1) as { blobs: number[] }).blobs).toEqual([2007, 2009])
 })
 
 it("a side question late in the snapshot's day keeps the conversation for the next one", async () => {
