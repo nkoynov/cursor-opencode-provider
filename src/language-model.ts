@@ -474,6 +474,7 @@ import {
   CURSOR_INTERRUPTED_CALLS_OPTION,
   CURSOR_LATEST_ANSWER_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_HOST_WITHOUT_WEBFETCH_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
   CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION,
@@ -4346,6 +4347,7 @@ async function startSession(
     knownMcpServers,
     allowTools: allowTools || isCompaction,
     quietTurns: !!quietTurnPromptPrefix(callOptions.headers),
+    hostWithoutWebfetch: callOptions.providerOptions?.cursor?.[CURSOR_HOST_WITHOUT_WEBFETCH_OPTION] === true,
     currentToolNames: isCompaction ? undefined : currentToolNames,
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
@@ -11775,6 +11777,7 @@ export function buildOpenCodeInteractionGuidance(
     knownMcpServers?: Iterable<string>
     allowTools?: boolean
     quietTurns?: boolean
+    hostWithoutWebfetch?: boolean
     currentToolNames?: ReadonlySet<string>
   } = {},
 ): string | undefined {
@@ -11885,6 +11888,16 @@ export function buildOpenCodeInteractionGuidance(
   if (names.has(CUSTOM_WEBFETCH_TOOL)) {
     instructions.push(
       `- To fetch a known URL, call \`${CUSTOM_WEBFETCH_TOOL}\`${via(CUSTOM_WEBFETCH_TOOL)}; do not use Cursor's native WebFetch interaction.`,
+    )
+  }
+  const executeText = tools.find((tool) => tool.name === "execute")?.description ?? ""
+  if (options.hostWithoutWebfetch && !names.has(CUSTOM_WEBFETCH_TOOL) && executeText.includes("Use `fetch` for HTTP requests")) {
+    const save = executeText.includes("`file(path)`") ? "`await file(path).write(await fetch(url))`"
+      : names.has("shell") || names.has("bash") ? "a shell command" : undefined
+    instructions.push(
+      `- To read a known URL, use \`fetch(url)\` inside OpenCode \`execute\`${via("execute")}; do not use Cursor's native WebFetch interaction, which is always refused here. `
+        + "`fetch` gives the page as it is, HTML included, and long output is cut, so return only the part you need from a large page."
+        + (save ? ` Save what isn't text, such as an image or a PDF, to a file with ${save} instead of returning it.` : ""),
     )
   }
   if (names.has(CUSTOM_LIST_MCP_RESOURCES_TOOL)) {

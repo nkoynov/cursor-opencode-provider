@@ -461,6 +461,41 @@ describe("buildOpenCodeInteractionGuidance", () => {
     expect(buildOpenCodeInteractionGuidance(tools, false, "/workspace/project", { knownMcpServers: ["servers"] })).toBe(guidance)
   })
 
+  describe("web pages when the host has no webfetch", () => {
+    // OpenCode 2.7.0 `codemode/tool.ts`, `description`. 2.6.7's plain form is the same as 2.7.0's with `fetch`.
+    const plain = "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\nUse `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+    const full = "Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+    const denied = "HTTP `fetch` is denied by permission policy. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
+    const guide = (description: string | undefined, hostWithoutWebfetch: boolean, ...extra: Array<{ name: string; sourceName?: string }>) =>
+      buildOpenCodeInteractionGuidance([{ name: "read" }, { name: "execute", description }, ...extra], false, "/workspace/project", { hostWithoutWebfetch })!
+
+    it("names fetch() inside execute instead of Cursor's WebFetch", () => {
+      const line = guide(plain, true, { name: "shell" }).split("\n").find((text) => text.includes("WebFetch"))!
+      expect(line).toStartWith("- To read a known URL, use `fetch(url)` inside OpenCode `execute` through CallDynamicTool (namespace `opencode`); do not use Cursor's native WebFetch interaction")
+      expect(line).toContain("return only the part you need from a large page")
+      expect(line).toContain("to a file with a shell command instead of returning it.")
+      expect(guide(full, true, { name: "shell" })).toContain("to a file with `await file(path).write(await fetch(url))` instead of returning it.")
+      expect(guide(plain, true)).not.toContain("to a file with")
+    })
+
+    it("says nothing of it when execute may not fetch, another tool does, or there is no execute", () => {
+      for (const text of [
+        guide(denied, true, { name: "shell" }), guide(undefined, true),
+        buildOpenCodeInteractionGuidance([{ name: "read" }], false, "/workspace/project", { hostWithoutWebfetch: true })!,
+      ]) expect(text).not.toContain("WebFetch")
+      const own = guide(plain, true, { name: "custom_webfetch", sourceName: "docs_web_fetch" })
+      expect(own).toContain("- To fetch a known URL, call `custom_webfetch`")
+      expect(own).not.toContain("fetch(url)")
+    })
+
+    it("leaves the text as it was on a host that has webfetch, also for an agent that may not use it", () => {
+      for (const extra of [[], [{ name: "custom_webfetch", sourceName: "webfetch" }]]) {
+        expect(guide(plain, false, ...extra)).toBe(guide(undefined, false, ...extra))
+        expect(guide(plain, false, ...extra)).not.toContain("fetch(url)")
+      }
+    })
+  })
+
   it("names the Cursor tool for every bridged host tool it tells the model to use", () => {
     const guidance = buildOpenCodeInteractionGuidance([
       { name: "question" },

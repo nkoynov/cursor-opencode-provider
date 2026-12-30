@@ -3169,6 +3169,22 @@ describe("opencode2 setup", () => {
     })
   })
 
+  test("the session context says when the host has no webfetch at all", async () => {
+    const { ctx, hooks, transforms, sessionLocations } = fakeContext()
+    sessionLocations.set("s-webfetch", "/proj")
+    await setupPlugin(ctx)
+    const told = async (...ids: string[]) => {
+      const tools = ids.map((id) => ({ id }))
+      transforms.get("tool")!({ list: () => tools, get: (id: string) => tools.find((tool) => tool.id === id), add: () => {} })
+      const event: any = { sessionID: "s-webfetch", agent: "build", model: { providerID: "cursor" }, options: { opencodeHostWithoutWebfetch: true } }
+      await hooks.get("session.context")!(event)
+      return event.options.opencodeHostWithoutWebfetch
+    }
+    expect(await told("read", "webfetch")).toBeUndefined()
+    expect(await told("read")).toBe(true)
+    expect(await told("read", "webfetch")).toBeUndefined()
+  })
+
   test("the session context carries the active host agent into provider options", async () => {
     const { ctx, hooks, sessionLocations } = fakeContext()
     sessionLocations.set("s-plan-agent", "/proj")

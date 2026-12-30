@@ -149,7 +149,7 @@ describe("the user turn of a fresh Run", () => {
   }
 
   /** Run one step; returns the Run request Cursor got, if the step opened one. */
-  async function step(sessionKey: string, prompt: Prompt, options: { toolsAllowed?: boolean; tools?: [] } = {}): Promise<any> {
+  async function step(sessionKey: string, prompt: Prompt, options: { toolsAllowed?: boolean; tools?: LanguageModelV3CallOptions["tools"]; cursor?: Record<string, boolean> } = {}): Promise<any> {
     const realFetch = globalThis.fetch
     globalThis.fetch = (async () => { throw new Error("no network in this test") }) as unknown as typeof fetch
     try {
@@ -164,6 +164,7 @@ describe("the user turn of a fresh Run", () => {
         prompt,
         headers: { "x-opencode-session-id": sessionKey, "x-opencode-session": sessionKey },
         tools: options.tools ?? [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
+        ...(options.cursor ? { providerOptions: { cursor: options.cursor } } : {}),
         ...(options.toolsAllowed === false ? { toolChoice: { type: "none" } } : {}),
       } as LanguageModelV3CallOptions)
       const reader = hostReader(result.stream)
@@ -286,6 +287,14 @@ describe("the user turn of a fresh Run", () => {
     const requestContext = run.action.user_message_action.request_context
     expect(requestContext.mcp_meta_tool_options?.mcp_descriptors ?? []).toEqual([])
     expect(userText(run)).toBe("You are a title generator.\n\n<input>\nget my latest Slack message\n</input>")
+  })
+
+  it("tells the model of fetch() inside execute only on a host without webfetch", async () => {
+    const tools = [{ type: "function" as const, name: "execute", description: "Run JavaScript. Use `fetch` for HTTP requests.", inputSchema: { type: "object" as const, properties: {} } }]
+    const told = async (cursor?: Record<string, boolean>) =>
+      JSON.stringify(await step(newSession(), [{ role: "system", content: SYSTEM }, user(QUESTION)] as Prompt, { tools, ...(cursor ? { cursor } : {}) }))
+    expect(await told({ opencodeHostWithoutWebfetch: true })).toContain("To read a known URL, use `fetch(url)`")
+    expect(await told()).not.toContain("To read a known URL")
   })
 
   it("does not send again a steer the model answered early when a note follows it", async () => {

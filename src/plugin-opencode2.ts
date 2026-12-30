@@ -9,6 +9,7 @@ import {
   CURSOR_COMPACTION_HOOK_OPTION,
   CURSOR_COMPACTION_OPTION,
   CURSOR_HOST_AGENT_OPTION,
+  CURSOR_HOST_WITHOUT_WEBFETCH_OPTION,
   CURSOR_MESSAGE_IDS_OPTION,
   CURSOR_SESSION_EDITS_DENIED_OPTION,
   CURSOR_SESSION_GENERATE_OPTION,
@@ -61,7 +62,7 @@ import {
   applyCursorIntegration,
   requireCursorAccessToken,
 } from "./opencode2/integration.js"
-import { registerTodoTools } from "./opencode2/todo-tools.js"
+import { hostHasTool, registerTodoTools } from "./opencode2/todo-tools.js"
 import { registerCursorImageSaveTool } from "./opencode2/image-save-tool.js"
 import { registerCursorUsage } from "./opencode2/usage.js"
 import { OPENCODE_2_TOOL_DIALECT } from "./protocol/tools.js"
@@ -497,8 +498,10 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
 
     // This editor is shared by every provider at the location. Only register
     // our own tools here; OpenCode places MCP tools when it snapshots a request.
+    let hostHasWebfetch = true
     await track(
       ctx.tool.transform((draft) => {
+        hostHasWebfetch = hostHasTool(draft, "webfetch")
         // OpenCode 2 dropped host todowrite/todoread. Off by default
         // (`CURSOR_OPENCODE2_TODOS=1`/`true` force-enables). When on, register
         // them as direct catalog tools (`codemode: false` + output schema) if
@@ -719,6 +722,8 @@ const plugin: Plugin2 & { server: typeof CursorPlugin } = {
         event.options ??= {}
         event.options[CURSOR_MESSAGE_IDS_OPTION] = hostMessageEntries(event.sessionID, event.messages)
         event.options[CURSOR_HOST_AGENT_OPTION] = event.agent
+        if (hostHasWebfetch) delete event.options[CURSOR_HOST_WITHOUT_WEBFETCH_OPTION]
+        else event.options[CURSOR_HOST_WITHOUT_WEBFETCH_OPTION] = true
         await awaitHostHistoryRewrite(opencodeGlobalCacheDir(), event.sessionID)
         delete event.options[CURSOR_SESSION_EDITS_DENIED_OPTION]
         delete event.options[CURSOR_SESSION_PERMISSIONS_UNAVAILABLE_OPTION]
