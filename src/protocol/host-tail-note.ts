@@ -1,5 +1,5 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
-import { isBackgroundResultHostNote } from "./host-notes.js"
+import { hostNoteBody, isBackgroundResultHostNote } from "./host-notes.js"
 
 // OpenCode appends host notes after tool results: system updates, plan-agent
 // reminders, and detached tool media with a synthetic caption.
@@ -12,6 +12,11 @@ const TOOL_MEDIA_CAPTION = "Attached media from tool result:"
 // of `Instructions from: <absolute path>\n<content>` blocks (the same text
 // OpenCode 1 puts in a read's <system-reminder>). No marker reaches the provider.
 export const OPENCODE_INSTRUCTIONS = /^Instructions from: (?:\/|[A-Za-z]:[\\/])/
+// OpenCode 2.7 session/runner/llm.ts, CONTINUE_AFTER_RELOAD.
+const RELOAD_NOTE =
+  "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
+/** Bare, or in the `<system-update>` a host plugin puts around it. */
+export const isReloadNote = (text: string): boolean => hostNoteBody(text) === RELOAD_NOTE
 type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 export function wrappedHostNote(text: string, open: string, close: string): boolean {
@@ -39,13 +44,14 @@ export function hostTailNote(message: LanguageModelV3CallOptions["prompt"][numbe
   for (const part of message.content) {
     if (part.type !== "text") return undefined
     const text = part.text.trim()
+    // The reload note is true only where it stands, so a rebuilt history tells it and nothing carries it on.
+    if (isSystemReminder(text) || isReloadNote(text)) {
+      reminderOnly = true
+      continue
+    }
     if (isHostNoteText(text)) {
       texts.push(text)
       append = true
-      continue
-    }
-    if (isSystemReminder(text)) {
-      reminderOnly = true
       continue
     }
     return undefined

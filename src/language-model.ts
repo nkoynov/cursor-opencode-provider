@@ -66,6 +66,7 @@ import {
   hostToolErrorText,
   hostToolRefusal,
   isHostToolInterrupted,
+  isInterruptedErrorType,
   parseHostToolErrorEnvelope,
   type HostToolError,
 } from "./tool-error-envelope.js"
@@ -340,6 +341,7 @@ import {
 import {
   hostTailNote,
   isHostNoteText,
+  isReloadNote,
   OPENCODE_INSTRUCTIONS,
   SYSTEM_UPDATE_CLOSE,
   SYSTEM_UPDATE_OPEN,
@@ -11305,7 +11307,7 @@ function extractToolResultContent(prompt: LanguageModelV3CallOptions["prompt"]):
         error: isError ? text || "OpenCode tool execution failed" : undefined,
         ...(hostError ? { hostError } : {}),
         ...(refusal ? { refusal } : {}),
-        ...(failure?.type === "aborted" ? { interrupted: true } : {}),
+        ...(isInterruptedErrorType(failure?.type) ? { interrupted: true } : {}),
         ...(media.length > 0 ? { media } : {}),
         ...(instruction ? { notes: [instruction] } : {}),
       })
@@ -12407,7 +12409,10 @@ export function liveUserTurn(
     const text = extractUserText(kept as unknown as Record<string, unknown>)
     return text && text !== "." && !opts?.omit?.(text) ? [text] : []
   })
-  return { start, text: texts.join("\n\n") }
+  // With nothing else to send, as in a step taken over from another model, the reload note says why the turn goes on.
+  const own = texts.length > 0 ? texts : prompt.slice(-1).flatMap(({ content }) => Array.isArray(content)
+    ? content.flatMap((part) => part.type === "text" && isReloadNote(part.text) ? [part.text] : []) : [])
+  return { start, text: own.join("\n\n") }
 }
 
 /** Fork: the user's own text since the model's last output; a host note alone does not settle a CreatePlan, an attachment does. */

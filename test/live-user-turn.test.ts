@@ -11,6 +11,8 @@ import { sessionManager } from "../src/session.js"
 import { forgetEarlySteers, recordEarlySteer } from "../src/host-steer.js"
 import { decodeFramePayload, encodeFrame } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
+import { recordPlanOperation, resetPlanOperationsForTests } from "../src/protocol/plan-operations.js"
+import { mayEndQuietly } from "../src/protocol/quiet-turn.js"
 import { resetCheckpointsForTests, setCheckpoint } from "../src/protocol/checkpoint.js"
 import { resetConversationBindingsForTests, restoreConversationBinding } from "../src/protocol/conversation-bind.js"
 import {
@@ -30,6 +32,7 @@ const QUESTION = "Is cursor cli better than open code"
 const TASK_NOTE = '<task id="ses_bg" state="completed">\n<summary>Background task completed: run the tests</summary>\n<task_result>\nAll 12 tests pass.\n</task_result>\n</task>'
 const SYSTEM_UPDATE = "<system-update>\nThe available tools have changed.\n</system-update>"
 const STEER = "Also check the README"
+const RELOADED = "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
 const SYSTEM = "You are a coding agent."
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
@@ -129,6 +132,7 @@ describe("the user turn of a fresh Run", () => {
     for (const sessionKey of sessions.splice(0)) forgetEarlySteers(sessionKey)
     sessionManager.dispose()
     resetTurnStateForTests()
+    resetPlanOperationsForTests()
     resetCheckpointsForTests()
     resetConversationBindingsForTests()
     resetConversationPersistenceForTests()
@@ -440,6 +444,108 @@ describe("the user turn of a fresh Run", () => {
     ] as Prompt)
 
     expect(userText(run)).toStartWith(`${STEER}\n\n${TASK_NOTE}`)
+  })
+
+  describe("after OpenCode reloaded the folder under an open question", () => {
+    const REMINDER = "<system-reminder>\nBe concise.\n</system-reminder>"
+    const id = (exec: number) => `cursor_00000000-0000-4000-8000-000000000001_${exec}`
+    const calls = (...tools: Array<[number, string]>) => ({ role: "assistant",
+      content: tools.map(([exec, toolName]) => ({ type: "tool-call", toolCallId: id(exec), toolName, input: { path: "a" } })) })
+    const finished = { type: "tool-result", toolCallId: id(1), toolName: "read", output: { type: "text", value: "WORK-DONE" } }
+    const cancelled = { type: "tool-result", toolCallId: id(2), toolName: "question",
+      output: { type: "text", value: "Interaction cancelled because the location shut down" },
+      providerOptions: { cursor: { opencodeToolResult: { callID: id(2), status: "error",
+        failure: { type: "tool.interrupted", text: "Interaction cancelled because the location shut down" } } } } }
+    const asked = [{ role: "system", content: SYSTEM }, user("Hello"), assistant("Hi."), user("Pick a colour"),
+      calls([2, "question"]), { role: "tool", content: [cancelled] }]
+    const besideWork = [...asked.slice(0, -2), calls([1, "read"], [2, "question"]), { role: "tool", content: [finished, cancelled] }]
+    const WRAPPED = user(`<system-update>\n${RELOADED}\n</system-update>`)
+    const withReminder = { role: "user", content: [{ type: "text", text: RELOADED }, { type: "text", text: REMINDER }] }
+
+    it.each([["alone", user(RELOADED)], ["with a plugin's reminder", withReminder], ["wrapped by a plugin", WRAPPED]])(
+      "rebuilds the turn with every result and tells the note once (%s)", async (_, note) => {
+        for (const [turn, results] of [[asked, []], [besideWork, ["WORK-DONE"]]] as const) {
+          const run = await step(newSession({ checkpointed: true }), [...turn, note] as Prompt)
+          const { transcript, live } = splitTranscript(run)
+          expect(run.conversation_state?.length ?? 0).toBe(0)
+          expect(live).toStartWith("Continue the interrupted turn from the conversation history above.")
+          expect(live).not.toContain(RELOADED)
+          for (const text of [...results, "[called question]", "Interaction cancelled because the location shut down", RELOADED]) {
+            expect(occurrences(transcript, text)).toBe(1)
+          }
+        }
+      })
+
+    it.each([["bare", user(RELOADED)], ["wrapped", WRAPPED]])("does not tell the note again in a later turn, nor after the conversation is replaced (%s)", async (_, note) => {
+      const sessionKey = newSession({ checkpointed: true })
+      runTokens = 1_999
+      try {
+        await step(sessionKey, [...besideWork, note] as Prompt)
+        const later = [...besideWork, note, assistant("Teal."), user("Thanks")]
+        expect(userText(await step(sessionKey, later as Prompt))).not.toContain(RELOADED)
+        // The host rewrote its history, so nothing of the old conversation goes on.
+        const rewritten = splitTranscript(await step(sessionKey, [user("Summary"), assistant("Not Cursor's"), user("Next")] as Prompt))
+        expect(rewritten.transcript + rewritten.live).not.toContain(RELOADED)
+        expect(rewritten.transcript).toContain("Not Cursor's")
+      } finally {
+        runTokens = 1
+      }
+    })
+
+    it.each(["Use teal", `${RELOADED} Is that your doing?`, `What does "${RELOADED}" mean?`])(
+      "goes on with the user's message, not the note: %s", async (text) => {
+        for (const note of [user(RELOADED), WRAPPED]) {
+          const run = await step(newSession({ checkpointed: true }), [...asked, note, user(text)] as Prompt)
+          expect(run.conversation_state.length).toBeGreaterThan(0)
+          expect(userText(run)).toStartWith(text)
+          expect(occurrences(userText(run), RELOADED)).toBe(occurrences(text, RELOADED))
+        }
+      })
+
+    it.each([`${RELOADED} Is that your doing?`, `What does "${RELOADED}" mean?`])(
+      "takes a message that quotes the note for the user's: %s", async (text) => {
+        expect(userText(await step(newSession({ checkpointed: true }), [...asked, user(text)] as Prompt))).toStartWith(text)
+        const sameMessage = { role: "user", content: [{ type: "text", text: RELOADED }, { type: "text", text }] }
+        expect(userText(await step(newSession({ checkpointed: true }), [...asked, sameMessage] as Prompt))).toContain(text)
+      })
+
+    it("keeps an open plan review unapproved, until the user writes", async () => {
+      const sessionKey = newSession({ checkpointed: true })
+      expect(recordPlanOperation(sessionKey, { interactionId: 42, hostCallId: id(2), planPath: "/workspace/plan.md",
+        planUri: "file:///workspace/plan.md", markdown: "# Plan\n", phase: "review", bridgeKind: "approve",
+        afterWrite: "review", reviewToolName: "question" }).ok).toBe(true)
+      expect(await step(sessionKey, [...asked, WRAPPED] as Prompt)).toBeUndefined()
+      expect(await step(sessionKey, [...asked, user(RELOADED)] as Prompt)).toBeUndefined()
+      expect(streamed.map((part) => part.delta ?? "").join("")).toContain("No implementation was approved")
+      const run = await step(sessionKey, [...asked, user(RELOADED), user("Build it")] as Prompt)
+      expect(userText(run)).toStartWith("Build it")
+    })
+
+    it("tells a Run that goes on with another model's tool step why it goes on", async () => {
+      const theirs = JSON.parse(JSON.stringify(asked).replaceAll(id(2), "call_theirs"))
+      const { transcript, live } = splitTranscript(await step(newSession(), [...theirs, user(RELOADED)] as Prompt))
+      expect(live).toStartWith(RELOADED)
+      expect(userText(await step(newSession(), [...theirs, WRAPPED] as Prompt))).toContain(RELOADED)
+      expect(transcript).toContain("Pick a colour")
+      expect(transcript).not.toContain(RELOADED)
+      expect(userText(await step(newSession(), [...theirs, user(REMINDER)] as Prompt))).not.toContain(RELOADED)
+    })
+
+    it("goes on with a quiet scheduled turn", async () => {
+      process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX = "[Host: scheduled task"
+      try {
+        const scheduled = [...besideWork.slice(0, 3), user('[Host: scheduled task "a"]\n\nCheck the page.'), ...besideWork.slice(4)]
+        const run = await step(newSession({ checkpointed: true }), [...scheduled, user(RELOADED)] as Prompt)
+        expect(splitTranscript(run).transcript).toContain("WORK-DONE")
+        const headers = { "x-opencode-session-id": "ses_1", "x-opencode-session": "ses_1" }
+        const reading = [calls([3, "read"]), { role: "tool", content: [{ ...finished, toolCallId: id(3) }] }]
+        const quiet = scheduled.map((message) => JSON.parse(JSON.stringify(message).replaceAll('"question"', '"shell"')))
+        expect(mayEndQuietly({ headers, prompt: [...quiet, user(RELOADED), ...reading] as Prompt })).toBe(true)
+        expect(mayEndQuietly({ headers, prompt: [...quiet, user(`${RELOADED} Why?`), ...reading] as Prompt })).toBe(false)
+      } finally {
+        delete process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX
+      }
+    })
   })
 
   describe("a turn that ends without a reply", () => {

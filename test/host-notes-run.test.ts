@@ -983,6 +983,10 @@ describe("host notes through a full provider Run", () => {
       output: { type: "text", value: "The user declined this tool call" },
       providerOptions: { cursor: { opencodeToolResult: { callID: toolCallId, status: "error",
         failure: { type: "aborted", text: "The user declined this tool call" } } } } }),
+    "location shutdown": (toolCallId) => ({ type: "tool-result", toolCallId, toolName: "read",
+      output: { type: "text", value: "Permission request cancelled because the location shut down." },
+      providerOptions: { cursor: { opencodeToolResult: { callID: toolCallId, status: "error",
+        failure: { type: "tool.interrupted", text: "Permission request cancelled because the location shut down." } } } } }),
   }
 
   async function abandonReadThenAsk(sessionKey: string, acknowledgement: string,
@@ -1076,6 +1080,10 @@ describe("host notes through a full provider Run", () => {
 
   it("keeps the checkpoint after a native abort result is followed by a new user turn", async () => {
     await abandonReadThenAsk("ses_unattributed_native_abort", "checkpoint", unattributedResults["native abort"])
+  }, 30_000)
+
+  it("keeps the checkpoint after a call the closing folder cancelled is followed by a new user turn", async () => {
+    await abandonReadThenAsk("ses_location_shutdown", "checkpoint", unattributedResults["location shutdown"])
   }, 30_000)
 
   it("steers the held Run after a classic error result is followed by a new message", async () => {

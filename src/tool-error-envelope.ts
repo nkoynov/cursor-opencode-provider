@@ -43,9 +43,11 @@ export function hostToolErrorText(error: HostToolError): string {
   return error.content ? `${message}\n\n${error.content}` : message
 }
 
+/** By the user, or from OpenCode 2.7 by the folder closing. */
+export const isInterruptedErrorType = (type: string | undefined): boolean => type === "aborted" || type === "tool.interrupted"
+
 export function isHostToolInterrupted(error: HostToolError): boolean {
-  return error.type === "aborted"
-    || error.type === "tool.interrupted"
+  return isInterruptedErrorType(error.type)
     || error.message === "Tool execution interrupted"
     || error.message.startsWith("Tool execution interrupted: ")
 }

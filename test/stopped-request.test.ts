@@ -405,6 +405,31 @@ describe("a request the user stopped", () => {
     expect(seed).toMatch(/<stopped_request>[^]*Write the essay[^]*<\/stopped_request>[^]*Read the notes[^]*NOTES/)
   })
 
+  it.each(["silent", "fail"] as const)("never counts OpenCode's note of a reloaded folder as the user's (%s)", async (does) => {
+    const reloaded = user("The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work.")
+    fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+    await turn([user("Hello")])
+    runs[1] = "held"
+    const call = await turn([...HELLO, user("Read the notes")])
+    sessionManager.dispose()
+    const step = toolStep(call)
+    Object.assign(step[1]!.content[0]!, { providerOptions: { cursor: { opencodeToolResult: {
+      callID: call!.toolCallId, status: "error", failure: { type: "tool.interrupted", text: "The location shut down" } } } } })
+    const open = [...HELLO, user("Read the notes"), ...step, reloaded]
+    if (does === "silent") {
+      await stop(open, "silent")
+      expect(seedText(requests.at(-1)!.action.user_message_action).split("The location reloaded")).toHaveLength(2)
+    } else {
+      runs[2] = "fail"
+      await turn([...open, user("What is two plus two?")]).catch(() => undefined)
+      expect(peekLostRequest(SESSION)?.text).toEndWith("What is two plus two?")
+      expect(serializeLostRequest(SESSION)).not.toContain("The location reloaded")
+    }
+    await turn([...open, user("What is two plus two?")])
+    expect(live().rest).toContain("What is two plus two?")
+    expect(live().block + live().rest).not.toContain("The location reloaded")
+  })
+
   it("is left out once the user took the message back", async () => {
     await turn([user("Hello")])
     await stop([...HELLO, user("Write the essay")], "text")
