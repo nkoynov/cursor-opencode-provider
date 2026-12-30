@@ -20,10 +20,10 @@ import { resetLostRequestsForTests } from "../src/lost-request.js"
 import { setOfflineClockForTests } from "../src/offline.js"
 import { conversationBlobTotals, resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { MAX_ACTIVE_CONVERSATION_BINDINGS, peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { conversationCacheFilePath, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import {
-  IDLE_CONVERSATION_MS, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
+  IDLE_CONVERSATION_MS, persistConversationState, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
 } from "../src/protocol/conversation-state.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -212,6 +212,28 @@ const A = "ses_a"
 const first = [user("One")]
 const second = [...first, assistant("T1"), user("Two")]
 const third = [...second, assistant("T2"), user("Three")]
+/** A turn ends and `pause` follows while its helper waits for the network; the helper's next Run then stays open. Returns the next prompt. */
+async function pauseUnderHelper(pause: () => void, tools?: string[]): Promise<Message[]> {
+  const step = await call(A, first, { tools })
+  let ended!: () => void
+  const turn = new Promise<void>((resolve) => { ended = resolve })
+  setOfflineClockForTests({ now: () => 0, sleep: async () => { await turn; pause() } })
+  const helper = call(A, [user("Check the docs")], { tools: ["bash"] })
+  while (runs < 2) await new Promise((resolve) => setTimeout(resolve, 1))
+  await call(A, [...first, step!, result(step!)], { tools })
+  ended()
+  await helper
+  expect(sessionManager.openSessionsStoppedWith(A)).toHaveLength(1)
+  return [...first, step!, result(step!), assistant("T1"), user("Two")]
+}
+/** More than stay bound. They leave nothing in the blob store. */
+async function saveOtherSessions(): Promise<void> {
+  for (let i = 0; i < MAX_ACTIVE_CONVERSATION_BINDINGS + 5; i++) {
+    await persistConversationState(getHostCacheDirOverride()!, {
+      sessionKey: `ses_other_${i}`, conversationId: peekConversationId(`ses_other_${i}`), requestContext: { rules_info_complete: true },
+    })
+  }
+}
 type Case = { script?: typeof script; kept?: number; play(pause: () => void): Promise<void> }
 const CASES: Record<string, Case> = {
   "a message or a Resume hours later, twice": { play: async (pause) => {
@@ -253,15 +275,7 @@ const CASES: Record<string, Case> = {
     await call(A, [...first, step!, result(step!), assistant("T1"), user("Two")])
   } },
   "a helper that waits for the network past the turn's end": { script: ["tool", "drop", "tool"], kept: 1, play: async (pause) => {
-    const step = await call(A, first)
-    let ended!: () => void
-    const turn = new Promise<void>((resolve) => { ended = resolve })
-    setOfflineClockForTests({ now: () => 0, sleep: async () => { await turn; pause() } })
-    const helper = call(A, [user("Check the docs")], { tools: ["bash"] })
-    while (runs < 2) await new Promise((resolve) => setTimeout(resolve, 1))
-    await call(A, [...first, step!, result(step!)]); ended()
-    await helper
-    await call(A, [...first, step!, result(step!), assistant("T1"), user("Two")])
+    await call(A, await pauseUnderHelper(pause))
   } },
   "a side question that waits for the network": { script: ["answer", "drop"], kept: 1, play: async (pause) => {
     setOfflineClockForTests({ now: () => 0, sleep: async () => pause() })
@@ -342,6 +356,35 @@ it("a message beside a helper's Run keeps its conversation when that Run ends du
   }
   expect(swept).toBeGreaterThan(0)
   expect((sent.at(-1) as { blobs: number[] }).blobs).toEqual([2007, 2009])
+})
+
+it("beside a helper's Run, and after hundreds of other sessions, a released conversation goes on with every blob", async () => {
+  script = ["tool", "drop", "tool"]
+  sent = []
+  runs = 0
+  const next = await pauseUnderHelper(() => {
+    releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+  })
+  await saveOtherSessions()
+  await call(A, next)
+  const { request, blobs } = sent.at(-1) as { request: Fields; blobs: number[] }
+  expect(request.conversation_state?.length ?? 0).toBeGreaterThan(0)
+  expect(blobs).toEqual([2007, 2009])
+})
+
+it("with its snapshot missing, a released conversation keeps nothing of its old turns beside a helper's Run either", async () => {
+  script = ["tool", "drop", "tool"]
+  sent = []
+  runs = 0
+  const next = await pauseUnderHelper(() => {
+    releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+  }, ["bash", "read", "grep"])
+  fs.rmSync(conversationCacheFilePath(getHostCacheDirOverride()!, A))
+  await call(A, next)
+  const { request } = sent.at(-1) as { request: Fields }
+  expect(request.conversation_state?.length ?? 0).toBe(0)
+  expect(comparable(request)).toContain('"read"')
+  expect(comparable(request)).not.toContain('"grep"')
 })
 
 it("a side question late in the snapshot's day keeps the conversation for the next one", async () => {

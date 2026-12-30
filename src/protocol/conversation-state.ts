@@ -305,9 +305,7 @@ export function releaseIdleConversations(
     dropResumeCheckpoint(entry.conversationId)
     released++
     releasedBytes += entry.blobBytes
-    // Behind another copy: the next request here replaces this copy's state from disk anyway.
-    if (holdsLatestSnapshot(key)) entry.checkpoint = undefined
-    else idleConversations.delete(key)
+    entry.checkpoint = undefined
   }
   if (released) trace(`conversation memory: released idle conversations=${released} blobBytes=${releasedBytes}`)
 }
@@ -349,11 +347,9 @@ async function restoreReleased(cacheDir: string, key: string): Promise<void> {
   existingRecord(key)?.held.delete(copyId)
 }
 
-/** For a session whose own state isn't restored because a helper's Run is open: only what was released comes back. */
-export async function restoreReleasedConversation(cacheDir: string, sessionKey: string): Promise<void> {
-  const key = snapshotKey(cacheDir, sessionKey)
-  const entry = idleConversations.get(key)
-  if (entry && !entry.checkpoint) await restoreReleased(cacheDir, key)
+export function isConversationReleased(cacheDir: string, sessionKey: string): boolean {
+  const entry = idleConversations.get(snapshotKey(cacheDir, sessionKey))
+  return !!entry && !entry.checkpoint
 }
 
 /** Restore one OpenCode session before its conversation binding is resolved. */

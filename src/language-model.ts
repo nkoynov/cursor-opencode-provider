@@ -350,7 +350,7 @@ import {
   clearPersistedConversationState,
   hydrateConversationState,
   releaseIdleConversations,
-  restoreReleasedConversation,
+  isConversationReleased,
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
@@ -4098,10 +4098,10 @@ async function saveSettledToolReplay(
 async function restoreSessionState(sessionKey: string | undefined, cacheDir: string): Promise<void> {
   if (sessionKey) {
     startIdleConversationSweep()
-    // A Run this copy still holds for the session owns its live conversation state.
-    const ownsRun = !!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
-      || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
-    if (ownsRun) await restoreReleasedConversation(cacheDir, sessionKey)
+    // A Run this copy still holds for the session owns its live conversation state. Not of a released one: only a
+    // helper's Run can be open then.
+    const ownsRun = !isConversationReleased(cacheDir, sessionKey) && (!!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+      || sessionManager.openSessionsStoppedWith(sessionKey).length > 0)
     const restored = ownsRun ? undefined : await hydrateConversationState(cacheDir, sessionKey).catch((error) => {
       trace(`conversation persistence: restore failed sessionKey=${sessionKey}: ${String(error)}`)
       return undefined
