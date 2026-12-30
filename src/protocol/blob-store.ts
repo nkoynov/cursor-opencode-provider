@@ -51,7 +51,7 @@ export function getConversationBlob(
   conversationId: string,
   blobId: Uint8Array,
 ): Uint8Array | undefined {
-  return bucket(conversationId).get(hex(blobId))
+  return byConversation.get(conversationId)?.get(hex(blobId))
 }
 
 export function conversationBlobCount(conversationId: string): number {

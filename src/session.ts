@@ -680,6 +680,9 @@ export class SessionManager {
   private readonly tombstoneLimit: number
   private readonly maxOpenSessions: number
 
+  /** By conversation id, also of Runs without an OpenCode session. */
+  private readonly conversationClosedAt = new Map<string, number>()
+
   constructor(options: SessionManagerOptions = {}) {
     this.now = options.now ?? Date.now
     this.setTimer = options.setTimer ?? ((callback, delayMs) => setTimeout(callback, delayMs))
@@ -700,6 +703,13 @@ export class SessionManager {
       options.maxOpenSessions,
       DEFAULT_MAX_OPEN_SESSIONS,
     )
+  }
+
+  /** When a Run on this conversation last ended: Infinity while one is open. */
+  lastConversationUse(openCodeSessionId: string, conversationId: string): number {
+    if (openRunsBySession.has(openCodeSessionId)) return Infinity
+    for (const session of this.sessions) if (session.conversationId === conversationId) return Infinity
+    return this.conversationClosedAt.get(conversationId) ?? 0
   }
 
   registerSession(session: CursorSession): void {
@@ -1307,6 +1317,11 @@ export class SessionManager {
     session.mirroredTodos = undefined
     session.blobs?.clear()
     this.sessions.delete(session)
+    this.conversationClosedAt.delete(session.conversationId)
+    this.conversationClosedAt.set(session.conversationId, Date.now())
+    if (this.conversationClosedAt.size > 1_024) {
+      this.conversationClosedAt.delete(this.conversationClosedAt.keys().next().value!)
+    }
     if (session.openCodeSessionId) {
       const runs = openRunsBySession.get(session.openCodeSessionId)
       runs?.delete(session.sessionId)

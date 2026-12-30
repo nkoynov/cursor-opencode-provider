@@ -348,6 +348,7 @@ import {
 import {
   clearPersistedConversationState,
   hydrateConversationState,
+  releaseIdleConversations,
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
@@ -1215,11 +1216,21 @@ function storeMirroredTodos(
 
 /** Every snapshot keeps a rebuild from host history this process still owes the session. */
 function persistSessionState(cacheDir: string, input: Parameters<typeof persistConversationState>[1]): Promise<void> {
+  if (!idleConversationSweep) {
+    idleConversationSweep = setInterval(() => releaseIdleConversations(lastConversationUse), IDLE_CONVERSATION_SWEEP_MS)
+    idleConversationSweep.unref?.()
+  }
   return persistConversationState(cacheDir, {
     ...input,
     postCompactionRebase: input.postCompactionRebase || postCompactionRebaseBySession.has(input.sessionKey),
   })
 }
+
+const IDLE_CONVERSATION_SWEEP_MS = 60_000
+/** A compaction's own Run is not registered as a session's. */
+const lastConversationUse = (sessionKey: string, conversationId: string): number =>
+  compactingSessions.has(sessionKey) ? Infinity : sessionManager.lastConversationUse(sessionKey, conversationId)
+let idleConversationSweep: ReturnType<typeof setInterval> | undefined
 
 function rememberPostCompactionRebase(sessionKey: string, origin: "unfinished-held-turn" | "restored"): void {
   postCompactionRebaseBySession.delete(sessionKey)

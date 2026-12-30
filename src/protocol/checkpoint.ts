@@ -102,6 +102,11 @@ export function dropResumeCheckpoint(conversationId: string): void {
   byConversationId.delete(conversationId)
 }
 
+/** Fork: put a dropped checkpoint back. It is not a new reading, so occupancy and guard stay. */
+export function restoreResumeCheckpoint(conversationId: string, checkpoint: Uint8Array): void {
+  byConversationId.set(conversationId, checkpoint)
+}
+
 /** Test helper — wipe all stored checkpoints. */
 export function resetCheckpointsForTests(): void {
   byConversationId.clear()
