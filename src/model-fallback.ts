@@ -211,6 +211,8 @@ export type ModelFallbackStop = {
   unrecordedTools: HostToolRun[]
   /** The stop text the turn ended with; finding it in the host history ties the reply to this stop. */
   message: string
+  /** Calls of the stopped step that were still out: their results don't go on with the turn, also after a restart. */
+  toolCallIds?: string[]
 }
 
 const stopsBySession = new Map<string, ModelFallbackStop>()
@@ -254,6 +256,7 @@ export function parseModelFallbackStop(raw: string): ModelFallbackStop | undefin
         ? v.unrecordedTools.filter((r): r is HostToolRun => typeof r?.toolName === "string" && typeof r?.input === "string")
         : [],
       message: v.message,
+      ...(Array.isArray(v.toolCallIds) ? { toolCallIds: v.toolCallIds.filter((id) => typeof id === "string") } : {}),
     }
   } catch {
     return undefined

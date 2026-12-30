@@ -621,6 +621,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   no answer behind it, only the message missing behind the same answer shows an undo
   (`hasUndoneSteer`; after a compaction that answer is gone too), so its receipt outlives
   Runs the user stopped. It finishes as `error` without an error part (`finishWithoutText`).
+- Fork: the results of a step the safety filter stopped (`toolCallsOfStoppedTurns`, after
+  a restart the stop's `toolCallIds`) end the same way, but leave nothing: 2.x drops the
+  empty step, so the stop text stays the last answer for `matchModelFallbackReply` and a
+  note beside the results stays live. A later report gets its own turn; after a Resume or
+  a restart 2.x asks for text.
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary (fork: by OpenCode's message id where both
   sides have one, else by text: `carriesSteer`), preserve later identical requests and

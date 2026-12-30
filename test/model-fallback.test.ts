@@ -56,8 +56,9 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { resetFrozenRequestContextsForTests } from "../src/context/frozen.js"
 import { admitContextEpoch, peekContextEpoch } from "../src/context/epoch.js"
 import { closeCachedHttp2SessionsForTests } from "../src/transport/connect.js"
-import { markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
+import { markShellCompletionSeen, resetShellCompletionsForTests, trackNativeShellNotice } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
+import { forgetStoppedMessages } from "../src/stopped-request.js"
 import { setMinSummaryCharsForTests } from "../src/compaction-run.js"
 import { hostReader } from "./host-reader.js"
 
@@ -243,6 +244,7 @@ describe("tying the next user turn to the stop", () => {
     expect(parseModelFallbackStop(serializeModelFallbackStop({ ...STOP, unrecordedTools: [{ toolName: "shell", input: "{}" }] })))
       .toEqual({ ...STOP, unrecordedTools: [{ toolName: "shell", input: "{}" }] })
     expect(parseModelFallbackStop("{}")).toBeUndefined()
+    expect(parseModelFallbackStop(JSON.stringify({ ...STOP, toolCallIds: ["c1", 2, null, "c3"] }))?.toolCallIds).toEqual(["c1", "c3"])
     expect(parseModelFallbackStop("not json")).toBeUndefined()
   })
 })
@@ -934,7 +936,7 @@ describe("the turn after a stop", () => {
     }
   })
 
-  async function stepParts(sessionKey: string, prompt: Prompt): Promise<any[]> {
+  async function stepParts(sessionKey: string, prompt: Prompt, headers?: Record<string, string>): Promise<any[]> {
     const realFetch = globalThis.fetch
     globalThis.fetch = (async () => { throw new Error("no network in this test") }) as unknown as typeof fetch
     try {
@@ -942,7 +944,7 @@ describe("the turn after a stop", () => {
         .languageModel("claude-opus-5-5")
       const result = await model.doStream({
         prompt,
-        headers: { "x-opencode-session-id": sessionKey },
+        headers: { "x-opencode-session-id": sessionKey, ...headers },
         tools: [{ type: "function", name: "read", description: "Read a file", inputSchema: { type: "object", properties: {} } }],
       } as LanguageModelV3CallOptions)
       const reader = hostReader(result.stream)
@@ -994,6 +996,108 @@ describe("the turn after a stop", () => {
     } finally {
       cursor.restore()
     }
+  })
+
+  function stoppedInReadStep(): Array<Record<string, unknown>> {
+    fs.writeFileSync(path.join(root, "README.md"), "# demo\n")
+    const turn: Array<Record<string, unknown>> = readTurn("toolu_p1")
+    turn[1] = { interaction_update: { tool_requests_listed: { call_count: 2 } } }
+    return turn
+  }
+  /** Runs that turn; the host's history up to the read's result. */
+  async function stoppedHistory(run: (prompt: unknown[]) => Promise<any[]>): Promise<unknown[]> {
+    const asked = [SYSTEM, user("hello"), assistant("Hi."), user("Read README.md")]
+    const parts = await run(asked)
+    const call = parts.find((part) => part.type === "tool-call")
+    const stopped = parts.flatMap((part) => part.type === "text-delta" ? [part.delta] : []).join("")
+    expect(stopped).toContain("**Stopped:**")
+    return [
+      ...asked,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: JSON.parse(call.input) }, { type: "text", text: stopped }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "read", output: { type: "text", value: "# demo" } }] },
+    ]
+  }
+  async function restartProvider(): Promise<void> {
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetModelFallbackStopsForTests()
+    resetShellCompletionsForTests()
+    resetCheckpointsForTests()
+    resetConversationBindingsForTests()
+    resetConversationPersistenceForTests()
+    resetFrozenRequestContextsForTests()
+  }
+
+  describe("a stop while a tool of the same step is still out", () => {
+    const REPORT = '<background-result kind="subagent" id="ses_child" state="completed">\nCHILD FOUND THE BUG\n</background-result>'
+    const REPHRASED = "Fix it in src/app.ts instead"
+    const text = (run: any) => JSON.stringify(run.action, (_key, value) => value instanceof Uint8Array ? Buffer.from(value).toString() : value)
+    /** OpenCode's step for the tool's results. It leaves an empty one out of its list. */
+    async function results(run: (prompt: unknown[]) => Promise<any[]>, history: unknown[]): Promise<string> {
+      const parts = await run(history)
+      expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"])
+      return parts.at(-1).finishReason.unified
+    }
+    async function stopped(answers: string[], body: (at: { cursor: { runs: any[] }; run: (prompt: unknown[]) => Promise<any[]>; history: unknown[]; sessionKey: string }) => Promise<void>, headers?: Record<string, string>) {
+      const cursor = fakeCursorRuns([stoppedInReadStep(), ...answers.map((answer) => cleanTurn(answer))])
+      try {
+        const { sessionKey } = checkpointedSession()
+        const run = (prompt: unknown[]) => stepParts(sessionKey, prompt as Prompt, headers ?? { "x-opencode-session": sessionKey })
+        await body({ cursor, run, history: await stoppedHistory(run), sessionKey })
+      } finally {
+        cursor.restore()
+      }
+    }
+
+    it.each([undefined, REPORT].flatMap((note) => ["continue with opus 4.8", REPHRASED].flatMap((reply) => [false, true].map((restart) => ({ with: note ? "a note" : "nothing", note, reply, restart })))))(
+      "ends the results' step without a word, with $with beside them, and takes \"$reply\" (restart: $restart)", ({ note, reply, restart }) => stopped(["ok", "done"], async ({ cursor, run, history }) => {
+        const listed = [...history, ...(note ? [user(note)] : [])]
+        expect(await results(run, listed)).toBe("error")
+        expect(cursor.runs).toHaveLength(1)
+        if (restart) await restartProvider()
+
+        await run([...listed, user(reply)])
+        expect(cursor.runs).toHaveLength(2)
+        expect(cursor.runs[1].conversation_state?.length).toBeGreaterThan(0)
+        expect(runText(cursor.runs[1])).toStartWith(reply === REPHRASED ? note ?? REPHRASED : "Read README.md")
+        expect(text(cursor.runs[1])).toContain("these tool calls already ran")
+        if (reply === REPHRASED) expect(runText(cursor.runs[1])).toContain(REPHRASED)
+        if (note) expect(text(cursor.runs[1]).split("CHILD FOUND THE BUG")).toHaveLength(2)
+
+        await run([...listed, user(reply), assistant("ok"), user("And now?")])
+        expect(runText(cursor.runs[2])).toStartWith("And now?")
+        expect(text(cursor.runs[2])).not.toContain("CHILD FOUND THE BUG")
+      }))
+
+    it.each([false, true])("gives a report that comes later a turn of its own (restart: %p)", (restart) => stopped(["ok"], async ({ cursor, run, history }) => {
+      expect(await results(run, history)).toBe("error")
+      if (restart) await restartProvider()
+      await run([...history, user(REPORT)])
+      expect(cursor.runs).toHaveLength(2)
+      expect(runText(cursor.runs[1])).toStartWith(REPORT)
+      expect(text(cursor.runs[1])).not.toContain("Read README.md")
+    }))
+
+    it.each(["before", "after"])("lets OpenCode ask for text when the user resumes %s that step", (when) => stopped([], async ({ run, history, sessionKey }) => {
+      if (when === "after") expect(await results(run, history)).toBe("error")
+      await Bun.sleep(2)
+      forgetStoppedMessages(sessionKey)
+      expect(await results(run, history)).toBe("stop")
+    }))
+
+    it("lets OpenCode ask for text after a restart, as nobody knows of a Resume then", () => stopped([], async ({ cursor, run, history }) => {
+      await restartProvider()
+      expect(await results(run, history)).toBe("stop")
+      expect(cursor.runs).toHaveLength(1)
+    }))
+
+    it.each([
+      ["a subagent", { "x-opencode-session": "ses_top", "x-opencode-parent-session-id": "ses_parent" }],
+      ["OpenCode 1.x", {}],
+    ])("lets the host go on as before for %s", (_who, headers) => stopped([], async ({ run, history }) => {
+      expect(await results(run, history)).toBe("stop")
+    }, headers))
   })
 
   it("still notices another model's answer after a stop", async () => {
