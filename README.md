@@ -104,7 +104,7 @@ Follow [OpenCode 1.x](docs/opencode-1.md) or [OpenCode 2.x](docs/opencode-2.md) 
 
 Then use **browser login** (PKCE) or paste a legacy (`crsr_…`) or fine-grained (`grok_…`) API key from the [Cursor API Keys page](https://cursor.com/dashboard/api). For a fine-grained key, select the [Sign in to the Cursor CLI and SDK permission](https://docs.grok.com/build/agents-window/security/api-keys#permissions).
 
-After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). Startup and reload recheck Cursor's model list even when that file is still fresh. OpenCode 2.x also rechecks it after expiry on host activity. A failed refresh keeps the last good catalog.
+After login, models land in `<host-cache>/cursor-models.json`. Conversation snapshots live under `<host-cache>/cursor-conversations/` (gzip protobuf, one file per host session). Retention defaults to 24 h via [`CURSOR_PROVIDER_CACHE_TTL_MS`](#environment-variables). A saved conversation without a Run for 15 minutes leaves memory and is read back from its snapshot, so the retention, counted from the last save, also applies while the server runs. Startup and reload recheck Cursor's model list even when that file is still fresh. OpenCode 2.x also rechecks it after expiry on host activity. A failed refresh keeps the last good catalog.
 
 ### Paths (host cache)
 

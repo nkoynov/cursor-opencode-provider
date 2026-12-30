@@ -41,7 +41,7 @@ import {
   snapshotConversationBlobs,
 } from "./blob-store.js"
 import { clearCheckpoint, getCheckpoint, getCheckpointOccupancy, restoreCheckpointOccupancy, setCheckpoint,
-  restoreCheckpointOccupancyGuard, serializeCheckpointOccupancyGuard } from "./checkpoint.js"
+  restoreCheckpointOccupancyGuard, serializeCheckpointOccupancyGuard, dropResumeCheckpoint, restoreResumeCheckpoint } from "./checkpoint.js"
 import type { OpencodeToolDef } from "./tools.js"
 import {
   forgetTurnProvenance,
@@ -52,11 +52,13 @@ import {
   serializeTurnProvenance,
 } from "./turn-provenance.js"
 import {
+  checkpointFingerprint,
+  forgetHeldHistoryImages,
   heldHistoryImagesSnapshot,
   rebindHeldHistoryImages,
   restoreHeldHistoryImages,
 } from "./sent-history-images.js"
-import { moveSessionEditsDenySent, restoreSessionEditsDenySent, sessionEditsDenySent } from "./session-edits.js"
+import { forgetSessionEditsGuidance, moveSessionEditsDenySent, restoreSessionEditsDenySent, sessionEditsDenySent } from "./session-edits.js"
 import {
   deletePersistedConversation,
   discardPersistedConversation,
@@ -69,6 +71,7 @@ import {
   type PersistedConversationLoad,
 } from "./conversation-persistence.js"
 import { encodeShellCompletions, restoreShellCompletions } from "../shell-completion.js"
+import { encodeMessage } from "./messages.js"
 
 // Every snapshot write or delete that lands gets a process-wide generation, and writes still queued are counted per
 // module copy; each copy's entry in `held` is the generation it last wrote (landed or failed), restored or adopted.
@@ -234,11 +237,140 @@ export function snapshotGenerationRecordsForTests(): number {
   return snapshots.bySession.size
 }
 
+/** Fork: how long a saved conversation keeps its blobs and checkpoint in memory after its last Run. */
+export const IDLE_CONVERSATION_MS = 15 * 60_000
+/** A snapshot expires a day after its save. One used this long after it, as by side questions, would be gone too early. */
+const MAX_USE_AFTER_SAVE_MS = 60 * 60_000
+type IdleConversation = {
+  sessionKey: string
+  conversationId: string
+  /** The saved checkpoint itself, until the release: another one in memory means the snapshot is not all there is. */
+  checkpoint?: Uint8Array
+  checkpointHash: string
+  blobCount: number
+  blobBytes: number
+  savedAt: number
+  usedAt: number
+  reading?: Promise<boolean>
+  /** Its read-back failed. It counts as released until the restores that follow are done, one per call. */
+  forgotten?: true
+  restores: number
+}
+// Per module copy, like the blobs.
+const idleConversations = new Map<string, IdleConversation>()
+/** Each session's newest save, until it ends: only that one shows that everything is on disk. */
+const newestCaptures = new Map<string, object>()
+
+export function resetIdleConversationsForTests(): void {
+  idleConversations.clear()
+  newestCaptures.clear()
+}
+
+function noteIdleConversation(
+  key: string, sessionKey: string, conversationId: string, checkpoint: Uint8Array, blobCount: number, blobBytes: number,
+  savedAt = Date.now(),
+): void {
+  idleConversations.set(key, {
+    sessionKey, conversationId, checkpoint, checkpointHash: checkpointFingerprint(checkpoint), blobCount, blobBytes, savedAt,
+    usedAt: Date.now(), restores: 0,
+  })
+}
+
+/** Everything a restart would forget of a conversation, so that what is on disk, or host history, decides alone. */
+function forgetConversation(sessionKey: string, conversationId: string): void {
+  clearConversationBlobs(conversationId)
+  clearCheckpoint(conversationId)
+  clearFrozenRequestContext(conversationId)
+  forgetSessionEditsGuidance(conversationId)
+  forgetHeldHistoryImages(sessionKey)
+}
+
+/**
+ * Fork: drop the blobs and checkpoint of conversations whose last turn is on disk and long over. They stayed until the
+ * process ended, several GB in a day. `restoreReleased` puts them back before the next Run; a reader that skips it finds
+ * no checkpoint and starts from host history, never a checkpoint whose blobs are missing.
+ * `lastUse`: when a Run on the conversation last ended, Infinity while one is open.
+ */
+export function releaseIdleConversations(
+  lastUse: (sessionKey: string, conversationId: string) => number, now = Date.now(),
+): void {
+  let released = 0
+  let releasedBytes = 0
+  for (const [key, entry] of idleConversations) {
+    if (!entry.checkpoint) continue
+    if (getCheckpoint(entry.conversationId) !== entry.checkpoint) {
+      idleConversations.delete(key)
+      continue
+    }
+    const usedAt = Math.max(entry.usedAt, lastUse(entry.sessionKey, entry.conversationId))
+    const record = existingRecord(key)
+    if (now - usedAt < IDLE_CONVERSATION_MS || usedAt - entry.savedAt > MAX_USE_AFTER_SAVE_MS || queuedWrite(key, false) || record?.reading || record?.unsaved) continue
+    clearConversationBlobs(entry.conversationId)
+    dropResumeCheckpoint(entry.conversationId)
+    released++
+    releasedBytes += entry.blobBytes
+    entry.checkpoint = undefined
+  }
+  if (released) trace(`conversation memory: released idle conversations=${released} blobBytes=${releasedBytes}`)
+}
+
+/** Whether the released state is back, exactly as it was. */
+async function readReleased(cacheDir: string, key: string, entry: IdleConversation): Promise<boolean> {
+  // With its record evicted, or behind another copy, the caller reads the snapshot anyway.
+  if (!holdsLatestSnapshot(key)) return false
+  await settleConversationStateWrites(cacheDir, entry.sessionKey)
+  await forgetCachedConversation(cacheDir, entry.sessionKey)
+  const { value: saved, status } = await loadPersistedConversation(cacheDir, entry.sessionKey)
+  if (idleConversations.get(key) !== entry) return false
+  const intact = holdsLatestSnapshot(key) && getCheckpoint(entry.conversationId) === undefined
+    && saved?.conversationId === entry.conversationId && !!saved.checkpoint
+    && checkpointFingerprint(saved.checkpoint) === entry.checkpointHash && saved.blobs.length === entry.blobCount
+    && saved.blobs.reduce((sum, blob) => sum + blob.data.length, 0) === entry.blobBytes
+  trace(`conversation memory: ${intact ? "read back" : "could not read back"} sessionKey=${entry.sessionKey} ` +
+    `status=${status} blobBytes=${entry.blobBytes}`)
+  if (!intact) return false
+  restoreConversationBlobs(entry.conversationId, saved.blobs)
+  restoreResumeCheckpoint(entry.conversationId, saved.checkpoint!)
+  entry.checkpoint = saved.checkpoint
+  return true
+}
+
+/** Undo a release. Otherwise this copy counts as never having held the session, as after a restart. */
+async function restoreReleased(cacheDir: string, key: string): Promise<void> {
+  const entry = idleConversations.get(key)
+  if (!entry) return
+  entry.usedAt = Date.now()
+  if (entry.checkpoint || entry.forgotten) return
+  entry.reading ??= readReleased(cacheDir, key, entry).catch((error) => {
+    trace(`conversation memory: could not read back sessionKey=${entry.sessionKey}: ${String(error)}`)
+    return false
+  }).finally(() => { entry.reading = undefined })
+  if (await entry.reading || idleConversations.get(key) !== entry || entry.forgotten) return
+  entry.forgotten = true
+  forgetConversation(entry.sessionKey, entry.conversationId)
+  existingRecord(key)?.held.delete(copyId)
+}
+
+export function isConversationReleased(cacheDir: string, sessionKey: string): boolean {
+  const entry = idleConversations.get(snapshotKey(cacheDir, sessionKey))
+  return !!entry && !entry.checkpoint
+}
+
 /** Restore one OpenCode session before its conversation binding is resolved. */
-export async function hydrateConversationState(
-  cacheDir: string,
-  sessionKey: string,
-): Promise<{
+export async function hydrateConversationState(cacheDir: string, sessionKey: string): Promise<RestoredConversationState | undefined> {
+  const key = snapshotKey(cacheDir, sessionKey)
+  await restoreReleased(cacheDir, key)
+  const entry = idleConversations.get(key)
+  if (!entry?.forgotten) return hydrateFromSnapshot(cacheDir, sessionKey)
+  entry.restores++
+  try {
+    return await hydrateFromSnapshot(cacheDir, sessionKey)
+  } finally {
+    if (--entry.restores === 0 && idleConversations.get(key) === entry) idleConversations.delete(key)
+  }
+}
+
+type RestoredConversationState = {
   conversationId: string
   postCompactionRebase: boolean
   toolCatalog: OpencodeToolDef[]
@@ -249,7 +381,9 @@ export async function hydrateConversationState(
   runHostNote?: string
   /** Another copy advanced this binding: the snapshot replaces this copy's per-session turn state. */
   replacesCopyState?: true
-} | undefined> {
+}
+
+async function hydrateFromSnapshot(cacheDir: string, sessionKey: string): Promise<RestoredConversationState | undefined> {
   // Bindings are process-shared but checkpoints and frozen contexts live per module copy (one per
   // Location): a copy behind the latest snapshot any copy saved restores it.
   const key = snapshotKey(cacheDir, sessionKey)
@@ -355,6 +489,11 @@ export async function hydrateConversationState(
   restoreCheckpointOccupancyGuard(persisted.conversationId, persisted.occupancyGuard)
   if (persisted.checkpoint) setCheckpoint(persisted.conversationId, persisted.checkpoint)
   restoreConversationBlobs(persisted.conversationId, persisted.blobs)
+  const checkpoint = getCheckpoint(persisted.conversationId)
+  if (checkpoint) {
+    noteIdleConversation(key, sessionKey, persisted.conversationId, checkpoint, persisted.blobs.length,
+      persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0), persisted.updatedAt)
+  } else idleConversations.delete(key)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
   if (persisted.provisionalBaseline) markProvisionalContextEpoch(persisted.conversationId)
@@ -447,9 +586,20 @@ function supersededTurnEnd(input: ConversationStateInput): boolean {
   return true
 }
 
+const isEmptyRequestContext = (context: Record<string, unknown>) => encodeMessage("RequestContext", context).length === 0
+
 /** Fork: capture now, as turn-end saves are not awaited; a queued capture could compact away a later Run's blobs. */
 function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): () => Promise<boolean> {
+  const key = snapshotKey(cacheDir, input.sessionKey)
   const checkpoint = getCheckpoint(input.conversationId)
+  const idle = idleConversations.get(key)
+  if (idle && !idle.checkpoint && idle.conversationId === input.conversationId && !checkpoint) {
+    trace(`conversation persistence: kept the saved snapshot of a released conversation sessionKey=${input.sessionKey}`)
+    return async () => false
+  }
+  idleConversations.delete(key)
+  const capture = {}
+  newestCaptures.set(key, capture)
   const blobCompaction = compactConversationBlobs(input.conversationId, checkpoint, {
     keepInMemory: input.runInProgress,
     maxBytes: snapshotBlobLimit,
@@ -496,9 +646,16 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
       )
       return true
     }
+    let requestContext = snapshot.requestContext
+    if (isEmptyRequestContext(requestContext)) {
+      // The context LRU evicted it. Without one the snapshot could not be read back.
+      const saved = await getPersistedConversation(cacheDir, input.sessionKey).catch(() => undefined)
+      if (saved?.conversationId === input.conversationId) requestContext = saved.requestContext
+    }
     try {
       await persistConversation(cacheDir, {
         ...snapshot,
+        requestContext,
         postCompactionRebase: input.postCompactionRebase || hasHostHistoryRewrite(cacheDir, input.sessionKey),
       })
     } catch (error) {
@@ -520,6 +677,12 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
         `blobBytes=${blobCompaction.beforeBytes}->${blobCompaction.afterBytes}` +
         (blobCompaction.fallbackReason ? ` compactionFallback=${blobCompaction.fallbackReason}` : ""),
     )
+    if (newestCaptures.get(key) === capture) {
+      newestCaptures.delete(key)
+      if (checkpoint?.length && !input.runInProgress && !isEmptyRequestContext(requestContext)) {
+        noteIdleConversation(key, input.sessionKey, input.conversationId, checkpoint, blobCompaction.afterCount, blobCompaction.afterBytes)
+      }
+    }
     return true
   }
 }

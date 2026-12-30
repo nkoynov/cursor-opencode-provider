@@ -350,6 +350,8 @@ import {
 import {
   clearPersistedConversationState,
   hydrateConversationState,
+  releaseIdleConversations,
+  isConversationReleased,
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
@@ -1218,10 +1220,23 @@ function storeMirroredTodos(
 
 /** Every snapshot keeps a rebuild from host history this process still owes the session. */
 function persistSessionState(cacheDir: string, input: Parameters<typeof persistConversationState>[1]): Promise<void> {
+  startIdleConversationSweep()
   return persistConversationState(cacheDir, {
     ...input,
     postCompactionRebase: input.postCompactionRebase || postCompactionRebaseBySession.has(input.sessionKey),
   })
+}
+
+const IDLE_CONVERSATION_SWEEP_MS = 60_000
+/** A compaction's own Run is not registered as a session's. */
+const lastConversationUse = (sessionKey: string, conversationId: string): number =>
+  compactingSessions.has(sessionKey) ? Infinity : sessionManager.lastConversationUse(sessionKey, conversationId)
+let idleConversationSweep: ReturnType<typeof setInterval> | undefined
+
+function startIdleConversationSweep(): void {
+  if (idleConversationSweep) return
+  idleConversationSweep = setInterval(() => releaseIdleConversations(lastConversationUse), IDLE_CONVERSATION_SWEEP_MS)
+  idleConversationSweep.unref?.()
 }
 
 function rememberPostCompactionRebase(sessionKey: string, origin: "unfinished-held-turn" | "restored"): void {
@@ -1650,7 +1665,8 @@ export function createCursorLanguageModel(
     let outage: OfflineWait | undefined
     for (;;) {
       try {
-        return await doStreamImpl(modelId, options, callOptions, retryPolicy, admission, requestedAt)
+        return await sessionManager.whileHeld(opencodeSessionKey(callOptions),
+          () => doStreamImpl(modelId, options, callOptions, retryPolicy, admission, requestedAt))
       } catch (error) {
         const retryBudget = admission.budget()
         try {
@@ -3307,7 +3323,12 @@ async function doStreamImpl(
 
 type ShownAnswer = { text: string; shown?: boolean }
 
-export async function pumpWithRecovery(input: {
+/** A resumed attempt reads the conversation's blobs, also after a wait of hours for the network. */
+export function pumpWithRecovery(input: Parameters<typeof pumpAttempts>[0]): Promise<CursorSession> {
+  return sessionManager.whileHeld(input.initialSession.conversationId, () => pumpAttempts(input))
+}
+
+async function pumpAttempts(input: {
   initialSession: CursorSession
   /** Omitted for the compaction history import, whose reply is discarded. */
   controller?: ReadableStreamDefaultController<V3Part>
@@ -4075,9 +4096,11 @@ async function saveSettledToolReplay(
 /** Restore receipts before matching a promoted copy, which may need no Run at all. */
 async function restoreSessionState(sessionKey: string | undefined, cacheDir: string): Promise<void> {
   if (sessionKey) {
-    // A Run this copy still holds for the session owns its live conversation state.
-    const ownsRun = !!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
-      || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
+    startIdleConversationSweep()
+    // A Run this copy still holds for the session owns its live conversation state. Not of a released one: only a
+    // helper's Run can be open then.
+    const ownsRun = !isConversationReleased(cacheDir, sessionKey) && (!!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
+      || sessionManager.openSessionsStoppedWith(sessionKey).length > 0)
     const restored = ownsRun ? undefined : await hydrateConversationState(cacheDir, sessionKey).catch((error) => {
       trace(`conversation persistence: restore failed sessionKey=${sessionKey}: ${String(error)}`)
       return undefined
@@ -13022,6 +13045,8 @@ export function resetTurnStateForTests(): void {
   resetModelFallbackStopsForTests()
   resetLostRequestsForTests()
   resetStoppedMessagesForTests()
+  clearInterval(idleConversationSweep)
+  idleConversationSweep = undefined
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
   resetShellCompletionsForTests()
