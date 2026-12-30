@@ -272,7 +272,8 @@ export function releaseIdleConversations(
       continue
     }
     const usedAt = Math.max(entry.usedAt, lastUse(entry.sessionKey, entry.conversationId))
-    if (now - usedAt < IDLE_CONVERSATION_MS || queuedWrite(key, false) || existingRecord(key)?.reading) continue
+    const record = existingRecord(key)
+    if (now - usedAt < IDLE_CONVERSATION_MS || queuedWrite(key, false) || record?.reading || record?.unsaved) continue
     clearConversationBlobs(entry.conversationId)
     dropResumeCheckpoint(entry.conversationId)
     released++
@@ -312,7 +313,7 @@ async function restoreReleased(cacheDir: string, key: string): Promise<void> {
   entry.reading ??= readReleased(cacheDir, key, entry).catch((error) => {
     trace(`conversation memory: could not read back sessionKey=${entry.sessionKey}: ${String(error)}`)
     return false
-  })
+  }).finally(() => { entry.reading = undefined })
   if (await entry.reading || idleConversations.get(key) !== entry) return
   idleConversations.delete(key)
   existingRecord(key)?.held.delete(copyId)

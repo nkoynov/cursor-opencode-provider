@@ -64,6 +64,10 @@ test("an idle saved conversation leaves memory and is back, unchanged, before it
   await Promise.all([hydrateConversationState(cache, "idle"), hydrateConversationState(cache, "idle")])
   expect(held().checkpoint).toBe(before.checkpoint)
   expect(getConversationBlob(conversationId, id)).toEqual(data)
+  releaseIdleConversations(unused, later())
+  expect(held()).toEqual(released)
+  await hydrateConversationState(cache, "idle")
+  expect(held()).toEqual(before)
 })
 
 test("a conversation in use, used lately or not saved as it is now stays", async () => {
