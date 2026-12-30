@@ -1,5 +1,4 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
-import { isBackgroundResultHostNote } from "./host-notes.js"
 import { hostTailNote } from "./host-tail-note.js"
 
 export const QUIET_TURN_GUIDANCE =
@@ -23,6 +22,9 @@ function isScheduled(message: Message, prefix: string): boolean {
     && rest.every((part) => part.type === "text" && /^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/.test(part.text))
 }
 
+/** How a background report starts, in any state; a host plugin puts some in `<system-update>`, which can escape them. */
+const REPORT = /(?:^|\n|<system-update>)(?:<|&lt;)(?:background-result|subagent|shell|task) \w+="/
+
 /** A scheduled prompt started this turn, and it holds no message or answer of the user and no background report. */
 export function mayEndQuietly({ prompt, headers }: Pick<LanguageModelV3CallOptions, "prompt" | "headers">): boolean {
   const prefix = quietTurnPromptPrefix(headers)
@@ -33,7 +35,7 @@ export function mayEndQuietly({ prompt, headers }: Pick<LanguageModelV3CallOptio
   const turn = prompt.slice(answered + 1)
   return turn.some((message) => isScheduled(message, prefix)) && turn.every((message) => {
     if (message.role === "tool") return !message.content.some((part) => part.type === "tool-result" && part.toolName === "question")
-    const note = hostTailNote(message)
-    return message.role !== "user" || isScheduled(message, prefix) || (note && !note.notes?.some(isBackgroundResultHostNote))
+    return message.role !== "user" || isScheduled(message, prefix) || (!!hostTailNote(message)
+      && !message.content.some((part) => part.type === "text" && REPORT.test(part.text.trim())))
   })
 }

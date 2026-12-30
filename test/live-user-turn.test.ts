@@ -578,6 +578,21 @@ describe("the user turn of a fresh Run", () => {
       expect(finish()).toBe("error")
     })
 
+    it("needs a reply when a background report came in after a tool call, wrapped by a plugin or not", async () => {
+      const working = [...history, check(1),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "call_1", toolName: "read", input: { path: "a" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "call_1", toolName: "read", output: { type: "text", value: "ok" } }] }]
+      for (const state of ["running", "completed"]) {
+        const report = `<background-result kind="subagent" sessionID="ses_1" state="${state}" description="Look">\nWhich one?\n</background-result>`
+        for (const text of [report, `<system-update>\n${report}\n</system-update>`]) {
+          expect(JSON.stringify(await step(newSession({ checkpointed: true }), [...working, user(text)] as Prompt))).toContain("Which one?")
+          expect(finish()).toBe("stop")
+        }
+      }
+      await step(newSession({ checkpointed: true }), [...working, user(SYSTEM_UPDATE)] as Prompt)
+      expect(finish()).toBe("error")
+    })
+
     it("needs a reply when the user wrote, or when the Run replaces a lost one", async () => {
       await step(newSession({ checkpointed: true }), [...history, check(1), user("What broke?")] as Prompt)
       expect(finish()).toBe("stop")

@@ -62,6 +62,37 @@ describe("mayEndQuietly", () => {
     }
   })
 
+  it("never allows a turn that a wrapped report reached, in any state, of any kind, beside anything", () => {
+    const update = (...texts: string[]) => `<system-update>\n${texts.join("\n\n")}\n</system-update>`
+    const escaped = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    const background = (kind: string, state: string) => `<background-result kind="${kind}" id="x_1" state="${state}">\nWhich one?\n</background-result>`
+    const reached = (note: LanguageModelV3Prompt[number]) => {
+      expect(allowed([scheduled, call, result, note])).toBe(false)
+      expect(allowed([scheduled, call, result, note, call, result])).toBe(false)
+    }
+    for (const kind of ["subagent", "shell", "tool", "codemode", "image", "video"]) {
+      for (const state of ["running", "completed", "cancelled", "error"]) {
+        reached(user(background(kind, state)))
+        reached(user(update(background(kind, state))))
+        reached(user(update(escaped(background(kind, state)))))
+      }
+    }
+    const running = background("subagent", "running")
+    const date = "Today's date: Wed Dec 30 2026"
+    reached(user(update(date), update(running)))
+    reached(user(`${update(date)}\n${update(running)}`))
+    reached(user(update(date, running)))
+    reached(user(update(`The following shell command was executed by the user:\n${background("shell", "completed")}`)))
+    reached(user(update(running), reminder))
+    for (const old of ['<subagent sessionID="ses_1" state="running" description="x">', '<shell id="sh_1" state="completed" command="ls">', '<task id="ses_1" state="completed">']) {
+      reached(user(update(`${old}\nDone.`)))
+    }
+    for (const note of [date, "Instructions from: /repo/AGENTS.md\nA report comes as `<background-result>` text, <task> or not.", "The available tools have changed."]) {
+      expect(allowed([scheduled, call, result, user(update(note))])).toBe(true)
+      expect(allowed([scheduled, call, result, user(update(note), update(date))])).toBe(true)
+    }
+  })
+
   it("never allows an attachment, a subagent, OpenCode 1.x, or a host that names no prefix", () => {
     const file: LanguageModelV3Prompt[number] = {
       role: "user",
