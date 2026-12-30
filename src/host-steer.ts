@@ -14,10 +14,14 @@ export type EarlySteer = HostSteer & {
   checkpointed: boolean
   /** Its Run reached `turn_ended` after delivering it, so the model has answered it. */
   answered: boolean
+  /** When that Run was asked for, if it ended on an answer to it. Not restored: after a restart it is not certain. */
+  answeredIn?: number
   /** OpenCode's own copy came after the step's tool results and was left out of the continuation. */
   promoted?: boolean
   /** Prompt boundary at which the host supplied its copy; distinct later replies do not match it. */
   hostTurn?: string
+  /** The model's last answer in front of that copy, as such a hash. */
+  behind?: string
 }
 
 type HostSteerState = {
@@ -127,11 +131,13 @@ export function markEarlySteersCheckpointed(sessionID: string | undefined, run: 
  * At `turn_ended`: a delivered steer is answered and waits for OpenCode's copy; one Cursor never took is
  * forgotten, so OpenCode's copy runs as an ordinary message. A promoted one has no copy left to come:
  * one Cursor never took is returned for a follow-up Run and stays, as sent, until a checkpoint holds it.
- * Answered receipts survive retries and are retired when a later Run finishes.
+ * Answered receipts survive retries and are retired when a later Run finishes. One that shows an undo (`behind`)
+ * outlives a `stopped` Run, which leaves no answer to compare with.
  */
 export function settleEarlySteers(
   sessionID: string | undefined,
   run: string,
+  stopped = false,
 ): { answered: number; undelivered: EarlySteer[]; leftToHost: number } {
   const records = sessionID ? state.injected.get(sessionID) : undefined
   if (!records) return { answered: 0, undelivered: [], leftToHost: 0 }
@@ -139,7 +145,7 @@ export function settleEarlySteers(
   let leftToHost = 0
   const undelivered: EarlySteer[] = []
   const kept = records.filter((record) => {
-    if (record.run !== run) return !record.answered
+    if (record.run !== run) return !record.answered || (stopped && record.behind !== undefined)
     if (record.promoted) {
       if (record.delivered) {
         if (!record.answered) { record.answered = true; answered++ }
@@ -161,6 +167,20 @@ export function settleEarlySteers(
   })
   keep(sessionID!, kept)
   return { answered, undelivered, leftToHost }
+}
+
+/** `run`, asked for at `askedAt`, ended on an answer to what it had taken. */
+export function noteEarlySteersAnswered(sessionID: string, run: string, askedAt: number): void {
+  for (const record of state.injected.get(sessionID) ?? []) if (record.run === run) record.answeredIn = askedAt
+}
+
+/**
+ * Whether the host took back a message it had listed: the last answer (`behind`) is still the one in front of it, and
+ * the message is gone. After a compaction it isn't listed either, but that answer is gone too.
+ */
+export function hasUndoneSteer(sessionID: string, behind: string, listed: readonly HostCopy[]): boolean {
+  return earlySteerRecords(sessionID).some((steer) =>
+    steer.behind === behind && !listed.some((copy) => carriesSteer(copy, steer)))
 }
 
 /**
@@ -257,12 +277,14 @@ export function restoreEarlySteers(sessionID: string, encoded: string | undefine
       || ![record.delivered, record.checkpointed, record.answered].every((part) => typeof part === "boolean")
       || ((record.checkpointed || record.answered) && !record.delivered)
       || (record.promoted !== undefined && typeof record.promoted !== "boolean")
+      || (record.behind !== undefined && typeof record.behind !== "string")
       || (record.hostTurn !== undefined && (typeof record.hostTurn !== "string" || !/^[a-f0-9]{64}$/.test(record.hostTurn)))) return
     records.push({
       sessionID, inboxID: record.inboxID, ...(record.inventedID === true ? { inventedID: true } : {}), injectionId: record.injectionId, run: record.run, text: record.text,
       delivered: record.delivered, checkpointed: record.checkpointed, answered: record.answered,
       ...(record.promoted !== undefined ? { promoted: record.promoted } : {}),
       ...(record.hostTurn !== undefined ? { hostTurn: record.hostTurn } : {}),
+      ...(record.behind !== undefined ? { behind: record.behind } : {}),
     })
   }
   if (records.length) state.injected.set(sessionID, records)

@@ -5,7 +5,7 @@ import { sessionManager, type CursorSession, type Frame } from "../src/session.j
 import { encodeMessage } from "../src/protocol/messages.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "../src/protocol/quiet-turn.js"
+import { ALREADY_ANSWERED, mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "../src/protocol/quiet-turn.js"
 import { forgetEarlySteers, recordEarlySteer } from "../src/host-steer.js"
 
 const PREFIX = "[Host: scheduled task"
@@ -90,6 +90,20 @@ describe("mayEndQuietly", () => {
     for (const note of [date, "Instructions from: /repo/AGENTS.md\nA report comes as `<background-result>` text, <task> or not.", "The available tools have changed."]) {
       expect(allowed([scheduled, call, result, user(update(note))])).toBe(true)
       expect(allowed([scheduled, call, result, user(update(note), update(date))])).toBe(true)
+    }
+  })
+
+  it("takes a step that ended as already answered for the end of its turn", () => {
+    const settled: LanguageModelV3Prompt[number] = { role: "assistant", content: [{ type: "reasoning", text: ALREADY_ANSWERED }] }
+    expect(allowed([scheduled, answer, user("also this"), settled, scheduled])).toBe(true)
+    expect(allowed([scheduled, answer, report("completed"), settled, scheduled])).toBe(true)
+    expect(allowed([scheduled, answer, report("completed"), thought, scheduled])).toBe(false)
+    expect(allowed([scheduled, answer, report("completed"), settled, user("what broke?")])).toBe(false)
+    const note = '<background-result kind="subagent" id="x_1" state="completed">\nWhich one?\n</background-result>'
+    for (const text of [note, `<system-update>\n${note}\n</system-update>`, `<system-update>\n${note.replaceAll("<", "&lt;").replaceAll(">", "&gt;")}\n</system-update>`]) {
+      expect(allowed([scheduled, answer, user("also this"), settled, user(text)])).toBe(false)
+      expect(allowed([scheduled, answer, user("also this"), settled, scheduled, call, result, user(text)])).toBe(false)
+      expect(allowed([scheduled, answer, user("also this"), settled, user(text), scheduled])).toBe(false)
     }
   })
 

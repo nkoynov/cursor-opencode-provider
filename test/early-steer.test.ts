@@ -1535,14 +1535,15 @@ describe("steer restart and mixed-message regressions", () => {
   it("validates restart receipts and round-trips their scope", async () => {
     const record: EarlySteer = {
       ...steer("ses_receipt_validation", "RECEIPT"), injectionId: "injection", run: "run",
-      delivered: true, checkpointed: true, answered: true, hostTurn: "a".repeat(64),
+      delivered: true, checkpointed: true, answered: true, hostTurn: "a".repeat(64), behind: "b".repeat(64),
     }
     const unnamed: EarlySteer = { ...record, inventedID: true, injectionId: "injection-2", text: "UNNAMED" }
     expect(recordEarlySteer(record)).toBe(true)
     expect(recordEarlySteer(unnamed)).toBe(true)
     const encoded = serializeEarlySteers(record.sessionID)
     await coldMemory()
-    for (const invalid of ["{", "null", JSON.stringify({ version: 2, records: [record] }), JSON.stringify({ version: 1, records: [record, {}] })]) {
+    for (const invalid of ["{", "null", JSON.stringify({ version: 2, records: [record] }), JSON.stringify({ version: 1, records: [record, {}] }),
+      JSON.stringify({ version: 1, records: [{ ...record, behind: 1 }] })]) {
       restoreEarlySteers(record.sessionID, invalid)
       expect(matchEarlySteers(record.sessionID, [record.text], () => true)).toEqual([])
     }

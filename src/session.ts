@@ -498,6 +498,8 @@ export type CursorSession = {
   allowTools: boolean
   /** This turn may end without a reply (`mayEndQuietly`). Once false, it stays false for the Run. */
   mayEndQuietly?: boolean
+  /** Background shells whose end this Run's model has read. */
+  shellEndsRead?: Set<number>
   /** Context after each of the Run's tool steps, summed; `awaiting` until the step's checkpoint. */
   toolStepTokens?: { sum: number; awaiting: boolean }
   /**

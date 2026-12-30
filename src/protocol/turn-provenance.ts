@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
+import { lastAnswerIndex } from "./quiet-turn.js"
 import { hostTailNote, isSystemReminder } from "./host-tail-note.js"
 
 // A sticky Cursor conversation only knows what Cursor itself produced. When the
@@ -82,7 +83,7 @@ export type TurnProvenance = EmittedStep & {
   begunRequest?: StepRequest
 }
 
-export type ForeignHistoryReason = "foreign-assistant"
+export type ForeignHistoryReason = "foreign-assistant" | "message-undone"
 
 type Entry = TurnProvenance & {
   /** A new host step began; its first content replaces the recorded step. */
@@ -426,7 +427,7 @@ export function detectForeignHistory(input: {
   const entry = provenanceBySession.get(input.sessionKey)
   if (!entry || entry.conversationId !== input.conversationId) return undefined
 
-  const at = input.prompt.map((message) => message.role).lastIndexOf("assistant")
+  const at = lastAnswerIndex(input.prompt)
   const lastAssistant = input.prompt[at]
   if (lastAssistant?.role !== "assistant" || !Array.isArray(lastAssistant.content)) return undefined
   const host = messageWords(lastAssistant)

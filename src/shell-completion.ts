@@ -51,6 +51,8 @@ export type ShellCompletionWatch = {
   classicCacheDir?: string
   /** Reported without a notice: the model saw the end itself, Stop dropped it, or it waits for the next message. */
   quiet?: boolean
+  /** When the Run was asked for that read the end and then ended on an answer. */
+  answeredIn?: number
 }
 
 type IdleDeliverer = (sessionKey: string, notes: string[]) => Promise<void>
@@ -320,6 +322,18 @@ export function markShellCompletionSeen(sessionKey: string, shellId: number): vo
   watch.completion = undefined
   watch.pendingNote = undefined
   saveClassicWatch(watch)
+}
+
+/** The Run that read these ends itself ended on an answer. */
+export function noteShellEndsAnswered(sessionKey: string, shellIds: Iterable<number>, askedAt: number): void {
+  for (const shellId of shellIds) {
+    const watch = store().watches.get(watchKey(sessionKey, shellId))
+    if (watch) watch.answeredIn = askedAt
+  }
+}
+
+export function shellEndAnsweredIn(sessionKey: string, note: string): number | undefined {
+  return nativeWatchForNote(sessionKey, note)?.answeredIn
 }
 
 /** Drop queued (not yet delivered) completions for a session after Stop. */

@@ -1,4 +1,5 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { noteUserIntervention } from "./answered-step.js"
 import { hostMessageId, sentMessageSince } from "./host-message-ids.js"
 import { earlySteerRecords, forgetEarlySteerOfInbox, type EarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
@@ -297,6 +298,7 @@ export function forgetTurnMessages(sessionKey: string): void {
 export function forgetStoppedMessages(sessionKey: string): void {
   forgetTurnMessages(sessionKey)
   stoppedBySession().delete(sessionKey)
+  noteUserIntervention(sessionKey, Date.now())
 }
 
 export function resetStoppedMessagesForTests(): void {
