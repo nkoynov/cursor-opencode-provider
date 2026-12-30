@@ -300,6 +300,26 @@ it("the sweep also starts for a conversation that was only read from disk", asyn
   }
 })
 
+it("a side question late in the snapshot's day keeps the conversation for the next one", async () => {
+  script = []
+  sent = []
+  runs = 0
+  const hour = 60 * 60_000, start = Date.now()
+  const sweepAt = (hours: number) => {
+    setSystemTime(new Date(start + hours * hour))
+    releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id))
+    return conversationBlobTotals().conversations
+  }
+  await call(A, first)
+  expect(sweepAt(1)).toBe(0)
+  setSystemTime(new Date(start + 23 * hour))
+  await call(A, second, aside)
+  expect(sweepAt(23.5)).toBe(1)
+  setSystemTime(new Date(start + 25 * hour))
+  await call(A, second)
+  expect((sent.at(-1) as { blobs: number[] }).blobs).toHaveLength(1)
+})
+
 const DAMAGE: Record<string, (file: string) => void> = {
   missing: (file) => fs.rmSync(file),
   "cut off": (file) => fs.writeFileSync(file, fs.readFileSync(file).subarray(0, 60)),

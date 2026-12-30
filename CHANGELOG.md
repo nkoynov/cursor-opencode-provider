@@ -66,7 +66,7 @@
 
 ### Fixed
 
-- A conversation whose last turn is saved leaves memory after 15 minutes without a Run and is read back before its next one. Until now every conversation, images included, stayed in memory until the process ended, several GB in a day on a busy OpenCode 2 server. Without its snapshot it goes on from host history, as after a restart.
+- A conversation whose last turn is saved leaves memory after 15 minutes without a Run and is read back before its next one. Until now every conversation, images included, stayed in memory until the process ended, several GB in a day on a busy OpenCode 2 server. Without its snapshot, which expires 24 hours after the last save, it goes on from host history, as after a restart. A conversation with no checkpoint, or whose last save was of a turn in progress, is kept.
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).

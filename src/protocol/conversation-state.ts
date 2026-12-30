@@ -238,6 +238,8 @@ export function snapshotGenerationRecordsForTests(): number {
 
 /** Fork: how long a saved conversation keeps its blobs and checkpoint in memory after its last Run. */
 export const IDLE_CONVERSATION_MS = 15 * 60_000
+/** A snapshot expires a day after its save. One used this long after it, as by side questions, would be gone too early. */
+const MAX_USE_AFTER_SAVE_MS = 60 * 60_000
 type IdleConversation = {
   sessionKey: string
   conversationId: string
@@ -246,6 +248,7 @@ type IdleConversation = {
   checkpointHash: string
   blobCount: number
   blobBytes: number
+  savedAt: number
   usedAt: number
   reading?: Promise<boolean>
 }
@@ -261,9 +264,11 @@ export function resetIdleConversationsForTests(): void {
 
 function noteIdleConversation(
   key: string, sessionKey: string, conversationId: string, checkpoint: Uint8Array, blobCount: number, blobBytes: number,
+  savedAt = Date.now(),
 ): void {
   idleConversations.set(key, {
-    sessionKey, conversationId, checkpoint, checkpointHash: checkpointFingerprint(checkpoint), blobCount, blobBytes, usedAt: Date.now(),
+    sessionKey, conversationId, checkpoint, checkpointHash: checkpointFingerprint(checkpoint), blobCount, blobBytes, savedAt,
+    usedAt: Date.now(),
   })
 }
 
@@ -295,7 +300,7 @@ export function releaseIdleConversations(
     }
     const usedAt = Math.max(entry.usedAt, lastUse(entry.sessionKey, entry.conversationId))
     const record = existingRecord(key)
-    if (now - usedAt < IDLE_CONVERSATION_MS || queuedWrite(key, false) || record?.reading || record?.unsaved) continue
+    if (now - usedAt < IDLE_CONVERSATION_MS || usedAt - entry.savedAt > MAX_USE_AFTER_SAVE_MS || queuedWrite(key, false) || record?.reading || record?.unsaved) continue
     clearConversationBlobs(entry.conversationId)
     dropResumeCheckpoint(entry.conversationId)
     released++
@@ -476,7 +481,7 @@ export async function hydrateConversationState(
   const checkpoint = getCheckpoint(persisted.conversationId)
   if (checkpoint) {
     noteIdleConversation(key, sessionKey, persisted.conversationId, checkpoint, persisted.blobs.length,
-      persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0))
+      persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0), persisted.updatedAt)
   } else idleConversations.delete(key)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
