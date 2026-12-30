@@ -25,7 +25,7 @@ import {
   conversationCacheFilePath, resetConversationPersistenceForTests, setConversationPersistenceHookForTests,
 } from "../src/protocol/conversation-persistence.js"
 import {
-  IDLE_CONVERSATION_MS, persistConversationState, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
+  IDLE_CONVERSATION_MS, isConversationReleased, persistConversationState, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
 } from "../src/protocol/conversation-state.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -375,7 +375,7 @@ it("beside a helper's Run, and after hundreds of other sessions, a released conv
   expect(blobs).toEqual([2007, 2009])
 })
 
-it("two calls at once beside a helper's Run both get a conversation that takes long to read", async () => {
+it("a message beside a helper's Run gets its conversation while a side question still reads it", async () => {
   script = ["tool", "drop", "tool"]
   sent = []
   runs = 0
@@ -391,8 +391,9 @@ it("two calls at once beside a helper's Run both get a conversation that takes l
   try {
     const side = call(A, next, aside)
     await read
+    // The message must not take the helper's Run for the owner of the conversation now.
+    expect(isConversationReleased(getHostCacheDirOverride()!, A)).toBe(true)
     const message = call(A, next)
-    await new Promise((resolve) => setTimeout(resolve, 20))
     finish()
     await Promise.all([side, message])
   } finally {
@@ -400,8 +401,7 @@ it("two calls at once beside a helper's Run both get a conversation that takes l
   }
   const main = (sent[0] as { request: Fields }).request.conversation_id
   const after = (sent as Array<{ request: Fields; blobs: number[] }>).slice(-2).filter(({ request }) => request.conversation_id === main)
-  expect(after.length).toBeGreaterThan(0)
-  for (const { blobs } of after) expect(blobs).toEqual([2007, 2009])
+  expect(after.map(({ blobs }) => blobs)).toEqual([[2007, 2009]])
 })
 
 it("a compaction whose frozen context was evicted leaves a snapshot that brings the conversation back", async () => {

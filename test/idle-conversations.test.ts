@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { queueConversationStateWrite, resetHostHistoryRewritesForTests } from "../src/host-history-rewrite.js"
-import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { bindConversationId, peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import {
   conversationCacheFilePath, getPersistedConversation, resetConversationPersistenceForTests,
   setConversationPersistenceHookForTests,
@@ -145,6 +145,20 @@ test("after its snapshot record was evicted, a released conversation is read fro
   expect(reads).toBe(1)
   expect(held()).toEqual(before)
   expect(getConversationBlob(conversationId, id)).toEqual(data)
+})
+
+test("a save without a context takes it from the conversation's own snapshot, else nothing is released", async () => {
+  const { cache, conversationId } = await saved("evicted-context")
+  const save = (id: string) => persistConversationState(cache, { sessionKey: "evicted-context", conversationId: id, requestContext: {} })
+  await save(conversationId)
+  expect((await getPersistedConversation(cache, "evicted-context"))?.requestContext).toEqual({ rules_info_complete: true })
+  const { conversationId: next } = bindConversationId("evicted-context", { reset: true })
+  setConversationBlob(next, id, data)
+  setCheckpoint(next, checkpoint())
+  await save(next)
+  expect(await getPersistedConversation(cache, "evicted-context")).toBeUndefined()
+  releaseIdleConversations(unused, later())
+  expect(conversationBlobCount(next)).toBe(1)
 })
 
 test("a queued write holds the release back, and a read-back waits for one", async () => {

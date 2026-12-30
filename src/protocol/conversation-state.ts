@@ -252,8 +252,9 @@ type IdleConversation = {
   savedAt: number
   usedAt: number
   reading?: Promise<boolean>
-  /** Its read-back failed. It counts as released until the restore that follows is done, also for a second call. */
+  /** Its read-back failed. It counts as released until the restores that follow are done, one per call. */
   forgotten?: true
+  restores: number
 }
 // Per module copy, like the blobs.
 const idleConversations = new Map<string, IdleConversation>()
@@ -271,7 +272,7 @@ function noteIdleConversation(
 ): void {
   idleConversations.set(key, {
     sessionKey, conversationId, checkpoint, checkpointHash: checkpointFingerprint(checkpoint), blobCount, blobBytes, savedAt,
-    usedAt: Date.now(),
+    usedAt: Date.now(), restores: 0,
   })
 }
 
@@ -359,11 +360,13 @@ export function isConversationReleased(cacheDir: string, sessionKey: string): bo
 export async function hydrateConversationState(cacheDir: string, sessionKey: string): Promise<RestoredConversationState | undefined> {
   const key = snapshotKey(cacheDir, sessionKey)
   await restoreReleased(cacheDir, key)
-  const forgotten = idleConversations.get(key)
+  const entry = idleConversations.get(key)
+  if (!entry?.forgotten) return hydrateFromSnapshot(cacheDir, sessionKey)
+  entry.restores++
   try {
     return await hydrateFromSnapshot(cacheDir, sessionKey)
   } finally {
-    if (forgotten?.forgotten && idleConversations.get(key) === forgotten) idleConversations.delete(key)
+    if (--entry.restores === 0 && idleConversations.get(key) === entry) idleConversations.delete(key)
   }
 }
 
@@ -647,7 +650,7 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
     if (isEmptyRequestContext(requestContext)) {
       // The context LRU evicted it. Without one the snapshot could not be read back.
       const saved = await getPersistedConversation(cacheDir, input.sessionKey).catch(() => undefined)
-      requestContext = saved?.requestContext ?? requestContext
+      if (saved?.conversationId === input.conversationId) requestContext = saved.requestContext
     }
     try {
       await persistConversation(cacheDir, {
