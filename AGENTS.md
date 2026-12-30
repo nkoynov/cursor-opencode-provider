@@ -604,6 +604,22 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   (`endQuietShellWake`). The notice of a shell the session's own command killed
   opens no turn and rides with the next user message. Any other note, media, an
   open Run or a retry of a failed delivery still opens one.
+- Fork: OpenCode 2.x asks the model again after a step without text. A step made only of
+  steers or shell ends the model has answered ends without that (`mayEndSilently`), in
+  top-level sessions, when Cursor ended their Run by itself on the model's own text, with
+  no tool call and no delivery after it, and that Run was asked for after the user's last
+  Stop or Resume, the last undo seen, and the last Run that began with no answer in the
+  host's list, where an undo can't be seen (`noteUserIntervention`). All of the step is
+  judged together. Beside a note that OpenCode goes on with a cut turn (`isContinueNote`)
+  it never ends silently: it opens a Run, or ends as an empty `stop` when the user stopped
+  a turn and has sent nothing since. A Resume always gets a Run or an answer, so whatever
+  isn't certain ends as an empty `stop`: a step without message ids, a pending
+  safety-filter stop, anything after a restart (`answeredIn` is not restored). The silent
+  step leaves the reasoning `ALREADY_ANSWERED`, since 2.x drops an empty step and the
+  next turn would send its message again. The turn provenance records it like any other
+  step (`recordAnsweredStep`), so `detectForeignHistory` sees when it was undone. Its words
+  are always the same, so its request has to match too. A history given to Cursor says it
+  in words. It finishes as `error` without an error part (`finishWithoutText`).
 - OpenCode 2.x early-steer receipts persist with checkpoints. Deduplicate exact
   promoted copies at their host boundary (fork: by OpenCode's message id where both
   sides have one, else by text: `carriesSteer`), preserve later identical requests and

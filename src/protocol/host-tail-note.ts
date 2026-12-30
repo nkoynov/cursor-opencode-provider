@@ -20,6 +20,8 @@ const CONTINUE_NOTES = new Set([
 ])
 /** Bare, or in the `<system-update>` a host plugin puts around it. */
 export const isContinueNote = (text: string): boolean => CONTINUE_NOTES.has(hostNoteBody(text))
+export const holdsContinueNote = (message: LanguageModelV3CallOptions["prompt"][number]): boolean =>
+  message.role === "user" && message.content.some((part) => part.type === "text" && isContinueNote(part.text))
 type HostTailNote = { notes?: string[]; media?: unknown[] }
 
 export function wrappedHostNote(text: string, open: string, close: string): boolean {

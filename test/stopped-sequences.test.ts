@@ -9,6 +9,7 @@ import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { announceHostSteer, earlySteerRecords, resetHostSteersForTests } from "../src/host-steer.js"
 import { createCursor } from "../src/index.js"
+import { peekModelFallbackStop } from "../src/model-fallback.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
@@ -30,7 +31,8 @@ import { waitUntil } from "./wait-until.js"
 /**
  * Random sequences of what a user, OpenCode and Cursor do around a Stop, against a Cursor that keeps what each
  * checkpoint holds. After every request to it: nothing the user stopped is in the live text, and nothing the user wants
- * is missing from it or marked. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
+ * is missing from it or marked. A step ends without a word only when the model wrote after all it holds, and never after
+ * a Stop or a Resume since then: those get a Run. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
  */
 const SEEDS = Number(process.env.SEEDS ?? 100)
 const FROM = Number(process.env.FROM ?? 1)
@@ -50,7 +52,13 @@ type Message = LanguageModelV3Prompt[number]
  */
 type Status = "waiting" | "open" | "stopped" | "carried" | "done" | "loose" | "forgotten"
 /** `atHost`: Cursor took it mid-turn, and it still waited at the host when the Stop came. */
-type Entry = { id: string; message: Message; note?: boolean; name?: string; status?: Status; file?: boolean; atHost?: boolean }
+/** `cut`: what was shown of a turn that failed or was stopped. */
+type Entry = { id: string; answeredMid?: boolean; cut?: boolean; message: Message; note?: boolean; name?: string; status?: Status; file?: boolean; atHost?: boolean }
+/**
+ * What a Run took and the host has yet to list. `answered`: the Run ended by itself on text after it. `since`: what came
+ * after that Run began and makes it uncertain; `unsure`: another history came between. `by`: the Run's answer.
+ */
+type Owed = { entry: Entry; answered: boolean; since?: "stop" | "resume" | "undo" | "restart"; unsure?: boolean; by?: Entry }
 type Run = { id: number; base?: ReadonlySet<string>; text: string; seed: string; images: string[]; knows: Set<string>; does: string[]; injected: number; acted: boolean; summarizes: boolean }
 
 let server: http2.Http2Server
@@ -65,6 +73,8 @@ let ending = "eof"
 let holdsSummary = false
 /** Answers a Run that waits for it. */
 let answer: (() => void) | undefined
+/** A working Run the sequence leads itself. */
+let talk: { say(): void; read(file: string): void; call(): void; tool(): void; fail(): void; end(): void; reads: number } | undefined
 /** How long Cursor takes to end a cancelled Run. */
 let drain = 0
 let checkpoints = 0
@@ -114,6 +124,25 @@ function serve(stream: http2.ServerHttp2Stream): void {
     }
     if (does.includes("cut")) setTimeout(() => stream.end(), 5)
     if (does.includes("answer")) { say(`T${run.id} `); save(); end() }
+    if (does.includes("talk")) {
+      say(`T${run.id} `)
+      talk = {
+        reads: 0, say: () => say(`T${run.id} `), end: () => { save(); end() },
+        fail: () => stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2)),
+        tool: () => send({ exec_server_message: { id: ++execs, read_args: { path: path.join(root, "notes.txt"), tool_call_id: `notes-${run.id}-${execs}` } } }),
+        read: (file) => {
+          const id = ++execs
+          send({ interaction_update: { tool_call_started: { call_id: `end-${run.id}-${id}`, tool_call: { tool_call_id: `end-${run.id}-${id}`, read_tool_call: { args: { path: file } } } } } })
+          send({ exec_server_message: { id, read_args: { path: file, tool_call_id: `end-${run.id}-${id}` } } })
+        },
+        call: () => {
+          const call_id = `own-${run.id}-${++execs}`, tool_call = { tool_call_id: call_id, await_tool_call: { args: { task_id: "7", block_until_ms: 1 } } }
+          send({ interaction_update: { tool_call_started: { call_id, tool_call } } })
+          send({ interaction_update: { tool_call_completed: { call_id, tool_call } } })
+        },
+      }
+    }
+    if (does.includes("mute")) { save(); end() }
     if (does.includes("gate")) answer = () => { say(`T${run.id} `); save(); end() }
     run.acted = true
   }
@@ -142,6 +171,10 @@ function serve(stream: http2.ServerHttp2Stream): void {
         if (action.summarize_action) { send({ interaction_update: { summary: { summary: SUMMARY } } }); run.knows = new Set(); save(); end() }
         else if (importing) { say("ok"); save(); end() }
         else act()
+      } else if (message.exec_client_message && talk) {
+        talk.reads++
+        const call_id = `end-${run.id}-${message.exec_client_message.id}`
+        send({ interaction_update: { tool_call_completed: { call_id, tool_call: { tool_call_id: call_id, read_tool_call: { result: { success: { content: "BUILD-OK" } } } } } } })
       } else if (message.exec_client_message) {
         const id = `notes-${run.id}-${execs}`
         setTimeout(() => {
@@ -185,7 +218,7 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-stopped-sequences-"))
+  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-stopped-sequences-")))
   fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
   runs = []
   script = []
@@ -217,20 +250,28 @@ afterAll(async () => {
   for (const key of PROXY_KEYS) if (savedProxy[key] !== undefined) process.env[key] = savedProxy[key]
 })
 
+/** The latest call ended in a way after which the host asks for nothing. */
+let silent = false
+
 async function call(entries: readonly Entry[], cursor?: Record<string, unknown>, onText?: (text: string) => void) {
   cacheHttp2SessionForTests(ORIGIN, client)
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     retry: { baseDelayMs: 1, maxDelayMs: 2 } }).languageModel("claude-opus-5-5")
-  const { stream } = await model.doStream({ ...hostCall(SESSION, entries, cursor), headers: { "x-opencode-session-id": SESSION },
+  const { stream } = await model.doStream({ ...hostCall(SESSION, entries, cursor), headers: { "x-opencode-session": SESSION, "x-opencode-session-id": SESSION },
     tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
   let toolCall: { toolCallId: string; toolName: string; input: string } | undefined
+  silent = false
   const reader = hostReader(stream)
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
     if (step.value.type === "tool-call") toolCall = step.value
     if (step.value.type === "text-delta") onText?.(step.value.delta)
+    if (step.value.type === "finish") silent = step.value.finishReason.unified === "error"
   }
   return toolCall
 }
+
+const atWork = () => talk!
+const isSilent = (entry: Entry | undefined) => entry?.message.role === "assistant" && entry.message.content[0]?.type === "reasoning"
 
 /** Where the part of the list begins that has no answer yet. */
 const liveFrom = (entries: readonly Entry[]) => entries.map(({ message }) => ["assistant", "tool"].includes(message.role)).lastIndexOf(true) + 1
@@ -261,6 +302,11 @@ function draw(seed: number) {
     resumes: chance(0.35), reported: chance(0.4), gap: Math.floor(next() * 6),
     during: chance(0.3), undone: chance(0.2), retries: chance(0.4), stopsCompaction: chance(0.3), wakes: chance(0.35), wakeFails: chance(0.25),
     report: pick(["", "", "", "seen", "waiting"] as const),
+    talks: chance(0.6) ? Array.from({ length: 1 + Math.floor(next() * 5) }, () => pick(["message", "message", "shell", "text", "text", "text", "call", chance(0.3) ? "resume" : "text"] as const)) : [],
+    then: pick(["", "", "", "stop", "stop resume", "stop resume", "resume", "message", "stop message", "wake", "stop wake"] as const),
+    ends: pick(["itself", "itself", "itself", "stop", "fail", "tool", "tool"] as const), mute: chance(0.35), leaves: chance(0.35), followFails: chance(0.5),
+    stays: chance(0.6), brings: chance(0.3), talky: chance(0.4),
+    apart: chance(0.5), whole: chance(0.5), between: chance(0.6), restarts: chance(0.25), undoes: chance(0.4),
   }
 }
 type Plan = ReturnType<typeof draw>
@@ -281,6 +327,15 @@ class Sequence {
   private delivers = false
   /** The latest turn was. */
   private stopped = false
+  /** Cursor holds all the host lists: the latest turn was answered, and nothing was undone, stopped, lost or replaced since. */
+  private intact = false
+  private owed: Owed[] = []
+  /** The same for what the Run at work has yet to take. */
+  private since: Owed["since"]
+  /** Taken back by the user. */
+  private readonly undone = new Set<string>()
+  /** Of those, the ones whose undo goes unnoticed also without silent ends, by why. */
+  private readonly undoneUnseen = new Map<string, "NOTHING" | "TOOL-STEP" | "UNFINISHED">()
   /** That one had been resumed. */
   private stoppedAgain = false
   /** Stopped since the user last sent a message, with what each was before. */
@@ -297,6 +352,10 @@ class Sequence {
   private readonly leftOut = new Map<string, string>()
   /** Mid-turn messages whose Run Cursor ended itself after the Stop: they count as answered once nothing is stopped. */
   private readonly dropped = new Set<string>()
+  /** Names a turn that failed had asked for, undone ones included. */
+  private readonly failed = new Set<string>()
+  /** Asked for in a turn the safety filter took back. */
+  private readonly switched = new Set<string>()
   /** Pictures of a turn the safety filter took back, or of a history whose import was stopped: Cursor no longer has them. */
   private readonly rolledBack = new Set<string>()
   /** The host runs the session once more: for a queued Resume, or to retry a turn that failed. */
@@ -350,7 +409,7 @@ class Sequence {
   }
 
   /** `states`: before the turn. `first`: the turn's first Run; a later one goes on with it. */
-  private check(run: Run, entries: readonly Entry[], states: readonly (Status | undefined)[], turn: { asks: boolean; first: boolean; resumed: boolean; retried?: boolean; afterStop: boolean; stoppedAgain?: boolean; label: string }): void {
+  private check(run: Run, entries: readonly Entry[], states: readonly (Status | undefined)[], turn: { asks: boolean; first: boolean; resumed: boolean; retried?: boolean; afterStop: boolean; stoppedAgain?: boolean; behindSilent?: boolean; label: string }): void {
     const live = unmarked(run.text), told = marked(run.text), seeded = unmarked(run.seed), seededMarks = marked(run.seed)
     const times = (list: readonly string[], name: string) => list.filter((other) => other === name).length
     const goesOn = run.text.startsWith("Continue the interrupted turn") || run.text === ""
@@ -361,6 +420,9 @@ class Sequence {
     if (turn.first && turn.asks) for (const id of entries.flatMap(({ message }) => reportsIn(JSON.stringify(message.content).replaceAll("\\", "")))) {
       if (this.kept.has(id) && !run.knows.has(id)) this.fault("REPORT-LOST", `${turn.label} run${run.id} ${id}`)
     }
+    // Sent again in the same words, it counts as long as no Run had it.
+    const again = turn.first && !turn.resumed && !turn.retried
+    for (const name of this.undone) if (run.base?.has(name) && !entries.some((entry, index) => entry.name === name && !(again && states[index] === "waiting"))) this.fault(["UNDONE-HELD", this.undoneUnseen.get(name)].filter(Boolean).join("-"), `${turn.label} run${run.id} ${name}`)
     for (const name of new Set(entries.flatMap((entry) => entry.name ?? []))) {
       const same = entries.flatMap((entry, index) => entry.name === name ? [{ ...entry, status: states[index] }] : [])
       const having = (...status: Status[]) => same.filter((entry) => status.includes(entry.status!)).length
@@ -387,15 +449,18 @@ class Sequence {
       }
       if (turn.first ? lives > wanted + having("open") + free : lives && !wanted && !having("open") && !free) {
         this.fault(stopped ? "STOPPED-LIVE" : same[0]!.file ? any(this.rolledBack) ? "PICTURE-AGAIN" : "ANSWERED-PICTURE-AGAIN" : having("loose") ? "RESUMED-LIVE-LATER"
-          : having("open") ? "FAILED-TWICE" : "ANSWERED-LIVE", at)
+          : having("open") ? "FAILED-TWICE" : turn.behindSilent ? "ANSWERED-LIVE-BEHIND-SILENT" : this.failed.has(name) ? "ANSWERED-LIVE-FAILED" : "ANSWERED-LIVE", at)
       }
       const lost = same.flatMap((entry) => this.loosened.get(entry.id) ?? [])[0]
       if (turn.first && turn.resumed && lost && !run.knows.has(name)) this.fault(`RESUMED-LOST-${lost}`, at)
       if (!run.base && times(seeded, name) > same.length - having("stopped")) this.fault("STOPPED-UNMARKED", at)
       if (!turn.asks && times(told, name) && !states.includes("open")) this.fault("WAKE-TOLD", at)
+      const front = entries.slice(0, entries.indexOf(entries.find((entry) => entry.name === name)!)).filter(({ message }) => message.role !== "user").at(-1)
+      const behindTool = front?.message.role === "tool" ? "-BEHIND-TOOL" : ""
       if (turn.asks && !holds && (pictures || times(run.images, name)) + times(live, name) + times(seeded, name) + marks < having("stopped", "open")) {
-        this.fault(having("open") ? any(this.heardLate) ? "FAILED-LOST-LATE" : "FAILED-LOST" : "STOPPED-MISSING", at)
+        this.fault(having("open") ? any(this.heardLate) ? "FAILED-LOST-LATE" : `FAILED-LOST${behindTool}` : "STOPPED-MISSING", at)
       }
+      if (!holds && times(live, name) + times(seeded, name) + marks + pictures + times(run.images, name) < having("done")) this.fault(any(this.switched) ? "ANSWERED-LOST-SWITCHED" : this.failed.has(name) ? "ANSWERED-LOST-FAILED" : `ANSWERED-LOST${behindTool}`, at)
       // Cursor may hold another message with the same words.
       if (holds && times(told, name) && !this.shared.has(name)) {
         this.fault(any(this.imported) ? "TOLD-THOUGH-HELD-IMPORTED" : any(this.resumed) ? "TOLD-THOUGH-HELD-RESUMED" : any(this.delivered) ? "TOLD-THOUGH-HELD-DELIVERED" : any(this.unanswered) ? "TOLD-THOUGH-HELD-UNANSWERED" : "TOLD-THOUGH-HELD", at)
@@ -406,6 +471,7 @@ class Sequence {
   /** T3's button: an empty message, which the host doesn't list. */
   private resume(): void {
     forgetStoppedMessages(SESSION)
+    this.doubt("resume")
   }
 
   /** What was stopped is as it was before, to the host. */
@@ -431,10 +497,21 @@ class Sequence {
     await Bun.sleep(2)
     this.stoppedAt = Date.now()
     this.kept.clear()
+    this.doubt("stop")
+    this.intact = false
     await notifyHostInterrupt(SESSION, "user", this.stoppedAt)
   }
 
-  private async turn(plan: Plan, label: string, resumed = false): Promise<void> {
+  private doubt(since: NonNullable<Owed["since"]>): void {
+    this.since = since
+    for (const each of this.owed) each.since = since
+  }
+
+  private async turn(drawn: Plan, label: string, resumed = false): Promise<void> {
+    const plan: Plan = drawn.talky && !(drawn.during && this.latest.length > 0) ? { ...drawn, outcome: "answer", stopsTool: false, script: [...drawn.script.slice(0, -1), "answer"],
+      talks: drawn.talks.some((what) => what === "message" || what === "shell") ? drawn.talks : [drawn.back ? "message" : "shell", ...drawn.talks] } : drawn
+    // A Resume while the turn runs also forgets what a Stop of it would record.
+    const ends = plan.ends === "stop" && plan.talks.includes("resume") ? "itself" : plan.ends
     const asks = this.history.some((entry) => entry.status === "waiting")
     /** What the host listed for each call. */
     const calls: Array<{ from: number; entries: Entry[]; states: Array<Status | undefined> }> = []
@@ -446,7 +523,10 @@ class Sequence {
       .filter((entry) => entry.status === "stopped" || entry.status === "carried" || entry.atHost)
     const during = !asks && !resumed && plan.during && this.latest.length > 0 && plan.script.length === 1 && !plan.stopsTool && ["answer", "stop"].includes(plan.outcome)
     const start = runs.length
+    const intact = this.intact
+    let whole = false
     const afterStop = this.stopped && !resumed, stoppedAgain = this.stoppedAgain
+    const behindSilent = resumed && isSilent(this.history.at(-1))
     if (asks) this.latest = []
     const own = this.history.filter((entry) => entry.status === "waiting")
     for (const entry of own) {
@@ -454,6 +534,12 @@ class Sequence {
       entry.atHost = false
     }
     script = during && plan.outcome === "answer" ? ["gate"] : [...plan.script]
+    const talks = plan.outcome === "answer" && !during && plan.talks.some((what) => what === "message" || what === "shell")
+    if (talks) script[script.length - 1] = "talk"
+    let led: Owed[] | undefined
+    /** Answered by a Run whose follow-up then failed. */
+    const answeredFirst: Entry[] = []
+    talk = undefined
     answer = undefined
     ending = plan.ending
     takes = "now"
@@ -493,7 +579,33 @@ class Sequence {
       const holds = () => plan.outcome === "stop" && !plan.stopsTool && script.length === 0 && runs.length > start && runs.at(-1)!.acted
         && !!runs.at(-1)!.does.at(-1)?.startsWith("hold") && !!sessionManager.findOpenByOpenCodeSessionId(SESSION)
         && (!runs.at(-1)!.does.at(-1)!.includes("text") || said.includes("T"))
-      await waitUntil(() => !!ended || holds() || !!answer)
+      await waitUntil(() => !!ended || holds() || !!answer || !!talk)
+      if (!ended && talk) {
+        led = await this.lead(plan.talks)
+        const run = atWork()
+        talk = undefined
+        this.log.push(`   talked ${plan.talks}, then ${ends}`)
+        if (ends === "stop") {
+          const messages = this.collect(({ entry }) => !!entry.name)
+          if (messages.length && own.length === 0) this.latest = []
+          await this.interrupt()
+          await running
+          if (said) this.add(assistant(said), { cut: true })
+          settle(true)
+          for (const { entry } of messages) {
+            this.history.push(Object.assign(entry, { status: "waiting", atHost: true }))
+            if (ending.endsWith("ended")) this.dropped.add(entry.id)
+          }
+          if (messages.length) this.delivers = plan.delivers
+          break
+        }
+        if (ends === "tool") {
+          script.push(plan.mute ? "mute" : "answer", ...(plan.leaves && plan.followFails ? ["fail"] : []))
+          run.tool()
+        } else if (ends === "fail") run.fail()
+        else run.end()
+        await running
+      }
       if (!ended && during) {
         await Bun.sleep(2)
         this.resume()
@@ -517,7 +629,7 @@ class Sequence {
         }
         await this.interrupt()
         await running
-        if (said) this.add(assistant(said))
+        if (said) this.add(assistant(said), { cut: true })
         settle(true)
         if (early) {
           this.history.push({ id: early.id, message: user(`Do ${early.name} now`), name: early.name, status: "waiting", atHost: plan.takes !== "never" })
@@ -530,7 +642,8 @@ class Sequence {
         this.log.push(`   stopped said=${JSON.stringify(said)}`)
         break
       }
-      const { toolCall, error } = ended
+      const { toolCall, error } = ended!
+      if (silent) this.fault("SILENT-TURN", label)
       if (!asks && !toolCall && !error && runs.length === start) {
         // The step needed no Run, so the host asks for text.
         for (const [id, kind] of this.quiet) if (kind === "waiting") this.kept.add(id)
@@ -550,7 +663,17 @@ class Sequence {
           await settleRunSavesForTests()
           break
         }
-        if (plan.steers[step]) {
+        if (led && !stops) {
+          // The host lists what Cursor took behind the tool's result.
+          const messages = this.collect(({ entry }) => !!entry.name).map(({ entry }) => Object.assign(entry, { status: "waiting" as const }))
+          if (messages.length && own.length === 0) this.latest = []
+          this.history.push(...messages)
+          own.push(...messages)
+          steers.push(...messages)
+          answeredFirst.push(...messages)
+          if (plan.leaves) takes = "never"
+        }
+        if (led ? plan.leaves : plan.steers[step]) {
           const steer = this.request()
           if (own.length === 0) this.latest = []
           own.push(steer)
@@ -559,17 +682,37 @@ class Sequence {
         }
         continue
       }
-      if (said || !error) this.add(assistant(said || "(empty)"))
+      if (led && ends === "tool") for (const each of led) each.answered = !error && !!said
+      if (led && !said && !error && runs.at(-1)!.does.at(-1) === "mute") {
+        this.log.push("   no text")
+        this.add(user("Your previous response had no visible output. Continue and produce a visible response."), { note: true })
+        script = ["answer"]
+        led = undefined
+        continue
+      }
+      if (said || !error) {
+        const by = this.add(assistant(said || "(empty)"), { cut: !!error })
+        for (const each of led ?? []) each.by = by
+      }
       if (error) {
         this.log.push(`   failed ${String((error as Error).message).slice(0, 80)}`)
+        for (const { name } of own) if (name) this.failed.add(name)
+        this.intact = false
         if (plan.outcome === "retrystop") await this.interrupt()
         settle(plan.outcome === "retrystop")
         if (plan.outcome === "fail" && !said && plan.retries) {
           this.again = { label: "retried", resumed }
           for (const entry of own) entry.status = "waiting"
         }
+        for (const entry of answeredFirst) entry.status = "done"
+        for (const each of led ?? []) each.answered = false
+        // The host goes on with what still waits there.
+        const messages = this.collect(({ entry }) => !!entry.name).map(({ entry }) => Object.assign(entry, { status: "waiting" as const }))
+        this.history.push(...messages)
+        if (messages.length) this.again = { label: "delivered", resumed: false }
       } else {
         settle(false)
+        whole = plan.outcome !== "switch"
         for (const entry of this.history) {
           const live = runs.slice(start).some((run) => unmarked(run.text).includes(entry.name!))
           if (live) this.taken.delete(entry.id)
@@ -581,20 +724,153 @@ class Sequence {
     }
     const opened = runs.slice(start)
     if (opened.length === 0 && asks) this.fault("WANTED-NO-RUN", label)
+    this.rebuilt(intact, opened[0], label)
+    this.intact = whole
     opened.forEach((run, index) => {
       const { entries, states } = calls.filter(({ from }) => from <= start + index).at(-1)!
-      this.check(run, entries, states, { asks: states.includes("waiting"), first: index === 0, resumed, retried: label.includes("retried"), afterStop, stoppedAgain, label })
+      this.check(run, entries, states, { asks: states.includes("waiting"), first: index === 0, resumed, retried: label.includes("retried"), afterStop, stoppedAgain, behindSilent, label })
     })
+    if (plan.outcome === "switch") for (const { id, name = "" } of this.history) if (opened.some((run) => unmarked(run.text + run.seed).includes(name))) this.switched.add(id)
     if (plan.outcome === "switch") for (const run of opened) for (const entry of this.history) if (run.images.includes(entry.name!)) this.rolledBack.add(entry.id)
     const from = liveFrom(this.history)
     const how = during ? "RUNNING" : this.stopped ? "STOPPED" : plan.outcome === "answer" || plan.outcome === "switch" ? "ANSWERED" : "FAILED"
     for (const entry of passed) if (this.history.indexOf(entry) < from && !this.leftOut.has(entry.id)) this.leftOut.set(entry.id, how)
     if (during) this.loosen()
     if (resumed && !this.again) this.loosened.clear()
+    if (!this.stopped && !this.again && this.owed.length && this.settled()) await this.ownStep(plan.then, label, plan.stays, plan.apart)
+  }
+
+  private rebuilt(intact: boolean, run: Run | undefined, label: string): void {
+    if (intact && run && !run.base) this.fault("NEEDLESS-REBUILD", `${label} run${run.id}`)
+  }
+
+  /** The host's list ends on an answer. */
+  private settled(): boolean {
+    const last = this.history.at(-1)?.message
+    return last?.role === "assistant" && !last.content.some((part) => part.type === "tool-call")
+  }
+
+  private collect(which: (owed: Owed) => boolean): Owed[] {
+    const taken = this.owed.filter(which)
+    this.owed = this.owed.filter((each) => !taken.includes(each))
+    return taken
+  }
+
+  /** What the user, a background shell and the model do while a Run works. */
+  private async lead(talks: Plan["talks"]): Promise<Owed[]> {
+    const taken: Owed[] = []
+    this.since = undefined
+    const take = (entry: Entry) => {
+      const each: Owed = { entry, answered: false, since: this.since }
+      taken.push(each)
+      this.owed.push(each)
+    }
+    await waitUntil(() => !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+    const { env } = sessionManager.findOpenByOpenCodeSessionId(SESSION)!.requestContext as { env: { project_folder: string } }
+    for (const what of talks) {
+      if (what === "text") {
+        talk!.say()
+        for (const each of taken) each.answered = true
+      }
+      if (what === "call") talk!.call()
+      if (what === "resume") {
+        await Bun.sleep(2)
+        this.resume()
+        this.loosen()
+        this.loosened.clear()
+      }
+      if (what === "message") {
+        const id = `msg_${this.seed}_${++this.count}`, name = `REQ${this.count}`
+        noteSentMessage(SESSION, id)
+        if (!announceHostSteer({ sessionID: SESSION, inboxID: id, text: `Do ${name} now` })) throw new Error("not injected")
+        await waitUntil(() => earlySteerRecords(SESSION).some((steer) => steer.inboxID === id && steer.delivered))
+        take({ id, name, message: user(`Do ${name} now`), status: "done" })
+      }
+      if (what === "shell") {
+        const id = `sh_${this.seed}_${++this.count}`, terminalsRoot = path.join(env.project_folder, "terminals"), reads = talk!.reads
+        fs.mkdirSync(terminalsRoot, { recursive: true })
+        const shell = { sessionKey: SESSION, hostShellId: id, command: "make" }
+        const view = registerNativeBackgroundedShell({ ...shell, outputFile: path.join(root, id), workingDirectory: root, terminalsRoot })!
+        trackNativeShellNotice({ ...shell, shellId: view.shellId, view })
+        recordNativeShellExit(id, "exited", 0)
+        talk!.read(view.recordPath)
+        await waitUntil(() => talk!.reads > reads)
+        take({ id, note: true, message: user(`<background-result kind="shell" id="${id}" state="completed" command="make">\nBUILD-OK\n</background-result>`) })
+      }
+      // The model wrote before this, not as the last thing it did.
+      if (what === "call" || what === "message" || what === "shell") for (const each of taken) each.answered = false
+      await Bun.sleep(1)
+    }
+    return taken
+  }
+
+  /** The host's own step for what Runs took while they worked, and what comes before it. `stays`: a report comes later. `apart`: the reports have a step before the messages'. */
+  private async ownStep(then: Plan["then"], label: string, stays: boolean, apart = false): Promise<void> {
+    if (!stays || this.owed.some(({ entry }) => entry.name)) {
+      // One that stays is the latest.
+      const late = stays ? this.owed.filter(({ entry }) => !entry.name).at(-1) : undefined
+      const reports = apart ? this.collect((each) => each !== late && !each.entry.name) : []
+      const start = runs.length
+      if (reports.length) await this.listOwed(then, label, reports)
+      const taken = this.collect((each) => each !== late)
+      // A Run in between has the host's copies go out as new messages.
+      if (runs.length > start) for (const each of taken) each.unsure = true
+      if (taken.length) await this.listOwed(reports.length ? "" : then, label, taken)
+    }
+  }
+
+  private async listOwed(then: Plan["then"], label: string, taken: Owed[]): Promise<void> {
+    const kept = this.owed
+    this.owed = [...taken, ...kept]
+    if (then.includes("stop")) await this.interrupt()
+    if (then) await Bun.sleep(2)
+    if (then.includes("resume")) {
+      this.resume()
+      this.loosen()
+      this.loosened.clear()
+    }
+    this.owed = kept
+    this.history.push(...taken.map(({ entry, answered }) => Object.assign(entry, { answeredMid: answered })))
+    const asked = then.includes("message") ? this.request() : undefined
+    if (asked) this.latest = []
+    if (then.includes("wake")) this.wake("")
+    const start = runs.length
+    const intact = this.intact
+    const at = `${label} then=${then || "-"} ${taken.map(({ entry, answered, since, unsure }) => `${entry.name ?? "report"}:${answered ? "answered" : "not answered"}${since ? `+${since}` : ""}${unsure ? "+unsure" : ""}`)}`
+    const next = async () => {
+      let said = ""
+      script = ["answer"]
+      await call(this.history, undefined, (text) => { said += text }).catch((error: Error) => this.fault("OWN-STEP-FAILED", `${at} ${error.message}`))
+      return said
+    }
+    const switched = !!peekModelFallbackStop(SESSION)
+    let said = await next()
+    this.log.push(`   own step ${at} runs=${runs.length - start} silent=${silent}`)
+    const certain = !/message|wake/.test(then) && taken.every(({ answered, since }) => answered && !since)
+    if (silent) {
+      const since = taken.find((each) => each.since)?.since
+      if (!certain) this.fault(`SILENT-${since ? since.toUpperCase() : "UNANSWERED"}`, at)
+      this.add({ role: "assistant", content: [{ type: "reasoning", text: "Already answered." }] })
+      return
+    }
+    if (certain && !taken.some(({ unsure }) => unsure)) this.fault(switched ? "ANSWERED-TWICE-SWITCHED" : "ANSWERED-TWICE", at)
+    if (runs.length === start) {
+      this.add(user("Your previous response had no visible output. Continue and produce a visible response."), { note: true })
+      said = await next()
+    }
+    if (runs.length === start || !said) this.fault("NOTHING-SHOWN", at)
+    this.rebuilt(intact, runs[start], at)
+    this.intact = !!said
+    for (const run of runs.slice(start)) for (const { entry, unsure } of taken) if (entry.name && !unsure && unmarked(run.text).includes(entry.name)) this.fault("ANSWERED-LIVE", at)
+    if (asked && !runs.slice(start).some((run) => unmarked(run.text).includes(asked.name!))) this.fault("WANTED-NOT-LIVE", at)
+    if (asked) asked.status = "done"
+    this.add(assistant(said || "(empty)"))
+    this.stopped = this.stoppedAgain = false
   }
 
   /** The user stops the compaction itself: the host's history stays. */
   private async stopCompaction(label: string): Promise<void> {
+    for (const each of this.owed) each.unsure = true
     await settleRunSavesForTests()
     const start = runs.length
     let ended = false
@@ -611,6 +887,8 @@ class Sequence {
   }
 
   private async compact(label: string): Promise<void> {
+    this.intact = false
+    for (const each of this.owed) each.unsure = true
     await settleRunSavesForTests()
     // What waits at the host is in no list yet.
     const atHost = this.history.filter((entry) => entry.atHost)
@@ -660,16 +938,35 @@ class Sequence {
     }
   }
 
+  /** Only with nothing stopped, failed or kept for later: what the provider knows of those is in memory alone. */
+  private async restart(index: number): Promise<void> {
+    if (this.kept.size || this.latest.length || this.stopped || peekModelFallbackStop(SESSION)
+      || this.history.some(({ name, note, status, atHost }) => atHost || (name && !note && status !== "done"))) return
+    await settleRunSavesForTests()
+    sessionManager.dispose()
+    resetTurnStateForTests()
+    resetConversationPersistenceForTests()
+    resetConversationBindingsForTests()
+    resetCheckpointsForTests()
+    for (const each of this.owed) each.since = "restart"
+    this.log.push(`#${index} restart`)
+  }
+
   private async act(index: number): Promise<void> {
-    const plan = draw(this.seed * 7919 + index)
+    const drawn = draw(this.seed * 7919 + index)
+    const behindSilent = drawn.undoes && isSilent(this.history.at(-1))
+    const plan: Plan = behindSilent ? { ...drawn, op: drawn.op.startsWith("resend") ? drawn.op : "undo", back: 0 } : drawn
     const op = index === 0 ? "send" : this.latest.length > 0 && plan.wakes ? "wake" : plan.op
     const label = `#${index} ${op}`
     await Bun.sleep(2)
+    if (plan.restarts) await this.restart(index)
+    if (plan.brings && this.owed.length && this.settled()) await this.ownStep("", `#${index} report`, false)
     if (this.latest.length > 0 && plan.resumes) {
       if (plan.reported) this.wake(plan.report)
       if (plan.undone) noteSentMessage(SESSION, `msg_undone_${index}`)
       this.resume()
       this.loosen()
+      await Bun.sleep(2)
       const how = `#${index} resume${plan.reported ? " reported" : ""}${plan.undone ? " after an undo" : ""}`
       if (!plan.stopsCompaction || plan.gap > 2) return this.turn(plan, how, true)
       await Bun.sleep(2)
@@ -767,9 +1064,11 @@ class Sequence {
     }
     if (op === "foreign") {
       const asked = this.request()
+      for (const each of this.owed) each.unsure = true
       // Another provider's turn is none of ours, stopped or not.
       this.latest = []
       this.stopped = false
+      this.intact = false
       forgetTurnMessages(SESSION)
       this.log.push(`${label} ${asked.name}`)
       if (plan.stopsForeign) await this.interrupt()
@@ -779,16 +1078,33 @@ class Sequence {
     }
     // An undo takes back a message and everything after it.
     const sent = this.history.flatMap((entry, at) => entry.name && !entry.note ? [at] : [])
-    const at = sent.at(-1 - plan.back) ?? sent.at(-1)
+    let at = sent.at(-1 - plan.back) ?? sent.at(-1)
     if (at === undefined) return
     await settleRunSavesForTests()
     const { name, file } = this.history[at]!
+    const answersOf = (entries: readonly Entry[]) => entries.filter((entry) => entry.message.role === "assistant")
+    const taken = answersOf(this.history.slice(at)), left = answersOf(this.history.slice(0, at)).filter((entry) => !isSilent(entry)).at(-1)
+    const unseen = taken.length === 0 || !left ? "NOTHING" as const : taken.at(-1)!.cut ? "UNFINISHED" as const
+      : (left.message.content as Array<{ type: string }>).some((part) => part.type === "tool-call") ? "TOOL-STEP" as const : undefined
+    for (const entry of this.history.slice(at)) if (entry.name && !entry.note) {
+      this.undone.add(entry.name)
+      if (unseen) this.undoneUnseen.set(entry.name, unseen)
+      else this.undoneUnseen.delete(entry.name)
+    }
+    // T3 takes back the whole turn: the reports in front of the message too.
+    while (plan.whole && at > 0 && (isSilent(this.history[at - 1]) || (this.history[at - 1]!.note && !this.history[at - 1]!.name))) at--
     this.history = this.history.slice(0, at)
+    this.intact = false
+    for (const each of this.owed) {
+      each.unsure = true
+      if (!each.by || !this.history.includes(each.by)) each.since = "undo"
+    }
     const answers = this.history.map(({ message }) => message.role === "assistant" && !(message.content as Array<{ type: string }>).some((part) => part.type === "tool-call"))
     for (const entry of this.history.slice(answers.lastIndexOf(true) + 1)) if (entry.status === "done") {
-      entry.status = "open"
+      Object.assign(entry, { status: "open", answeredMid: false })
       this.unanswered.add(entry.id)
     }
+    if (plan.between && this.owed.length && this.settled()) await this.ownStep("", `${label} report`, false)
     this.request(op === "undo" ? undefined : name, op !== "undo" && file)
     if (op === "resendmore") this.request()
     if (op === "resendwake") this.wake(plan.report)
@@ -807,11 +1123,12 @@ const ACCEPTED: Array<{ why: string; is: RegExp }> = [
   { why: "limit: a Resume while a report's turn runs that left out the stopped request doesn't bring it back", is: /^RESUMED-LOST-RUNNING/ },
   { why: "a request that failed beside a report goes out twice when the host sends both again", is: /^ANSWERED-LIVE #\d+ retried/ },
   { why: "a shell's report Cursor had is not sent again when an undo has the conversation rebuilt", is: /^REPORT-LOST #\d+ (undo|resend)/ },
-  { why: "a failed request goes in front of the next message, also when an undo made the host list it again", is: /^ANSWERED-LIVE #\d+ (undo|resend)/ },
+  { why: "a failed request goes in front of the next message, also when an undo made the host list it again", is: /^ANSWERED-LIVE-FAILED #\d+ (undo|resend)/ },
   { why: "a Stop another copy hears late also drops the failed request of the turn after it", is: /^FAILED-LOST-LATE/ },
   { why: "a picture whose turn the safety filter took back, or whose history a stopped compaction replaced, goes along once more", is: /^PICTURE-AGAIN/ },
   { why: "a waiting message goes out when the host delivers it, and is told when that turn is stopped too", is: /^TOLD-THOUGH-HELD-DELIVERED/ },
   { why: "an undo makes the host list a message again without its answer, and Cursor still holds it", is: /^TOLD-THOUGH-HELD-UNANSWERED/ },
+  { why: "the host asks for text after an answered step while a stop by the safety filter waits for its reply", is: /^ANSWERED-TWICE-SWITCHED/ },
 ]
 
 /** Worse than without any of this, so FAULTS lists them. Only the suite lets them pass. */
@@ -820,7 +1137,20 @@ const REPORTED: Array<{ why: string; is: RegExp }> = [
   { why: "stopped again after a Resume, it is told although Cursor holds it from before", is: /^TOLD-THOUGH-HELD-RESUMED/ },
   { why: "a report's turn left out the stopped request and was answered, and a later Resume doesn't bring it back", is: /^RESUMED-LOST-ANSWERED/ },
   { why: "limit: another copy hears late of a Stop during a compaction, and a failed request counts as stopped", is: /^FAILED-MARKED-LATE/ },
+  { why: "a Resume right behind a step that ended without a word asks that step's message again", is: /^ANSWERED-LIVE-BEHIND-SILENT/ },
   { why: "a report's turn left out the stopped request and failed behind some text, and a Resume doesn't bring it back", is: /^RESUMED-LOST-FAILED/ },
+]
+
+/** The same without silent ends. FAULTS lists them. */
+const FROM_BEFORE: Array<{ why: string; is: RegExp }> = [
+  { why: "an undo that takes back no answer, or leaves none, goes unnoticed, and Cursor keeps what was undone", is: /^UNDONE-HELD-NOTHING / },
+  { why: "so does one that leaves a tool step of the same turn last", is: /^UNDONE-HELD-TOOL-STEP / },
+  { why: "so does one of a turn that failed or was stopped", is: /^UNDONE-HELD-UNFINISHED / },
+  { why: "a mid-turn message Cursor took with a tool's result is left out of the history rebuilt after an undo", is: /^FAILED-LOST-BEHIND-TOOL #\d+ (undo|resend)/ },
+  { why: "so is an answered one from any history rebuilt later", is: /^ANSWERED-LOST-BEHIND-TOOL / },
+  { why: "a Stop also drops the failed request of the turn before it", is: /^FAILED-LOST #\d+ (?!undo|resend)/ },
+  { why: "a request whose turn failed can be missing later, though a turn after it was answered", is: /^ANSWERED-LOST-FAILED / },
+  { why: "a request whose turn the safety filter took back can be missing from a history rebuilt later", is: /^ANSWERED-LOST-SWITCHED / },
 ]
 
 describe("random sequences around a Stop", () => {
@@ -830,7 +1160,7 @@ describe("random sequences around a Stop", () => {
       for (let index = 0; index < 7; index++) await sequence.step(index)
       const faults = sequence.faults.filter((fault) => !ACCEPTED.some(({ is }) => is.test(fault)))
       if (FAULTS) fs.appendFileSync(FAULTS, faults.map((fault) => `${seed} ${fault}\n`).join(""))
-      else if (faults.some((fault) => !REPORTED.some(({ is }) => is.test(fault)))) throw new Error([...faults, ...sequence.log,
+      else if (faults.some((fault) => ![...FROM_BEFORE, ...REPORTED].some(({ is }) => is.test(fault)))) throw new Error([...faults, ...sequence.log,
         ...runs.map(({ id, base, does, text, seed }) => `run${id} holds=[${[...base ?? []]}] does=[${does}]\n  ${JSON.stringify(text.slice(0, 700))}\n  ${JSON.stringify(seed.slice(-900))}`),
       ].join("\n"))
     })

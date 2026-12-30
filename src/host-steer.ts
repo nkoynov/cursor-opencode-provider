@@ -14,6 +14,8 @@ export type EarlySteer = HostSteer & {
   checkpointed: boolean
   /** Its Run reached `turn_ended` after delivering it, so the model has answered it. */
   answered: boolean
+  /** When that Run was asked for, if it ended on an answer to it. Not restored: after a restart it is not certain. */
+  answeredIn?: number
   /** OpenCode's own copy came after the step's tool results and was left out of the continuation. */
   promoted?: boolean
   /** Prompt boundary at which the host supplied its copy; distinct later replies do not match it. */
@@ -161,6 +163,11 @@ export function settleEarlySteers(
   })
   keep(sessionID!, kept)
   return { answered, undelivered, leftToHost }
+}
+
+/** `run`, asked for at `askedAt`, ended on an answer to what it had taken. */
+export function noteEarlySteersAnswered(sessionID: string, run: string, askedAt: number): void {
+  for (const record of state.injected.get(sessionID) ?? []) if (record.run === run) record.answeredIn = askedAt
 }
 
 /**

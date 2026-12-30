@@ -43,6 +43,7 @@ import {
   listenForHostSteers,
   markEarlySteerDelivered,
   markEarlySteersCheckpointed,
+  noteEarlySteersAnswered,
   matchEarlySteers,
   recordEarlySteer,
   resetHostSteersForTests,
@@ -138,7 +139,8 @@ import {
   progressOnlyContinuationPrompt,
   shouldContinueProgressOnlyTurn,
 } from "./protocol/progress-continuation.js"
-import { mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
+import { mayEndSilently, noteUserIntervention, resetUserInterventionsForTests } from "./answered-step.js"
+import { ALREADY_ANSWERED, endedAsAnswered, finishWithoutText, lastAnswerIndex, mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
 import {
   advertisedToolNamesFromDescriptors,
   displayNativeDiscoveryError,
@@ -327,6 +329,7 @@ import {
   isHostSummary,
   noteHistorySummarized,
   noteUnsavedResults,
+  recordAnsweredStep,
   recordEmittedPart,
   recordSettledToolNotice,
   recordSummaryStep,
@@ -341,6 +344,7 @@ import {
 import {
   hostTailNote,
   isHostNoteText,
+  holdsContinueNote,
   isContinueNote,
   OPENCODE_INSTRUCTIONS,
   SYSTEM_UPDATE_CLOSE,
@@ -512,7 +516,9 @@ import {
   isQuietClassicNote,
   reportImportedShellNotices,
   markShellCompletionSeen,
+  noteShellEndsAnswered,
   quietShellNotice,
+  shellEndAnsweredIn,
   rememberAwaitShell,
   releaseAwaitShellCall,
   resetShellCompletionsForTests,
@@ -2293,7 +2299,7 @@ async function compactHostHistory(
       ?.[CURSOR_COMPACTION_LATEST_ANSWER_OPTION]
     const hostSaysForeign = latestAnswer === "other" || latestAnswer === "unknown"
     unsent = unsentRequest(sessionKey, callOptions, input.history, {
-      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest, midTask: !!held && !held.hostInterrupted && !historyReplaced,
+      classic: input.recordStep, checkpointed: !!checkpoint?.length && !lostRequest && !foreign, midTask: !!held && !held.hostInterrupted && !historyReplaced,
       omitted: !input.recordStep ? waiting ?? omittedLostText : hostSaysForeign ? undefined : waiting,
     })
     // The next turn rebuilds from host history over a steer Cursor never answered
@@ -2779,13 +2785,18 @@ async function doStreamImpl(
     }
   }
   const hostPrompt = callOptions.prompt
-  const withoutAnswered = sessionGenerate
+  const leftOut = sessionGenerate
     ? undefined
     : await leaveOutAnsweredEarlySteers(
         hostPrompt, sessionKeyForCall, callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION],
       )
-  if (withoutAnswered === "all") return { stream: finishedHostStepStream() }
-  if (withoutAnswered) callOptions = { ...callOptions, prompt: withoutAnswered }
+  if (leftOut && !leftOut.prompt) {
+    if (mayEndSilently(sessionKeyForCall!, callOptions, leftOut.answeredIn)) return { stream: await answeredHostStepStream(sessionKeyForCall!, hostPrompt) }
+    const run = steerAnsweringRuns.get(sessionKeyForCall!)
+    if (run) await persistTerminalCheckpoint(run)
+    return { stream: finishedHostStepStream() }
+  }
+  if (leftOut?.prompt) callOptions = { ...callOptions, prompt: leftOut.prompt }
   const prompt = callOptions.prompt
   // Every Run this call opens resolves its own token, recovery Runs after a
   // long-held tool included. A held Run being continued keeps the token it was
@@ -2898,9 +2909,10 @@ async function doStreamImpl(
       return { stream: finishedHostStepStream(last.notice) }
     }
   }
-  if (!session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions)) {
+  const quietWake = !session && trailingToolResults.length === 0 && await endQuietShellWake(callOptions, leftOut?.answeredIn ?? [])
+  if (quietWake) {
     trace("fresh turn: every background notice is already settled — ending without opening a Run")
-    return { stream: finishedHostStepStream() }
+    return { stream: quietWake === "silent" ? await answeredHostStepStream(sessionKeyForCall!, hostPrompt) : finishedHostStepStream() }
   }
   // A restarted process cannot resume a CreatePlan interaction from its old
   // checkpoint: it predates persistence/review and could request the write again.
@@ -4424,6 +4436,8 @@ async function startSession(
     if (bound.reset && recovery?.kind === "rebase") noteConversationRebuilt(sessionKey, bound.conversationId)
     // The host's new history replaces the conversation these steers waited in, also when this Run then fails to open.
     if (resetState.reset) clearUnansweredEarlySteers(sessionKey)
+    // An undo can have taken back the answers Runs before this one ended on. With none left it goes unnoticed.
+    if (foreignHistory || lastAnswerIndex(prompt) < 0) noteUserIntervention(sessionKey, (startOptions?.requestedAt ?? Date.now()) - 1)
     if (resetState.reset || foreignHistory) {
       dropLostRequest(sessionKey)
     } else if (!continueInterruptedTurn && !resuming && !interruptedTurnRequest) {
@@ -5997,6 +6011,7 @@ onHostInterrupt(async (openCodeSessionId, reason, at) => {
   forgetRetryBudget(openCodeSessionId)
   discardQueuedShellNotes(openCodeSessionId)
   hostInterrupts.set(openCodeSessionId, { at, reason })
+  noteUserIntervention(openCodeSessionId, at)
   if (!compactingSessions.has(openCodeSessionId)) {
     stopTurnMessages(openCodeSessionId, at)
     dropLostRequest(openCodeSessionId)
@@ -7648,7 +7663,7 @@ function importedAnswer(
     ? message.content.flatMap((part) => part.type === "tool-result" ? [part.toolCallId] : []) : []))
   const calls = step.content.flatMap((part) => part.type === "tool-call" ? [part.toolCallId] : [])
   const toolCallIds = calls.filter((id) => results.has(id))
-  const text = extractAssistantHistoryText(step)
+  const text = endedAsAnswered(step) ? ALREADY_ANSWERED : extractAssistantHistoryText(step)
   const seeded = text ? kept(index) : calls.length > 0 && toolCallIds.length === calls.length
   const request = stepRequest(prompt, index)
   return seeded ? { text, toolCallIds, ...(request ? { request } : {}) } : undefined
@@ -7721,13 +7736,14 @@ function rememberSteerAnsweringRun(sessionKey: string, session: SnapshotSource):
 
 /**
  * OpenCode adds its own copy of an early steer once the model has answered it. A step made only of
- * such copies needs no Run (`"all"`); otherwise the copies are left out of the prompt.
+ * such copies needs no Run; otherwise `prompt` is what is left without them. `answeredIn`: of each copy,
+ * nothing when the host doesn't say its id.
  */
 async function leaveOutAnsweredEarlySteers(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
   latestAnswer: unknown,
-): Promise<"all" | LanguageModelV3CallOptions["prompt"] | undefined> {
+): Promise<{ answeredIn: Array<number | undefined>; prompt?: LanguageModelV3CallOptions["prompt"] } | undefined> {
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)?.pending.size) return undefined
   const tail = trailingUserTexts(prompt)
   if (!tail || !["assistant", "tool"].includes(prompt[tail.start - 1]?.role)) return undefined
@@ -7739,18 +7755,17 @@ async function leaveOutAnsweredEarlySteers(
   const answered = answeredSteerCopies(sessionKey, tail.texts, hostTurn)
   if (answered.size === 0) return undefined
   for (const record of answered.values()) record.hostTurn = hostTurn
+  const answeredIn = [...answered].map(([index, record]) => hostMessageId(prompt[index]!) ? record.answeredIn : undefined)
   trace(
     `fresh turn: the model already answered ${answered.size} early steer(s) ` +
       `inboxIDs=${[...answered.values()].map((record) => record.inboxID).join(",")} — left out of this step`,
   )
   // Remove only matching copies. Preserve all other messages, their parts and their ordering.
-  // A host note in the step (a background shell or subagent finishing) still gets its Run.
-  if (answered.size < tail.texts.length || tail.nonText.length || notes.some((note) => note?.media?.length || note?.notes?.length)) {
-    return prompt.filter((_message, index) => !answered.has(index))
+  // A host note in the step (a background shell or subagent finishing, a cut turn going on) still gets its Run.
+  if (answered.size < tail.texts.length || tail.nonText.length || goesOnAfterCut(sessionKey, tail.notes) || notes.some((note) => note?.media?.length || note?.notes?.length)) {
+    return { answeredIn, prompt: prompt.filter((_message, index) => !answered.has(index)) }
   }
-  const run = steerAnsweringRuns.get(sessionKey)
-  if (run) await persistTerminalCheckpoint(run)
-  return "all"
+  return { answeredIn }
 }
 
 /** The answered early steer each trailing user message is the host's copy of, by prompt index. */
@@ -7803,12 +7818,16 @@ function unansweredUserText(
   })].join("\n\n")
 }
 
+/** OpenCode goes on with a turn it cut. After a Stop with no message since, the note isn't sent, and OpenCode asks for text instead. */
+const goesOnAfterCut = (sessionKey: string, notes: LanguageModelV3CallOptions["prompt"]) => !isTurnStopped(sessionKey) && notes.some(holdsContinueNote)
+
 /**
  * OpenCode 2 wakes an idle session for each background completion. When no
  * notice in the turn needs the model, a Run would hold an empty user message,
  * and the model answers that. Deferred notices ride with the next message.
+ * "silent": the step may also end without a word, as may what was left out of it (`answeredIn`).
  */
-async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promise<boolean> {
+async function endQuietShellWake(callOptions: LanguageModelV3CallOptions, answeredIn: ReadonlyArray<number | undefined>): Promise<boolean | "silent"> {
   const sessionKey = opencodeSessionKey(callOptions)
   const { prompt } = callOptions
   if (!sessionKey || sessionManager.findOpenByOpenCodeSessionId(sessionKey)
@@ -7817,12 +7836,15 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   const stopped = stoppedLiveMessages(sessionKey, prompt, userTurnStart(prompt))
   const last = prompt.slice(0, end).filter((message) => !stopped.has(message)).at(-1)
   // Only a tool step the user stopped gets here.
-  if (notes.length === 0 || media.length > 0 || (last?.role !== "assistant" && last?.role !== "tool")
+  if (notes.length === 0 || media.length > 0 || goesOnAfterCut(sessionKey, prompt.slice(end)) || (last?.role !== "assistant" && last?.role !== "tool")
     || notes.some((note) => !quietShellNotice(sessionKey, note))) return false
   const conversationId = peekConversationId(sessionKey)
   const latestAnswer = callOptions.providerOptions?.cursor?.[CURSOR_LATEST_ANSWER_OPTION]
   if (detectForeignHistory({ sessionKey, conversationId, prompt, latestAnswer })) return false
-  if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) return true
+  if (notes.every((note) => quietShellNotice(sessionKey, note) === "drop")) {
+    const all = [...answeredIn, ...notes.map((note) => shellEndAnsweredIn(sessionKey, note))]
+    return mayEndSilently(sessionKey, callOptions, all) ? "silent" : true
+  }
   // A superseded conversation applies nothing: the host's copy then reaches the next message's turn.
   await saveSettledToolReplay(sessionKey, conversationId, callOptions.abortSignal, () => {
     const deferred = notes.filter((note) => quietShellNotice(sessionKey, note) === "defer")
@@ -7872,17 +7894,33 @@ function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"
 }
 
 function finishedHostStepStream(notice?: string): ReadableStream<V3Part> {
+  return hostStepStream(notice ? { kind: "text", text: notice } : undefined, { unified: "stop", raw: undefined })
+}
+
+async function answeredHostStepStream(sessionKey: string, prompt: LanguageModelV3CallOptions["prompt"]): Promise<ReadableStream<V3Part>> {
+  const conversationId = peekConversationId(sessionKey)
+  recordAnsweredStep(sessionKey, conversationId, prompt)
+  // As after a Run: a listed message needs its receipt no more, and an undo can leave it unanswered.
+  forgetEarlySteerRecords(sessionKey, earlySteerRecords(sessionKey).filter((steer) =>
+    steer.answered && (steer.hostTurn || prompt.some((message) => hostMessageId(message) === steer.inboxID))))
+  await saveSessionSnapshot(sessionKey, conversationId)
+  return hostStepStream({ kind: "reasoning", text: ALREADY_ANSWERED }, finishWithoutText("answered"))
+}
+
+function hostStepStream(
+  part: { kind: "text" | "reasoning"; text: string } | undefined, finishReason: LanguageModelV3FinishReason,
+): ReadableStream<V3Part> {
   return new ReadableStream<V3Part>({
     start(controller) {
       controller.enqueue({ type: "stream-start", warnings: [] } as V3Part)
-      if (notice) {
-        controller.enqueue({ type: "text-start", id: "finished-host-step" })
-        controller.enqueue({ type: "text-delta", id: "finished-host-step", delta: notice })
-        controller.enqueue({ type: "text-end", id: "finished-host-step" })
+      if (part) {
+        controller.enqueue({ type: `${part.kind}-start`, id: "finished-host-step" })
+        controller.enqueue({ type: `${part.kind}-delta`, id: "finished-host-step", delta: part.text })
+        controller.enqueue({ type: `${part.kind}-end`, id: "finished-host-step" })
       }
       controller.enqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw: undefined },
+        finishReason,
         usage: emptyLanguageModelV3Usage(),
         providerMetadata: { copilot: { totalNanoAiu: 0 }, cursor: { usageVersion: 3, occupancyOnly: true } },
       } as V3Part)
@@ -8334,6 +8372,8 @@ export async function pump(
   let textSeparator = ""
   /** A tool or interaction came after the last text: start new text as a new paragraph. */
   let textBreakPending = false
+  /** The model's own text is the last thing it did: no tool call and no message of the user's came after it. */
+  let endsOnAnswer = false
   /** Text of a tool-less turn, held until its answer is known (see `emitText`). */
   let toollessText = ""
   /** Set when an exec is refused because `allowTools` is false. */
@@ -8356,6 +8396,7 @@ export async function pump(
     order = session.stepOrder ??= createStepOrder()
     toolStep = { listed: undefined, resolved: new Set(), hostCalls: 0, booked: false }
     announcedCalls.clear()
+    endsOnAnswer = false
   }
   /** The held exec whose frame this iteration handles. */
   let released: HeldExec<Frame, ParsedExecRequest> | undefined
@@ -8703,6 +8744,7 @@ export async function pump(
       matched = 0
     }
     if (controller && !bufferForTitle) answer.text += text
+    if (text.trim()) endsOnAnswer = true
     emitText(text)
   }
 
@@ -9069,9 +9111,7 @@ export async function pump(
     const delivered = safeEnqueue({
       type: "finish",
       usage,
-      // OpenCode 2 asks again after an empty "stop", from 2.7 also after "tool-calls" without calls, then fails the turn.
-      // "error" without an error part just ends it.
-      finishReason: options?.quiet ? { unified: "error", raw: "quiet" } : reason,
+      finishReason: options?.quiet ? finishWithoutText("quiet") : reason,
       ...(providerMetadata ? { providerMetadata } : {}),
     } as V3Part)
     if (delivered && session.openCodeSessionId) {
@@ -9794,6 +9834,10 @@ export async function pump(
         }
       }
       endTurnMessages(session.openCodeSessionId)
+      if (endsOnAnswer && !session.planReviewDeclined && session.openCodeSessionId && session.requestedAt) {
+        noteEarlySteersAnswered(session.openCodeSessionId, session.sessionId, session.requestedAt)
+        noteShellEndsAnswered(session.openCodeSessionId, session.shellEndsRead ?? [], session.requestedAt)
+      }
       if (session.servedBySwitch && session.openCodeSessionId && !checkpointPredatesStep) {
         // The accepted answer stays; a fresh conversation id keeps the next request from inheriting the switch.
         const sessionKey = session.openCodeSessionId
@@ -9847,8 +9891,10 @@ export async function pump(
       sessionManager.close(session)
       return
     } else if (iu?.user_message_appended) {
+      endsOnAnswer = false
       if (textStarted) textSeparator = "\n\n"
     } else if (iu?.tool_call_started) {
+      endsOnAnswer = false
       cacheDiagnostics.displayToolCalls++
       // Stash Cursor display ToolCall until exec claims it, or completed bridges it.
       const started = iu.tool_call_started as Record<string, unknown>
@@ -10031,7 +10077,10 @@ export async function pump(
       cacheDiagnostics.stepCompletes++
       session.announcedCallIds?.clear()
     } else if (iu?.context_injection_state) {
-      if (applyContextInjectionState(session, iu.context_injection_state)) textBreakPending = true
+      if (applyContextInjectionState(session, iu.context_injection_state)) {
+        textBreakPending = true
+        endsOnAnswer = false
+      }
     } else if (esm) {
       if (!released) cacheDiagnostics.execRequests++
       const esmId = (esm.id as number) ?? 0
@@ -10207,7 +10256,11 @@ export async function pump(
           }
           await writeExecFrames(runtimeMessages, `runtime metadata reply id=${esmId}`)
           const shellId = completedTerminal ? shellIdFromTerminalPath(completedTerminal) : undefined
-          if (shellId !== undefined && session.openCodeSessionId) markShellCompletionSeen(session.openCodeSessionId, shellId)
+          if (shellId !== undefined && session.openCodeSessionId) {
+            markShellCompletionSeen(session.openCodeSessionId, shellId);
+            (session.shellEndsRead ??= new Set()).add(shellId)
+            endsOnAnswer = false
+          }
           continue
         }
         const readUnderTask = !!displayCallId
@@ -12359,7 +12412,8 @@ export function extractPromptHistory(
     }
     if (m.role === "assistant") {
       const transcript = toolResults === "transcript"
-      const text = extractAssistantHistoryText(
+      // Without it the message in front of it would look unanswered.
+      const text = endedAsAnswered(m) ? "(Already answered above.)" : extractAssistantHistoryText(
         m as unknown as Record<string, unknown>,
         toolResults === "all" || transcript,
         (input) => transcript ? input : shortenForTranscript(input, TRANSCRIPT_TOOL_INPUT_CHARS),
@@ -12426,7 +12480,7 @@ export function liveUserTurn(
   if (prompt.at(-1)?.role !== "user") return undefined
   const start = userTurnStart(prompt)
   const live = prompt.slice(start)
-  const onlyNotes = live.every((message) => hostTailNote(message))
+  const onlyNotes = live.every((message) => opts?.skip?.has(message) || hostTailNote(message))
   const texts = live.flatMap((message) => {
     if (opts?.skip?.has(message)) return []
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
@@ -13022,6 +13076,7 @@ export function resetTurnStateForTests(): void {
   resetModelFallbackStopsForTests()
   resetLostRequestsForTests()
   resetStoppedMessagesForTests()
+  resetUserInterventionsForTests()
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
   resetShellCompletionsForTests()

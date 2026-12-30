@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { parseEarlyRowToolCallId } from "../early-tool-rows.js"
+import { ALREADY_ANSWERED, endedAsAnswered } from "./quiet-turn.js"
 import { hostTailNote, isSystemReminder } from "./host-tail-note.js"
 
 // A sticky Cursor conversation only knows what Cursor itself produced. When the
@@ -201,6 +202,13 @@ export function beganWithRequest(sessionKey: string, prompt: Prompt, end: number
   const request = begun && stepRequest(prompt, end)
   return !!request && request.digest === begun.digest
     && (textOnly || (request.users === begun.users && request.repeats === begun.repeats))
+}
+
+/** Record a step that ended without a word, because the model had answered all of it (`prompt`, the host's). */
+export function recordAnsweredStep(sessionKey: string, conversationId: string, prompt: Prompt): void {
+  beginEmittedStep(sessionKey, conversationId, prompt)
+  recordEmittedPart(sessionKey, conversationId, { type: "reasoning-delta", delta: ALREADY_ANSWERED })
+  finishEmittedStep(sessionKey, conversationId)
 }
 
 /** Record one stream part this provider handed to the host. */
@@ -430,10 +438,12 @@ export function detectForeignHistory(input: {
   const lastAssistant = input.prompt[at]
   if (lastAssistant?.role !== "assistant" || !Array.isArray(lastAssistant.content)) return undefined
   const host = messageWords(lastAssistant)
+  const silent = endedAsAnswered(lastAssistant)
   // A turn carrying only typed reasoning gives no evidence either way.
-  if (host.toolCallIds.length === 0 && !host.text) return undefined
-  const matchesStep = (step: EmittedStep): boolean =>
-    (host.toolCallIds.length === 0 && step.settledToolNotice === host.textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
+  if (host.toolCallIds.length === 0 && !host.text && !silent) return undefined
+  // Every silent step has the same words, so only its request tells it from an earlier one.
+  const matchesStep = (step: EmittedStep): boolean => silent ? sameWords(step, host) && sameRequest(step.request, stepRequest(input.prompt, at))
+    : (host.toolCallIds.length === 0 && step.settledToolNotice === host.textWithReasoning) || host.toolCallIds.some((id) => step.toolCallIds.includes(id))
     || (sameWords(step, host) && !answeredElsewhere(step, input.prompt, at))
     // The tail OpenCode 1.x kept ends on the step the summary covered. Another
     // model can repeat both its request and its words, so the host must name the writer.
@@ -480,6 +490,10 @@ function answeredElsewhere(step: EmittedStep, prompt: Prompt, at: number): boole
   if (!answered || !request) return false
   if (request.digest === answered.digest) return request.repeats > answered.repeats
   return request.users > answered.users
+}
+
+function sameRequest(a: StepRequest | undefined, b: StepRequest | undefined): boolean {
+  return a?.digest === b?.digest && a?.repeats === b?.repeats
 }
 
 /** The visible content of one assistant message, as a step records it. */
