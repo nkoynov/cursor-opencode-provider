@@ -967,6 +967,95 @@ describe("history images through a full provider Run", () => {
   }), 30_000)
 })
 
+describe("a plan cut off while OpenCode saved or reviewed it", () => {
+  const PLAN = "# Tidy up\n\n1. Rename the helper.\n"
+  const RELOADED = "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
+  const planTools = ["read", "write", "question"].map((name) => ({ type: "function" as const, name, inputSchema: { type: "object" as const, properties: {} } }))
+  const say = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+
+  const CUTS = {
+    review: { error: "Interaction cancelled because the location shut down",
+      notice: 'The plan is saved but not approved. Send a message such as "continue" to have it shown for review again.' },
+    save: { error: "Permission request cancelled because the location shut down.",
+      notice: 'The plan was not saved, and nothing was approved. Send a message such as "continue" to go on.' },
+    // A server killed while the write ran: the file may be there or not.
+    "running save": { error: "Tool execution interrupted: write",
+      notice: "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue." },
+  }
+
+  async function cutOff(cut: keyof typeof CUTS, restart: boolean) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-cut-plan-"))
+    const key = `ses_cut_plan_${cut.replace(" ", "_")}_${restart}`
+    cacheHttp2SessionForTests(ORIGIN, client)
+    const checkpoint = Uint8Array.from([0x0a, 0x00])
+    onRun = (run, message) => {
+      const asked = JSON.stringify(message.run_request?.action ?? "")
+      if (asked.includes("Plan it") || asked.includes("Go on")) {
+        run.send({ conversation_checkpoint_update: checkpoint })
+        run.send({ interaction_query: { id: 7, create_plan_request_query: encodeMessage("CreatePlanRequestQuery", { args: { name: "Tidy up", plan: PLAN }, tool_call_id: "plan-1" }) } })
+      } else if (message.interaction_response) endTurn(run, "Implementing.")
+      else if (message.run_request) endTurn(run, "Hi.")
+    }
+    const make = () => createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root }).languageModel("composer-2.5")
+    let model = make()
+    setActiveCursorMode(key, "plan")
+    const prompt: any[] = [say("Hello")]
+    const step = async () => {
+      const parts = await collect(model, structuredClone(prompt) as Prompt, key, planTools, { cursor: { [CURSOR_HOST_AGENT_OPTION]: "plan" } })
+      const text = textOf(parts)
+      const call = parts.find((part) => part.type === "tool-call") as { toolCallId: string; toolName: string; input: string } | undefined
+      prompt.push({ role: "assistant", content: [...(text ? [{ type: "text", text }] : []),
+        ...(call ? [{ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) }] : [])] })
+      return { text, call }
+    }
+    const answer = (call: { toolCallId: string; toolName: string }, value: string, cancelled = false) => prompt.push({ role: "tool", content: [{
+      type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value },
+      providerOptions: { cursor: { opencodeToolResult: { callID: call.toolCallId, status: cancelled ? "error" : "completed",
+        ...(cancelled ? { failure: { type: "tool.interrupted", text: value } } : {}) } } } }] })
+    try {
+      await step()
+      prompt.push(say("Plan it"))
+      let { call } = await step()
+      expect(call!.toolName).toBe("write")
+      if (cut === "review") {
+        answer(call!, "Created file successfully")
+        call = (await step()).call
+        expect(call!.toolName).toBe("question")
+      }
+      answer(call!, CUTS[cut].error, true)
+      prompt.push(say(RELOADED))
+      sessionManager.dispose()
+      await settleRunSavesForTests()
+      if (restart) restartProcess()
+      model = make()
+      if (restart) setActiveCursorMode(key, "plan")
+      const before = runs.length
+      expect((await step()).text).toBe(CUTS[cut].notice)
+      expect(runs).toHaveLength(before)
+      prompt.push(say("Go on"))
+      const again = await step()
+      expect(runs).toHaveLength(before + 1)
+      const history = seedText(runs.at(-1)!.received[0]!.run_request.action.user_message_action)
+      for (const text of ["1. Rename the helper.", "tidy-up.md", CUTS[cut].error, `<assistant>\n${CUTS[cut].notice}\n</assistant>`]) expect(history).toContain(text)
+      expect(again.call!.toolName).toBe("write")
+      answer(again.call!, "Created file successfully")
+      const review = await step()
+      expect(review.call!.toolName).toBe("question")
+      const question = JSON.parse(review.call!.input).questions[0].question
+      answer(review.call!, `User has answered your questions: "${question}"="Yes". You can now continue.`)
+      await step()
+      const reply = runs.at(-1)!.received.find((message) => message.interaction_response)!.interaction_response.create_plan_request_response.result
+      expect(reply.success).toBeDefined()
+      expect(getActiveCursorMode(key)).toBe("agent")
+      expect(runs).toHaveLength(before + 1)
+    } finally { await settleRunSavesForTests(); fs.rmSync(root, { recursive: true, force: true }) }
+  }
+
+  for (const cut of Object.keys(CUTS) as Array<keyof typeof CUTS>) for (const restart of [false, true]) {
+    it(`says what became of it, and is reviewed again when the model plans again (${cut}, restart: ${restart})`, () => cutOff(cut, restart), 20_000)
+  }
+})
+
 describe("host notes through a full provider Run", () => {
   const refusedRead = (toolCallId: string) => ({ type: "tool-result", toolCallId, toolName: "read",
     output: { type: "text", value: "The user declined this tool call" },

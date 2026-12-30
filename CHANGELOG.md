@@ -67,6 +67,7 @@
 
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - A scheduled turn no longer ends without a reply when a background report came in after one of its tool calls and an OpenCode plugin had wrapped it in `<system-update>`. A subagent's question could go unanswered that way
+- OpenCode 2.x: when a folder reload or a server restart cuts off a plan, the notice says whether the plan was saved, and how to go on
 - OpenCode 2.x: the note it adds when it goes on with a turn after a server restart no longer counts as your message. An open plan stays unapproved, and the model gets the results of the tools that had already run
 - OpenCode 2.7: it has no `webfetch` tool any more, so the model is told to read web pages with `fetch()` inside `execute`, when the agent may, and not with Cursor's own WebFetch, which the provider refuses
 - OpenCode 2.7: after a compaction whose summary or waiting message quotes a closing tag such as `</summary>`, the model no longer gets the summary or that message twice, and it continues the task as before. OpenCode 2.7 escapes such tags

@@ -560,9 +560,23 @@ describe("the user turn of a fresh Run", () => {
         afterWrite: "review", reviewToolName: "question" }).ok).toBe(true)
       expect(await step(sessionKey, [...asked, WRAPPED] as Prompt)).toBeUndefined()
       expect(await step(sessionKey, [...asked, user(RELOADED)] as Prompt)).toBeUndefined()
-      expect(streamed.map((part) => part.delta ?? "").join("")).toContain("No implementation was approved")
+      expect(streamed.map((part) => part.delta ?? "").join("")).toStartWith("The plan is saved but not approved.")
       const run = await step(sessionKey, [...asked, user(RELOADED), user("Build it")] as Prompt)
       expect(userText(run)).toStartWith("Build it")
+    })
+
+    it("says of a plan only what is certain", async () => {
+      const plan = (exec: number) => ({ interactionId: 42, hostCallId: id(exec), planPath: "/workspace/plan.md", planUri: "file:///workspace/plan.md",
+        markdown: "# Plan\n", phase: "review" as const, bridgeKind: "approve", afterWrite: "review" as const, reviewToolName: "question" as const })
+      const answered = { ...cancelled, output: { type: "text", value: "Yes" }, providerOptions: {} }
+      const another = { ...cancelled, toolName: "read" }
+      for (const [result, plans] of [[answered, [2]], [another, [2]], [cancelled, [2, 3]]] as const) {
+        const sessionKey = newSession({ checkpointed: true })
+        for (const exec of plans) expect(recordPlanOperation(sessionKey, plan(exec)).ok).toBe(true)
+        const prompt = [...asked.slice(0, -1), { role: "tool", content: [result] }, user(RELOADED)]
+        expect(await step(sessionKey, prompt as Prompt)).toBeUndefined()
+        expect(streamed.map((part) => part.delta ?? "").join("")).toStartWith("Plan saving or review was interrupted.")
+      }
     })
 
     it("tells a Run that goes on with another model's tool step why it goes on", async () => {

@@ -2910,7 +2910,7 @@ async function doStreamImpl(
   const lostRunHolds = trailingToolResults.some((result) => !!sessionManager.lostRun(result.sessionId))
   if (!session && !lostRunHolds
     && interruptedPlanContinuation(prompt, opencodeSessionKey(callOptions), mayStartPlanTurn)) {
-    return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+    return { stream: finishedHostStepStream(planInterruptedNotice(prompt, opencodeSessionKey(callOptions))) }
   }
   const lastResult = trailingToolResults.at(-1)
   admission.sideRun ||= session ? !!session.sideRun
@@ -2980,7 +2980,7 @@ async function doStreamImpl(
   if (!session) {
     const sessionKey = opencodeSessionKey(callOptions)
     if (trailingToolResults.length === 0 && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
-      return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+      return { stream: finishedHostStepStream(planInterruptedNotice(prompt, opencodeSessionKey(callOptions))) }
     }
     if (!session && trailingToolResults.length > 0) {
       // True continuation (prompt ends with tool results) but the held-open Run
@@ -3023,7 +3023,7 @@ async function doStreamImpl(
       // Cursor may already hold an ambiguously delivered review answer, so that error wins.
       if (!ambiguous && interruptedPlanContinuation(prompt, sessionKey, mayStartPlanTurn)) {
         keepLostRunNotes()
-        return { stream: finishedHostStepStream(PLAN_INTERRUPTED_NOTICE) }
+        return { stream: finishedHostStepStream(planInterruptedNotice(prompt, opencodeSessionKey(callOptions))) }
       }
       // An echo of an earlier pass came before results the Run went on from, so only the interrupted pass's are looked for.
       const why = ambiguous
@@ -7834,7 +7834,19 @@ async function endQuietShellWake(callOptions: LanguageModelV3CallOptions): Promi
   return true
 }
 
-const PLAN_INTERRUPTED_NOTICE = "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue."
+/** What became of the plan, as far as its last results tell. */
+function planInterruptedNotice(prompt: LanguageModelV3CallOptions["prompt"], sessionKey: string | undefined): string {
+  const [plan, ...others] = incompletePlanOperations(sessionKey)
+  const results = plan && others.length === 0 ? extractTrailingToolResults(prompt) : []
+  if (plan?.phase === "review" && results.some((result) => result.toolName === plan.reviewToolName && isInterruptedToolResult(result))) {
+    return 'The plan is saved but not approved. Send a message such as "continue" to have it shown for review again.'
+  }
+  // OpenCode asks before it writes, so nothing was written yet.
+  if (plan?.phase === "write" && results.some((result) => result.toolCallId === plan.hostCallId && result.error?.startsWith("Permission request cancelled"))) {
+    return 'The plan was not saved, and nothing was approved. Send a message such as "continue" to go on.'
+  }
+  return "Plan saving or review was interrupted. No implementation was approved. Send a new message to continue."
+}
 
 function interruptedPlanContinuation(prompt: LanguageModelV3CallOptions["prompt"], sessionKey: string | undefined, mayStartUserTurn: boolean): boolean {
   // Title/summary helpers may carry their parent's history while its plan
