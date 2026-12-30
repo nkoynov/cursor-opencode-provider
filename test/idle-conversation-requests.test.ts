@@ -2,7 +2,7 @@
  * What Cursor is sent, and which of its blobs it gets back, must not depend on whether a conversation left memory while
  * it was idle. Each case runs twice against a Cursor that asks for every blob its checkpoint names.
  */
-import { afterAll, afterEach, beforeAll, expect, it, setSystemTime } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, it, setSystemTime, spyOn } from "bun:test"
 import { createHash } from "node:crypto"
 import http2 from "node:http2"
 import fs from "node:fs"
@@ -233,9 +233,6 @@ const CASES: Record<string, Case> = {
   "side questions between messages": { play: async (pause) => {
     await call(A, first); pause(); await call(A, second, aside); pause(); await call(A, second, aside); pause(); await call(A, second)
   } },
-  "messages and side questions at once": { play: async (pause) => {
-    await call(A, first); pause(); await Promise.all([call(A, second), call(A, second, aside)])
-  } },
   "a Stop, then the next message": { script: ["answer", "tool"], kept: 1, play: async (pause) => {
     await call(A, first); pause()
     const step = await call(A, second); await notifyHostInterrupt(A, "user", Date.now()); await settleRunSavesForTests(); pause()
@@ -244,10 +241,21 @@ const CASES: Record<string, Case> = {
   "a tool that runs for hours": { script: ["answer", "tool"], kept: 1, play: async (pause) => {
     await call(A, first); pause(); const step = await call(A, second); pause(); await call(A, [...second, step!, result(step!)])
   } },
-  "a helper's tool that outlasts the turn": { script: ["tool", "tool"], kept: 1, play: async (pause) => {
+  "a helper's tool that outlasts the turn": { script: ["tool", "tool"], kept: 2, play: async (pause) => {
     const step = await call(A, first)
     await call(A, [user("Check the docs")], { tools: ["bash"] })
     await call(A, [...first, step!, result(step!)]); pause()
+    await call(A, [...first, step!, result(step!), assistant("T1"), user("Two")])
+  } },
+  "a helper that waits for the network past the turn's end": { script: ["tool", "drop", "tool"], kept: 1, play: async (pause) => {
+    const step = await call(A, first)
+    let ended!: () => void
+    const turn = new Promise<void>((resolve) => { ended = resolve })
+    setOfflineClockForTests({ now: () => 0, sleep: async () => { await turn; pause() } })
+    const helper = call(A, [user("Check the docs")], { tools: ["bash"] })
+    while (runs < 2) await new Promise((resolve) => setTimeout(resolve, 1))
+    await call(A, [...first, step!, result(step!)]); ended()
+    await helper
     await call(A, [...first, step!, result(step!), assistant("T1"), user("Two")])
   } },
   "a side question that waits for the network": { script: ["answer", "drop"], kept: 1, play: async (pause) => {
@@ -262,6 +270,35 @@ const CASES: Record<string, Case> = {
     await call(A, first); await restart(); await call(A, second, aside); pause(); await call(A, second)
   } },
 }
+
+it("a message and side questions at once after a release all get every blob", async () => {
+  script = []
+  sent = []
+  runs = 0
+  await call(A, first)
+  await call(A, second)
+  releaseIdleConversations(() => 0, Date.now() + IDLE_CONVERSATION_MS + 60_000)
+  expect(conversationBlobTotals().conversations).toBe(0)
+  await Promise.all([call(A, third), call(A, third, aside), call(A, third, aside)])
+  const after = (sent as Array<{ request: Fields; blobs: number[] }>).slice(2)
+  expect(after).toHaveLength(3)
+  expect(after.flatMap(({ blobs }) => blobs)).not.toContain(0)
+  const message = after.filter(({ request }) => request.conversation_id === (sent[0] as { request: Fields }).request.conversation_id)
+  expect(message.some(({ blobs }) => blobs.length === 2)).toBe(true)
+})
+
+it("the sweep also starts for a conversation that was only read from disk", async () => {
+  script = []
+  await call(A, first)
+  await restart()
+  const timers = spyOn(globalThis, "setInterval")
+  try {
+    await call(A, second, aside)
+    expect(timers.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(1)
+  } finally {
+    timers.mockRestore()
+  }
+})
 
 const DAMAGE: Record<string, (file: string) => void> = {
   missing: (file) => fs.rmSync(file),
@@ -303,7 +340,8 @@ for (const [name, test] of Object.entries(CASES)) {
     expect(plain.blobs.flat().length).toBeGreaterThan(0)
     expect(released.blobs.flat()).not.toContain(0)
     expect(released.left.length).toBeGreaterThan(0)
-    if (!test.kept) expect(released.left.every((count) => count === 0)).toBe(true)
+    if (test.kept) expect(released.left.at(-1)).toBe(test.kept)
+    else expect(released.left.every((count) => count === 0)).toBe(true)
     expect(released.all).toBe(plain.all)
   }, 20_000)
 }

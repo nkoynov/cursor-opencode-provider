@@ -350,6 +350,7 @@ import {
   clearPersistedConversationState,
   hydrateConversationState,
   releaseIdleConversations,
+  restoreReleasedConversation,
   onCopyStateReplaced,
   hydrateTurnProvenance,
   persistConversationState,
@@ -1217,13 +1218,7 @@ function storeMirroredTodos(
 
 /** Every snapshot keeps a rebuild from host history this process still owes the session. */
 function persistSessionState(cacheDir: string, input: Parameters<typeof persistConversationState>[1]): Promise<void> {
-  if (!idleConversationSweep) {
-    idleConversationSweep = setInterval(() => {
-      releaseIdleConversations(lastConversationUse)
-      logMemory()
-    }, IDLE_CONVERSATION_SWEEP_MS)
-    idleConversationSweep.unref?.()
-  }
+  startIdleConversationSweep()
   return persistConversationState(cacheDir, {
     ...input,
     postCompactionRebase: input.postCompactionRebase || postCompactionRebaseBySession.has(input.sessionKey),
@@ -1235,6 +1230,15 @@ const IDLE_CONVERSATION_SWEEP_MS = 60_000
 const lastConversationUse = (sessionKey: string, conversationId: string): number =>
   compactingSessions.has(sessionKey) ? Infinity : sessionManager.lastConversationUse(sessionKey, conversationId)
 let idleConversationSweep: ReturnType<typeof setInterval> | undefined
+
+function startIdleConversationSweep(): void {
+  if (idleConversationSweep) return
+  idleConversationSweep = setInterval(() => {
+    releaseIdleConversations(lastConversationUse)
+    logMemory()
+  }, IDLE_CONVERSATION_SWEEP_MS)
+  idleConversationSweep.unref?.()
+}
 
 function rememberPostCompactionRebase(sessionKey: string, origin: "unfinished-held-turn" | "restored"): void {
   postCompactionRebaseBySession.delete(sessionKey)
@@ -4097,9 +4101,11 @@ async function saveSettledToolReplay(
 /** Restore receipts before matching a promoted copy, which may need no Run at all. */
 async function restoreSessionState(sessionKey: string | undefined, cacheDir: string): Promise<void> {
   if (sessionKey) {
+    startIdleConversationSweep()
     // A Run this copy still holds for the session owns its live conversation state.
     const ownsRun = !!sessionManager.findOpenByOpenCodeSessionId(sessionKey)
       || sessionManager.openSessionsStoppedWith(sessionKey).length > 0
+    if (ownsRun) await restoreReleasedConversation(cacheDir, sessionKey)
     const restored = ownsRun ? undefined : await hydrateConversationState(cacheDir, sessionKey).catch((error) => {
       trace(`conversation persistence: restore failed sessionKey=${sessionKey}: ${String(error)}`)
       return undefined
@@ -13006,6 +13012,8 @@ export function resetTurnStateForTests(): void {
   resetModelFallbackStopsForTests()
   resetLostRequestsForTests()
   resetStoppedMessagesForTests()
+  clearInterval(idleConversationSweep)
+  idleConversationSweep = undefined
   resetFrozenRequestContextsForTests()
   resetSessionEditsGuidanceForTests()
   resetShellCompletionsForTests()

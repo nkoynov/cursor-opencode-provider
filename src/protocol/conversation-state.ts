@@ -344,6 +344,13 @@ async function restoreReleased(cacheDir: string, key: string): Promise<void> {
   existingRecord(key)?.held.delete(copyId)
 }
 
+/** For a session whose own state isn't restored because a helper's Run is open: only what was released comes back. */
+export async function restoreReleasedConversation(cacheDir: string, sessionKey: string): Promise<void> {
+  const key = snapshotKey(cacheDir, sessionKey)
+  const entry = idleConversations.get(key)
+  if (entry && !entry.checkpoint) await restoreReleased(cacheDir, key)
+}
+
 /** Restore one OpenCode session before its conversation binding is resolved. */
 export async function hydrateConversationState(
   cacheDir: string,
