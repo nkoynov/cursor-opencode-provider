@@ -419,6 +419,9 @@ describe("a request the user stopped", () => {
     if (does === "silent") {
       await stop(open, "silent")
       expect(seedText(requests.at(-1)!.action.user_message_action).split("The location reloaded")).toHaveLength(2)
+      await turn([...open, NOTE])
+      expect(live().rest).toContain("BUILD-OK")
+      expect(live().rest).not.toContain("The location reloaded")
     } else {
       runs[2] = "fail"
       await turn([...open, user("What is two plus two?")]).catch(() => undefined)

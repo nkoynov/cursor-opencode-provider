@@ -4508,7 +4508,8 @@ async function startSession(
   const backgroundNotes = computesLiveTurn && sessionKey ? filterLiveTurnBackgroundNotes(sessionKey, prompt) : undefined
   const isSettledNote = (text: string) => !!backgroundNotes?.settled.has(text.trim())
   const liveTurn = computesLiveTurn
-    ? liveUserTurn(prompt, { omit: (text) => isSettledNote(text) || omitSummary(text), skip: stoppedMessages })
+    ? liveUserTurn(prompt, { skip: stoppedMessages,
+        omit: (text) => isSettledNote(text) || omitSummary(text) || (isTurnStopped(sessionKey) && isReloadNote(text)) })
     : undefined
   // Only the summary copy and host notes: the turn goes on, the notes ride along.
   const turnMessages = liveTurn ? prompt.slice(liveTurn.start).filter((message) =>
@@ -12412,11 +12413,17 @@ export function liveUserTurn(
 ): { start: number; text: string } | undefined {
   if (prompt.at(-1)?.role !== "user") return undefined
   const start = userTurnStart(prompt)
-  const texts = prompt.slice(start).flatMap((message) => {
+  const live = prompt.slice(start)
+  const onlyNotes = live.every((message) => hostTailNote(message))
+  const texts = live.flatMap((message) => {
     if (opts?.skip?.has(message)) return []
     // Tool-result media reaches Cursor as history images; its caption is not part of the request.
     const note = hostTailNote(message)
-    if (note && note.notes === undefined) return []
+    if (note && note.notes === undefined) {
+      // With no message of the user's, as in a step taken over from another model, the reload note says why the turn goes on.
+      return onlyNotes && typeof message.content !== "string" ? message.content.flatMap((part) =>
+        part.type === "text" && isReloadNote(part.text) && !opts?.omit?.(part.text) ? [part.text] : []) : []
+    }
     const parts = opts?.omit && message.role === "user" && Array.isArray(message.content)
       ? message.content.filter((part) => part.type !== "text" || !opts.omit!(part.text))
       : undefined
@@ -12429,10 +12436,7 @@ export function liveUserTurn(
     const text = extractUserText(kept as unknown as Record<string, unknown>)
     return text && text !== "." && !opts?.omit?.(text) ? [text] : []
   })
-  // With nothing else to send, as in a step taken over from another model, the reload note says why the turn goes on.
-  const own = texts.length > 0 ? texts : prompt.slice(-1).flatMap(({ content }) => Array.isArray(content)
-    ? content.flatMap((part) => part.type === "text" && isReloadNote(part.text) ? [part.text] : []) : [])
-  return { start, text: own.join("\n\n") }
+  return { start, text: texts.join("\n\n") }
 }
 
 /** Fork: the user's own text since the model's last output; a host note alone does not settle a CreatePlan, an attachment does. */

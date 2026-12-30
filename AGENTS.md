@@ -596,7 +596,8 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   instructions as `user_context`, keep acknowledgements and ordered fallback,
   and reserve hook context for notices about a result. Never use `system_context`.
   Fork: OpenCode 2.7's note after a folder reload (`isReloadNote`) is true only where it
-  stands: a history Cursor gets tells it, and it is never injected, kept or carried on.
+  stands. A history Cursor gets tells it there. A live turn tells it only when it holds nothing but
+  host notes, as in a step taken over from another model. It is never injected, kept or carried on.
   Attribute images only to proven pending owners under one 20 MiB continuation
   budget; remember hashes after delivery and preserve cancellation.
 - A host turn that holds only shell notices already reported ends without a Run

@@ -574,6 +574,20 @@ describe("the user turn of a fresh Run", () => {
       expect(userText(await step(newSession(), [...theirs, user(REMINDER)] as Prompt))).not.toContain(RELOADED)
     })
 
+    it("still tells it when other notes stand behind it in such a step", async () => {
+      const theirs = JSON.parse(JSON.stringify(asked).replaceAll(id(2), "call_theirs"))
+      for (const note of [user(RELOADED), WRAPPED, withReminder]) {
+        for (const [behind, told] of [[[user(SYSTEM_UPDATE)], [SYSTEM_UPDATE]], [[user(REMINDER)], []], [[user(SYSTEM_UPDATE), user(REMINDER)], [SYSTEM_UPDATE]]] as const) {
+          const { transcript, live } = splitTranscript(await step(newSession(), [...theirs, note, ...behind] as Prompt))
+          for (const text of [RELOADED, ...told]) expect(occurrences(live, text)).toBe(1)
+          expect(transcript).not.toContain(RELOADED)
+        }
+        const { live } = splitTranscript(await step(newSession(), [...theirs, note, user(SYSTEM_UPDATE), user("Use teal")] as Prompt))
+        expect(live).toStartWith(`${SYSTEM_UPDATE}\n\nUse teal`)
+        expect(live).not.toContain(RELOADED)
+      }
+    })
+
     it("goes on with a quiet scheduled turn", async () => {
       process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX = "[Host: scheduled task"
       try {
