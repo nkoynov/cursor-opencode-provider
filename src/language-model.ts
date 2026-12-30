@@ -347,6 +347,7 @@ import {
   SYSTEM_UPDATE_OPEN,
   wrappedHostNote,
 } from "./protocol/host-tail-note.js"
+import { logMemory } from "./memory-log.js"
 import {
   clearPersistedConversationState,
   hydrateConversationState,
@@ -1235,7 +1236,10 @@ let idleConversationSweep: ReturnType<typeof setInterval> | undefined
 
 function startIdleConversationSweep(): void {
   if (idleConversationSweep) return
-  idleConversationSweep = setInterval(() => releaseIdleConversations(lastConversationUse), IDLE_CONVERSATION_SWEEP_MS)
+  idleConversationSweep = setInterval(() => {
+    releaseIdleConversations(lastConversationUse)
+    logMemory()
+  }, IDLE_CONVERSATION_SWEEP_MS)
   idleConversationSweep.unref?.()
 }
 
