@@ -31,7 +31,7 @@ export function mayFinishWithoutText(headers: LanguageModelV3CallOptions["header
  * OpenCode 2 asks again after an empty "stop", from 2.7 also after "tool-calls" without calls, then fails the turn.
  * "error" without an error part just ends it.
  */
-export const finishWithoutText = (raw: "quiet" | "answered") => ({ unified: "error" as const, raw })
+export const finishWithoutText = (raw: "quiet" | "answered" | "stopped") => ({ unified: "error" as const, raw })
 
 /** How the host's scheduled prompts start. Undefined: every turn of this session needs a reply, as a subagent's does. */
 export function quietTurnPromptPrefix(headers: LanguageModelV3CallOptions["headers"]): string | undefined {

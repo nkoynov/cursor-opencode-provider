@@ -140,8 +140,8 @@ import {
   progressOnlyContinuationPrompt,
   shouldContinueProgressOnlyTurn,
 } from "./protocol/progress-continuation.js"
-import { mayEndSilently, noteUserIntervention, resetUserInterventionsForTests } from "./answered-step.js"
-import { ALREADY_ANSWERED, endedAsAnswered, finishWithoutText, lastAnswerIndex, mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
+import { mayEndSilently, noteUserIntervention, resetUserInterventionsForTests, steppedInSince } from "./answered-step.js"
+import { ALREADY_ANSWERED, endedAsAnswered, finishWithoutText, lastAnswerIndex, mayEndQuietly, mayFinishWithoutText, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "./protocol/quiet-turn.js"
 import {
   advertisedToolNamesFromDescriptors,
   displayNativeDiscoveryError,
@@ -684,7 +684,7 @@ type PromptIdentity = { hostAgent?: string; systemPromptHash?: string }
 const promptIdentityBySession = new Map<string, PromptIdentity>()
 // Tool calls handed to the host in the pass that stopped on a model switch: their
 // results must not reopen the stopped turn.
-const toolCallsOfStoppedTurns = new Set<string>()
+const toolCallsOfStoppedTurns = new Map<string, { askedAt: number; ended?: boolean }>()
 const MAX_STOPPED_TURN_TOOL_CALLS = 256
 export const MAX_TURN_STATE_SESSIONS = 256
 const DEFAULT_RETRY_POLICY = {
@@ -2862,9 +2862,19 @@ async function doStreamImpl(
       steeredPrompt = true
     }
   }
-  if (trailingToolResults.length > 0 && trailingToolResults.every((r) => toolCallsOfStoppedTurns.has(r.toolCallId))) {
+  const savedCalls = peekModelFallbackStop(sessionKeyForCall ?? "")?.toolCallIds
+  const stoppedTurns = trailingToolResults.map(({ toolCallId }) => toolCallsOfStoppedTurns.get(toolCallId)
+    ?? (savedCalls?.includes(toolCallId) ? { askedAt: 0, ended: true } : undefined))
+  if (stoppedTurns.length > 0 && stoppedTurns.every((turn) => turn !== undefined)) {
     trace(`model switch: ${trailingToolResults.length} result(s) of the stopped turn — not continuing it`)
-    return { stream: finishedHostStepStream() }
+    const silent = mayFinishWithoutText(callOptions.headers) && stoppedTurns.every((turn) => !steppedInSince(sessionKeyForCall!, turn.askedAt))
+    // A report that came later gets its own turn.
+    if (stoppedTurns.some((turn) => turn.ended) && liveTail(prompt).notes.length > 0) trailingToolResults = []
+    // OpenCode drops the empty step, so the stop text stays the last answer, and a note stays live.
+    else if (silent) {
+      for (const turn of stoppedTurns) turn.ended = true
+      return { stream: hostStepStream(undefined, finishWithoutText("stopped")) }
+    } else return { stream: finishedHostStepStream() }
   }
   session = steeredSession ?? findContinuationSession(trailingToolResults)
   if (!session && trailingToolResults.length > 0) {
@@ -9145,9 +9155,9 @@ export async function pump(
     }
     sessionManager.close(session, "model-switch-stopped")
     for (const id of passToolCallIds) {
-      toolCallsOfStoppedTurns.add(id)
+      toolCallsOfStoppedTurns.set(id, { askedAt: session.requestedAt ?? 0 })
       if (toolCallsOfStoppedTurns.size > MAX_STOPPED_TURN_TOOL_CALLS) {
-        toolCallsOfStoppedTurns.delete(toolCallsOfStoppedTurns.values().next().value as string)
+        toolCallsOfStoppedTurns.delete(toolCallsOfStoppedTurns.keys().next().value as string)
       }
     }
     const previousId = session.conversationId
@@ -9169,6 +9179,7 @@ export async function pump(
       checkpointHoldsTurn: detected.holdsTurn,
       unrecordedTools: detected.holdsTurn ? detected.toolsSwitched : [...detected.toolsKept, ...detected.toolsSwitched],
       message,
+      toolCallIds: passToolCallIds,
     }
     rememberModelFallbackStop(sessionKey, stop)
     trace(

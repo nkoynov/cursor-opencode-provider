@@ -27,10 +27,13 @@ export function noteUserIntervention(sessionKey: string, at: number): void {
 export function mayEndSilently(
   sessionKey: string, headers: LanguageModelV3CallOptions["headers"], answeredIn: ReadonlyArray<number | undefined>,
 ): boolean {
-  const { floor, at } = interventions()
-  const since = at.get(sessionKey) ?? floor
   return mayFinishWithoutText(headers) && !peekModelFallbackStop(sessionKey)
-    && answeredIn.every((asked) => asked !== undefined && asked > since)
+    && answeredIn.every((asked) => asked !== undefined && !steppedInSince(sessionKey, asked))
+}
+
+export function steppedInSince(sessionKey: string, askedAt: number): boolean {
+  const { floor, at } = interventions()
+  return askedAt <= (at.get(sessionKey) ?? floor)
 }
 
 export function resetUserInterventionsForTests(): void {
