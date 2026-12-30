@@ -3319,7 +3319,17 @@ async function doStreamImpl(
 
 type ShownAnswer = { text: string; shown?: boolean }
 
-export async function pumpWithRecovery(input: {
+/** A resumed attempt reads the conversation's blobs, also after a wait of hours for the network. */
+export async function pumpWithRecovery(input: Parameters<typeof pumpAttempts>[0]): Promise<CursorSession> {
+  const release = sessionManager.holdConversation(input.initialSession.conversationId)
+  try {
+    return await pumpAttempts(input)
+  } finally {
+    release()
+  }
+}
+
+async function pumpAttempts(input: {
   initialSession: CursorSession
   /** Omitted for the compaction history import, whose reply is discarded. */
   controller?: ReadableStreamDefaultController<V3Part>

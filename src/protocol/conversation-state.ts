@@ -441,7 +441,13 @@ export async function hydrateConversationState(
   restoreCheckpointOccupancyGuard(persisted.conversationId, persisted.occupancyGuard)
   if (persisted.checkpoint) setCheckpoint(persisted.conversationId, persisted.checkpoint)
   restoreConversationBlobs(persisted.conversationId, persisted.blobs)
-  idleConversations.delete(key)
+  const checkpoint = getCheckpoint(persisted.conversationId)
+  if (checkpoint) {
+    idleConversations.set(key, {
+      sessionKey, conversationId: persisted.conversationId, checkpoint, usedAt: Date.now(), blobCount: persisted.blobs.length,
+      blobBytes: persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0),
+    })
+  } else idleConversations.delete(key)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
   if (persisted.provisionalBaseline) markProvisionalContextEpoch(persisted.conversationId)

@@ -682,6 +682,7 @@ export class SessionManager {
 
   /** By conversation id, also of Runs without an OpenCode session. */
   private readonly conversationClosedAt = new Map<string, number>()
+  private readonly heldConversations = new Map<string, number>()
 
   constructor(options: SessionManagerOptions = {}) {
     this.now = options.now ?? Date.now
@@ -707,9 +708,28 @@ export class SessionManager {
 
   /** When a Run on this conversation last ended: Infinity while one is open. */
   lastConversationUse(openCodeSessionId: string, conversationId: string): number {
-    if (openRunsBySession.has(openCodeSessionId)) return Infinity
-    for (const session of this.sessions) if (session.conversationId === conversationId) return Infinity
+    if (openRunsBySession.has(openCodeSessionId) || this.heldConversations.has(conversationId)) return Infinity
+    for (const session of this.sessions) {
+      if (session.conversationId === conversationId || stoppedWith(session) === openCodeSessionId) return Infinity
+    }
     return this.conversationClosedAt.get(conversationId) ?? 0
+  }
+
+  /** Keep a conversation in use although no Run on it may be open, as between a call's attempts. Returns the end of it. */
+  holdConversation(conversationId: string): () => void {
+    this.heldConversations.set(conversationId, (this.heldConversations.get(conversationId) ?? 0) + 1)
+    return () => {
+      const left = this.heldConversations.get(conversationId)! - 1
+      if (left > 0) this.heldConversations.set(conversationId, left)
+      else this.heldConversations.delete(conversationId)
+      this.noteConversationUse(conversationId)
+    }
+  }
+
+  private noteConversationUse(conversationId: string): void {
+    this.conversationClosedAt.delete(conversationId)
+    this.conversationClosedAt.set(conversationId, Date.now())
+    if (this.conversationClosedAt.size > 1_024) this.conversationClosedAt.delete(this.conversationClosedAt.keys().next().value!)
   }
 
   registerSession(session: CursorSession): void {
@@ -1317,11 +1337,7 @@ export class SessionManager {
     session.mirroredTodos = undefined
     session.blobs?.clear()
     this.sessions.delete(session)
-    this.conversationClosedAt.delete(session.conversationId)
-    this.conversationClosedAt.set(session.conversationId, Date.now())
-    if (this.conversationClosedAt.size > 1_024) {
-      this.conversationClosedAt.delete(this.conversationClosedAt.keys().next().value!)
-    }
+    this.noteConversationUse(session.conversationId)
     if (session.openCodeSessionId) {
       const runs = openRunsBySession.get(session.openCodeSessionId)
       runs?.delete(session.sessionId)

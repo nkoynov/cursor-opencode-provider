@@ -4,6 +4,7 @@
 
 ### Added
 
+- With `CURSOR_PROVIDER_DEBUG` on, the log has a `memory:` line a minute: the process's memory, and the number and size of the conversations held.
 - On OpenCode 2.x, each Run accepts up to 16 concurrent subagent waits. The plugin removes cached transcripts when the parent or child session is deleted. Project cache maintenance also expires transcripts after seven days without an update ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
@@ -65,6 +66,7 @@
 
 ### Fixed
 
+- A conversation whose last turn is saved leaves memory after 15 minutes without a Run and is read back before its next one. Until now every conversation, images included, stayed in memory until the process ended, several GB in a day on a busy OpenCode 2 server. Without its snapshot it goes on from host history, as after a restart.
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).
