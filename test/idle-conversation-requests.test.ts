@@ -51,6 +51,7 @@ let script: Array<"answer" | "tool" | "drop"> = []
 let sent: unknown[] = []
 let runs = 0
 let failing = 0
+let onSummary: (() => void) | undefined
 
 const frame = (payload: Uint8Array, flags = 0) => {
   const header = Buffer.alloc(5)
@@ -97,6 +98,7 @@ function serve(stream: http2.ServerHttp2Stream): void {
     for (const blob_id of turns) blobs.push((await ask({ get_blob_args: { blob_id } })).get_blob_result?.blob_data?.length ?? 0)
     sent.push({ request, blobs })
     if (request.action.summarize_action) {
+      onSummary?.()
       send({ interaction_update: { summary: { summary: SUMMARY } } })
       turns = []
       await save(`summary ${run}`)
@@ -287,17 +289,31 @@ it("a message and side questions at once after a release all get every blob", as
   expect(message.some(({ blobs }) => blobs.length === 2)).toBe(true)
 })
 
-it("the sweep also starts for a conversation that was only read from disk", async () => {
+it("the minute's sweep releases a conversation only read from disk, but none during its compaction", async () => {
   script = []
   await call(A, first)
   await restart()
   const timers = spyOn(globalThis, "setInterval")
+  let sweeps: Array<() => void>
   try {
     await call(A, second, aside)
-    expect(timers.mock.calls.filter(([, delay]) => delay === 60_000)).toHaveLength(1)
+    sweeps = timers.mock.calls.filter(([, delay]) => delay === 60_000).map(([sweep]) => sweep as () => void)
   } finally {
     timers.mockRestore()
   }
+  expect(sweeps).toHaveLength(1)
+  const sweepAfter = (minutes: number) => {
+    setSystemTime(new Date(Date.now() + minutes * 60_000))
+    sweeps[0]!()
+    return conversationBlobTotals().conversations
+  }
+  expect(sweepAfter(10)).toBe(1)
+  expect(sweepAfter(10)).toBe(0)
+  let during = -1
+  onSummary = () => { during = sweepAfter(20) }
+  await call(A, second, { cursor: summarize })
+  onSummary = undefined
+  expect(during).toBe(1)
 })
 
 it("a side question late in the snapshot's day keeps the conversation for the next one", async () => {
