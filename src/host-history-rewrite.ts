@@ -28,6 +28,11 @@ export function isLastConversationStateWrite(cacheDir: string, sessionKey: strin
   return state.writes.get(keyFor(cacheDir, sessionKey)) === write
 }
 
+/** Sessions whose snapshot is being written or waits for it, in every module copy. */
+export function pendingConversationStateWrites(): number {
+  return state.writes.size
+}
+
 /** Wait until every snapshot write queued for the session, by any module copy, has finished or failed. */
 export function settleConversationStateWrites(cacheDir: string, sessionKey: string): Promise<void> {
   return (state.writes.get(keyFor(cacheDir, sessionKey)) ?? Promise.resolve()).then(() => {}, () => {})

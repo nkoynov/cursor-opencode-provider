@@ -345,6 +345,7 @@ import {
   SYSTEM_UPDATE_OPEN,
   wrappedHostNote,
 } from "./protocol/host-tail-note.js"
+import { logMemory } from "./memory-log.js"
 import {
   clearPersistedConversationState,
   hydrateConversationState,
@@ -1217,7 +1218,10 @@ function storeMirroredTodos(
 /** Every snapshot keeps a rebuild from host history this process still owes the session. */
 function persistSessionState(cacheDir: string, input: Parameters<typeof persistConversationState>[1]): Promise<void> {
   if (!idleConversationSweep) {
-    idleConversationSweep = setInterval(() => releaseIdleConversations(lastConversationUse), IDLE_CONVERSATION_SWEEP_MS)
+    idleConversationSweep = setInterval(() => {
+      releaseIdleConversations(lastConversationUse)
+      logMemory()
+    }, IDLE_CONVERSATION_SWEEP_MS)
     idleConversationSweep.unref?.()
   }
   return persistConversationState(cacheDir, {

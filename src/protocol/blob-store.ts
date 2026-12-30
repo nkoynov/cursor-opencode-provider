@@ -54,6 +54,17 @@ export function getConversationBlob(
   return byConversation.get(conversationId)?.get(hex(blobId))
 }
 
+/** What this module copy holds for all conversations. */
+export function conversationBlobTotals(): { conversations: number; blobs: number; bytes: number } {
+  const totals = { conversations: byConversation.size, blobs: 0, bytes: 0 }
+  for (const blobs of byConversation.values()) {
+    const { count, bytes } = retainedBlobStats(blobs)
+    totals.blobs += count
+    totals.bytes += bytes
+  }
+  return totals
+}
+
 export function conversationBlobCount(conversationId: string): number {
   return byConversation.get(conversationId)?.size ?? 0
 }
