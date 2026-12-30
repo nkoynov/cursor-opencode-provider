@@ -28,11 +28,14 @@ export function noteUserIntervention(sessionKey: string, at: number): void {
 export function mayEndSilently(
   sessionKey: string, { headers, prompt }: Pick<LanguageModelV3CallOptions, "headers" | "prompt">, answeredIn: ReadonlyArray<number | undefined>,
 ): boolean {
-  const { floor, at } = interventions()
-  const since = at.get(sessionKey) ?? floor
   return mayFinishWithoutText(headers) && !peekModelFallbackStop(sessionKey)
     && !prompt.slice(prompt.map(({ role }) => role === "assistant" || role === "tool").lastIndexOf(true) + 1).some(holdsContinueNote)
-    && answeredIn.every((asked) => asked !== undefined && asked > since)
+    && answeredIn.every((asked) => asked !== undefined && !steppedInSince(sessionKey, asked))
+}
+
+export function steppedInSince(sessionKey: string, askedAt: number): boolean {
+  const { floor, at } = interventions()
+  return askedAt <= (at.get(sessionKey) ?? floor)
 }
 
 export function resetUserInterventionsForTests(): void {

@@ -65,6 +65,7 @@
 
 ### Fixed
 
+- OpenCode 2.x: a turn stopped by Cursor's safety filter while a tool was still running no longer goes on by itself once the tool is done. The message about the stop stays the last one until you reply or a background report comes in
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - A scheduled turn no longer ends without a reply when a background report came in after one of its tool calls and an OpenCode plugin had wrapped it in `<system-update>`. A subagent's question could go unanswered that way
 - OpenCode 2.x: when a folder reload or a server restart cuts off a plan, the notice says whether the plan was saved, and how to go on
