@@ -5,7 +5,7 @@ import { sessionManager, type CursorSession, type Frame } from "../src/session.j
 import { encodeMessage } from "../src/protocol/messages.js"
 import { toolsToDescriptors } from "../src/protocol/tools.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "../src/protocol/quiet-turn.js"
+import { ALREADY_ANSWERED, mayEndQuietly, QUIET_TURN_GUIDANCE, quietTurnPromptPrefix } from "../src/protocol/quiet-turn.js"
 import { forgetEarlySteers, recordEarlySteer } from "../src/host-steer.js"
 
 const PREFIX = "[Host: scheduled task"
@@ -60,6 +60,14 @@ describe("mayEndQuietly", () => {
       expect(allowed([user("hi"), answer, report(state)])).toBe(false)
       expect(allowed([scheduled, call, result, report(state)])).toBe(false)
     }
+  })
+
+  it("takes a step that ended as already answered for the end of its turn", () => {
+    const settled: LanguageModelV3Prompt[number] = { role: "assistant", content: [{ type: "reasoning", text: ALREADY_ANSWERED }] }
+    expect(allowed([scheduled, answer, user("also this"), settled, scheduled])).toBe(true)
+    expect(allowed([scheduled, answer, report("completed"), settled, scheduled])).toBe(true)
+    expect(allowed([scheduled, answer, report("completed"), thought, scheduled])).toBe(false)
+    expect(allowed([scheduled, answer, report("completed"), settled, user("what broke?")])).toBe(false)
   })
 
   it("never allows an attachment, a subagent, OpenCode 1.x, or a host that names no prefix", () => {

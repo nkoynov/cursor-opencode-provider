@@ -66,6 +66,7 @@
 ### Fixed
 
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
+- OpenCode 2.x no longer shows an answer twice when you send a message while the model works, or when the model has already read a background shell's end. OpenCode gave such a message or notice a step of its own, found no text in it, and asked the model for some. After a Stop, a Resume or a restart it still asks, and so it does for subagents
 - After a compaction on a Cursor model, the recent messages OpenCode kept beside the summary reach Cursor again. On OpenCode 2.x its lists of subagents and background work do too. Without them, agents could repeat finished work and launch subagents that were still running ([#356](https://github.com/oakimov/cursor-opencode-provider/pull/356)).
 - A connection lost while the model waits for a background shell no longer ends the turn when OpenCode's history holds every tool result: the turn is rebuilt from it ([#355](https://github.com/oakimov/cursor-opencode-provider/issues/355), [@nkoynov](https://github.com/nkoynov)).
 - OpenCode 1.x: a subagent running in the background no longer reaches Cursor with its launch text as the final answer, and one the model started that way is no longer reported as moved there by the user. OpenCode's instruction not to poll the task or duplicate its work still reaches the model ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
