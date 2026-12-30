@@ -460,16 +460,16 @@ describe("the user turn of a fresh Run", () => {
       const sessionKey = newSession({ checkpointed: true })
       const first = await step(sessionKey, [...history, check(1)] as Prompt)
       expect(JSON.stringify(first)).toContain("end with no text at all")
-      expect(finish()).toBe("tool-calls")
+      expect(finish()).toBe("error")
       const reasoning = streamed.filter((part) => part.type === "reasoning-delta").map((part) => part.delta).join("")
       expect(reasoning).not.toBe("")
-      expect(streamed.some((part) => part.type === "text-delta")).toBe(false)
+      expect(streamed.some((part) => part.type === "text-delta" || part.type === "error")).toBe(false)
 
       const quiet = { role: "assistant", content: [{ type: "reasoning", text: reasoning }] }
       const run = await step(sessionKey, [...history, check(1), quiet, check(2)] as Prompt)
       expect(userText(run)).toContain("Payload 2")
       expect(userText(run)).not.toContain("Payload 1")
-      expect(finish()).toBe("tool-calls")
+      expect(finish()).toBe("error")
     })
 
     it("needs a reply when the user wrote, or when the Run replaces a lost one", async () => {
