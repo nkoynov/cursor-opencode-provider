@@ -297,6 +297,40 @@ describe("the user turn of a fresh Run", () => {
     expect(await told()).not.toContain("To read a known URL")
   })
 
+  it("follows what execute offers this turn, not in the session's first", async () => {
+    const PLAIN = "Run JavaScript. Use `fetch` for HTTP requests."
+    const FULL = "Run JavaScript. Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`."
+    const DENIED = "Run JavaScript. HTTP `fetch` is denied by permission policy."
+    const session = (hostWithoutWebfetch: boolean) => {
+      const sessionKey = newSession({ checkpointed: true })
+      const prompt: unknown[] = [{ role: "system", content: SYSTEM }]
+      return async (description: string) => {
+        prompt.push(user(`Question ${prompt.length}`))
+        const run = await step(sessionKey, prompt as Prompt, {
+          tools: ["shell", "execute"].map((name) => ({ type: "function" as const, name, description, inputSchema: { type: "object" as const, properties: {} } })),
+          ...(hostWithoutWebfetch ? { cursor: { opencodeHostWithoutWebfetch: true } } : {}),
+        })
+        expect(run.conversation_state.length).toBeGreaterThan(0)
+        return JSON.stringify(run)
+      }
+    }
+    runTokens = 1_999
+    try {
+      const next = session(true)
+      expect(await next(DENIED)).not.toContain("To read a known URL")
+      expect(await next(PLAIN)).toContain("to a file with a shell command")
+      const denied = await next(DENIED)
+      expect(denied).toContain("OpenCode interaction guidance was updated for this session")
+      expect(denied).not.toContain("To read a known URL")
+      expect(await next(FULL)).toContain("to a file with `await file(path)")
+      expect(await next(PLAIN)).toContain("to a file with a shell command")
+      const old = session(false)
+      for (const description of [DENIED, PLAIN, FULL]) expect(await old(description)).not.toContain("To read a known URL")
+    } finally {
+      runTokens = 1
+    }
+  })
+
   it("does not send again a steer the model answered early when a note follows it", async () => {
     const sessionKey = newSession({ checkpointed: true })
     answeredEarly(sessionKey, STEER)

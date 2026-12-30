@@ -4347,7 +4347,8 @@ async function startSession(
     knownMcpServers,
     allowTools: allowTools || isCompaction,
     quietTurns: !!quietTurnPromptPrefix(callOptions.headers),
-    hostWithoutWebfetch: callOptions.providerOptions?.cursor?.[CURSOR_HOST_WITHOUT_WEBFETCH_OPTION] === true,
+    executeWithoutWebfetch: callOptions.providerOptions?.cursor?.[CURSOR_HOST_WITHOUT_WEBFETCH_OPTION] === true
+      ? incomingTools.find((tool) => tool.name === "execute")?.description : undefined,
     currentToolNames: isCompaction ? undefined : currentToolNames,
   })
   // Prompt-identity diagnostics are filled after Context Epoch admission below
@@ -11777,7 +11778,8 @@ export function buildOpenCodeInteractionGuidance(
     knownMcpServers?: Iterable<string>
     allowTools?: boolean
     quietTurns?: boolean
-    hostWithoutWebfetch?: boolean
+    /** This turn's description of `execute` on a host without `webfetch`; `advertised` keeps that of the session's first turn. */
+    executeWithoutWebfetch?: string
     currentToolNames?: ReadonlySet<string>
   } = {},
 ): string | undefined {
@@ -11890,8 +11892,8 @@ export function buildOpenCodeInteractionGuidance(
       `- To fetch a known URL, call \`${CUSTOM_WEBFETCH_TOOL}\`${via(CUSTOM_WEBFETCH_TOOL)}; do not use Cursor's native WebFetch interaction.`,
     )
   }
-  const executeText = tools.find((tool) => tool.name === "execute")?.description ?? ""
-  if (options.hostWithoutWebfetch && !names.has(CUSTOM_WEBFETCH_TOOL) && executeText.includes("Use `fetch` for HTTP requests")) {
+  const executeText = options.executeWithoutWebfetch ?? ""
+  if (names.has("execute") && !names.has(CUSTOM_WEBFETCH_TOOL) && executeText.includes("Use `fetch` for HTTP requests")) {
     const save = executeText.includes("`file(path)`") ? "`await file(path).write(await fetch(url))`"
       : names.has("shell") || names.has("bash") ? "a shell command" : undefined
     instructions.push(

@@ -467,7 +467,8 @@ describe("buildOpenCodeInteractionGuidance", () => {
     const full = "Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
     const denied = "HTTP `fetch` is denied by permission policy. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`."
     const guide = (description: string | undefined, hostWithoutWebfetch: boolean, ...extra: Array<{ name: string; sourceName?: string }>) =>
-      buildOpenCodeInteractionGuidance([{ name: "read" }, { name: "execute", description }, ...extra], false, "/workspace/project", { hostWithoutWebfetch })!
+      buildOpenCodeInteractionGuidance([{ name: "read" }, { name: "execute", description }, ...extra], false, "/workspace/project",
+        hostWithoutWebfetch ? { executeWithoutWebfetch: description } : {})!
 
     it("names fetch() inside execute instead of Cursor's WebFetch", () => {
       const line = guide(plain, true, { name: "shell" }).split("\n").find((text) => text.includes("WebFetch"))!
@@ -481,7 +482,7 @@ describe("buildOpenCodeInteractionGuidance", () => {
     it("says nothing of it when execute may not fetch, another tool does, or there is no execute", () => {
       for (const text of [
         guide(denied, true, { name: "shell" }), guide(undefined, true),
-        buildOpenCodeInteractionGuidance([{ name: "read" }], false, "/workspace/project", { hostWithoutWebfetch: true })!,
+        buildOpenCodeInteractionGuidance([{ name: "read" }], false, "/workspace/project", { executeWithoutWebfetch: plain })!,
       ]) expect(text).not.toContain("WebFetch")
       const own = guide(plain, true, { name: "custom_webfetch", sourceName: "docs_web_fetch" })
       expect(own).toContain("- To fetch a known URL, call `custom_webfetch`")
