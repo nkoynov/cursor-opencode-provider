@@ -10,7 +10,7 @@ type Message = LanguageModelV3CallOptions["prompt"][number]
 
 /** How the host's scheduled prompts start. Undefined: every turn of this session needs a reply, as a subagent's does. */
 export function quietTurnPromptPrefix(headers: LanguageModelV3CallOptions["headers"]): string | undefined {
-  // Only OpenCode 2 sends both to every provider (one-off calls lack the id); 1.x would start another step after a "tool-calls" finish.
+  // Only OpenCode 2 sends both to every provider (one-off calls lack the id); only there does the quiet finish end the turn.
   if (!headers?.["x-opencode-session"] || !headers["x-opencode-session-id"] || headers["x-opencode-parent-session-id"]) return undefined
   return process.env.CURSOR_QUIET_TURN_PROMPT_PREFIX?.trim() || undefined
 }

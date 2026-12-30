@@ -150,14 +150,14 @@ describe("the finish of a turn without a reply", () => {
   }
 
   it("ends quietly once Cursor has asked again", async () => {
-    expect(await finish([thinking, context(1000), ended(1990)])).toBe("tool-calls")
+    expect(await finish([thinking, context(1000), ended(1990)])).toBe("error")
   })
 
   it("keeps the thinking of both requests in reasoning when neither brought a reply", async () => {
     const done = (narration?: boolean) => update({ thinking_completed: { thinking_duration_ms: 1200, narration } })
     const again = update({ thinking_delta: { text: "Still nothing.", thinking_style: 1 } })
     const twice = (narration?: boolean) => [thinking, done(), context(1000), again, done(narration), context(1000), ended(1990)]
-    expect(await finish(twice())).toBe("tool-calls")
+    expect(await finish(twice())).toBe("error")
     expect(shown).toEqual({ "text-delta": "", "reasoning-delta": "Nothing to report.Still nothing." })
     // A note Cursor marks, and one in a turn that needs a reply, stay visible.
     expect(await finish(twice(true))).toBe("stop")
@@ -184,7 +184,7 @@ describe("the finish of a turn without a reply", () => {
   it("does not take an earlier tool step for the extra request", async () => {
     const step = [listed, context(900)]
     expect(await finish([...step, thinking, context(1000), ended(1890)])).toBe("stop")
-    expect(await finish([...step, thinking, context(1000), ended(2880)])).toBe("tool-calls")
+    expect(await finish([...step, thinking, context(1000), ended(2880)])).toBe("error")
   })
 
   it("stays a normal stop when the token total can't be explained or a call is open", async () => {

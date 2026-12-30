@@ -9051,8 +9051,9 @@ export async function pump(
     const delivered = safeEnqueue({
       type: "finish",
       usage,
-      // OpenCode 2 asks again after an empty "stop", then fails the turn. A tool step without calls just ends it.
-      finishReason: options?.quiet ? { unified: "tool-calls", raw: "quiet" } : reason,
+      // OpenCode 2 asks again after an empty "stop", from 2.7 also after "tool-calls" without calls, then fails the turn.
+      // "error" without an error part just ends it.
+      finishReason: options?.quiet ? { unified: "error", raw: "quiet" } : reason,
       ...(providerMetadata ? { providerMetadata } : {}),
     } as V3Part)
     if (delivered && session.openCodeSessionId) {
