@@ -2,7 +2,7 @@
  * What Cursor is sent, and which of its blobs it gets back, must not depend on whether a conversation left memory while
  * it was idle. Each case runs twice against a Cursor that asks for every blob its checkpoint names.
  */
-import { afterAll, afterEach, beforeAll, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, it, setSystemTime } from "bun:test"
 import { createHash } from "node:crypto"
 import http2 from "node:http2"
 import fs from "node:fs"
@@ -21,13 +21,14 @@ import { setOfflineClockForTests } from "../src/offline.js"
 import { conversationBlobTotals, resetConversationBlobsForTests } from "../src/protocol/blob-store.js"
 import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
-import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { conversationCacheFilePath, resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import {
   IDLE_CONVERSATION_MS, releaseIdleConversations, resetIdleConversationsForTests, resetSnapshotGenerationsForTests,
 } from "../src/protocol/conversation-state.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { resetHeldHistoryImagesForTests } from "../src/protocol/sent-history-images.js"
+import { resetSessionEditsGuidanceForTests } from "../src/protocol/session-edits.js"
 import { resetTurnProvenanceForTests } from "../src/protocol/turn-provenance.js"
 import { sessionManager } from "../src/session.js"
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
@@ -166,11 +167,13 @@ async function restart(): Promise<void> {
   resetFrozenRequestContextsForTests()
   resetContextEpochsForTests()
   resetHeldHistoryImagesForTests()
+  resetSessionEditsGuidanceForTests()
   resetLostRequestsForTests()
   resetHostSteersForTests()
   forgetSentMessages()
 }
 afterEach(async () => {
+  setSystemTime()
   setOfflineClockForTests(undefined)
   await restart()
 })
@@ -260,6 +263,13 @@ const CASES: Record<string, Case> = {
   } },
 }
 
+const DAMAGE: Record<string, (file: string) => void> = {
+  missing: (file) => fs.rmSync(file),
+  "cut off": (file) => fs.writeFileSync(file, fs.readFileSync(file).subarray(0, 60)),
+  empty: (file) => fs.writeFileSync(file, ""),
+  expired: () => setSystemTime(new Date(Date.now() + 25 * 60 * 60_000)),
+}
+
 /** Ids are new each time: number them by first use. */
 function comparable(value: unknown): string {
   const ids = new Map<string, string>()
@@ -295,5 +305,32 @@ for (const [name, test] of Object.entries(CASES)) {
     expect(released.left.length).toBeGreaterThan(0)
     if (!test.kept) expect(released.left.every((count) => count === 0)).toBe(true)
     expect(released.all).toBe(plain.all)
+  }, 20_000)
+}
+
+for (const [name, damage] of Object.entries(DAMAGE)) {
+  it(`with its snapshot ${name}, the next request is the one after a restart, with the latest instructions`, async () => {
+    const play = async (release: boolean) => {
+      script = []
+      sent = []
+      runs = 0
+      const system = (content: string): Message => ({ role: "system", content })
+      await call(A, [system("Old instructions."), ...first])
+      await call(A, [system("New instructions."), ...second])
+      if (release) releaseIdleConversations(() => 0, Date.now() + IDLE_CONVERSATION_MS + 60_000)
+      expect(conversationBlobTotals().conversations).toBe(release ? 0 : 1)
+      damage(conversationCacheFilePath(getHostCacheDirOverride()!, A))
+      if (!release) await restart()
+      await call(A, [system("New instructions."), ...third])
+      setSystemTime()
+      const last = comparable(sent.at(-1))
+      await restart()
+      const root = getHostCacheDirOverride()!
+      for (const entry of fs.readdirSync(root)) fs.rmSync(path.join(root, entry), { recursive: true, force: true })
+      return last
+    }
+    const restarted = await play(false)
+    expect(restarted).toContain("New instructions.")
+    expect(await play(true)).toBe(restarted)
   }, 20_000)
 }

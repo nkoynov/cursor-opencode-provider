@@ -137,6 +137,10 @@ export function restoreSessionEditsDenySent(conversationId: string, denySent: bo
   setEditGuidance(conversationId, { denySent })
 }
 
+export function forgetSessionEditsGuidance(conversationId: string): void {
+  editGuidanceByConversation.delete(conversationId)
+}
+
 /** A rekey may resume an older checkpoint, so only whether a deny was ever sent carries over. */
 export function moveSessionEditsDenySent(fromId: string, toId: string): void {
   const state = editGuidanceByConversation.get(fromId)

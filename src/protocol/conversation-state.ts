@@ -52,11 +52,13 @@ import {
   serializeTurnProvenance,
 } from "./turn-provenance.js"
 import {
+  checkpointFingerprint,
+  forgetHeldHistoryImages,
   heldHistoryImagesSnapshot,
   rebindHeldHistoryImages,
   restoreHeldHistoryImages,
 } from "./sent-history-images.js"
-import { moveSessionEditsDenySent, restoreSessionEditsDenySent, sessionEditsDenySent } from "./session-edits.js"
+import { forgetSessionEditsGuidance, moveSessionEditsDenySent, restoreSessionEditsDenySent, sessionEditsDenySent } from "./session-edits.js"
 import {
   deletePersistedConversation,
   discardPersistedConversation,
@@ -239,19 +241,39 @@ export const IDLE_CONVERSATION_MS = 15 * 60_000
 type IdleConversation = {
   sessionKey: string
   conversationId: string
-  /** The saved checkpoint itself: another one in memory means the snapshot is not all there is. */
-  checkpoint: Uint8Array
+  /** The saved checkpoint itself, until the release: another one in memory means the snapshot is not all there is. */
+  checkpoint?: Uint8Array
+  checkpointHash: string
   blobCount: number
   blobBytes: number
   usedAt: number
-  released?: true
   reading?: Promise<boolean>
 }
 // Per module copy, like the blobs.
 const idleConversations = new Map<string, IdleConversation>()
+/** Each session's newest save, until it ends: only that one shows that everything is on disk. */
+const newestCaptures = new Map<string, object>()
 
 export function resetIdleConversationsForTests(): void {
   idleConversations.clear()
+  newestCaptures.clear()
+}
+
+function noteIdleConversation(
+  key: string, sessionKey: string, conversationId: string, checkpoint: Uint8Array, blobCount: number, blobBytes: number,
+): void {
+  idleConversations.set(key, {
+    sessionKey, conversationId, checkpoint, checkpointHash: checkpointFingerprint(checkpoint), blobCount, blobBytes, usedAt: Date.now(),
+  })
+}
+
+/** Everything a restart would forget of a conversation, so that what is on disk, or host history, decides alone. */
+function forgetConversation(sessionKey: string, conversationId: string): void {
+  clearConversationBlobs(conversationId)
+  clearCheckpoint(conversationId)
+  clearFrozenRequestContext(conversationId)
+  forgetSessionEditsGuidance(conversationId)
+  forgetHeldHistoryImages(sessionKey)
 }
 
 /**
@@ -266,7 +288,7 @@ export function releaseIdleConversations(
   let released = 0
   let releasedBytes = 0
   for (const [key, entry] of idleConversations) {
-    if (entry.released) continue
+    if (!entry.checkpoint) continue
     if (getCheckpoint(entry.conversationId) !== entry.checkpoint) {
       idleConversations.delete(key)
       continue
@@ -279,7 +301,7 @@ export function releaseIdleConversations(
     released++
     releasedBytes += entry.blobBytes
     // Behind another copy: the next request here replaces this copy's state from disk anyway.
-    if (holdsLatestSnapshot(key)) entry.released = true
+    if (holdsLatestSnapshot(key)) entry.checkpoint = undefined
     else idleConversations.delete(key)
   }
   if (released) trace(`conversation memory: released idle conversations=${released} blobBytes=${releasedBytes}`)
@@ -287,20 +309,22 @@ export function releaseIdleConversations(
 
 /** Whether the released state is back, exactly as it was. */
 async function readReleased(cacheDir: string, key: string, entry: IdleConversation): Promise<boolean> {
+  // With its record evicted, or behind another copy, the caller reads the snapshot anyway.
+  if (!holdsLatestSnapshot(key)) return false
   await settleConversationStateWrites(cacheDir, entry.sessionKey)
   await forgetCachedConversation(cacheDir, entry.sessionKey)
   const { value: saved, status } = await loadPersistedConversation(cacheDir, entry.sessionKey)
   if (idleConversations.get(key) !== entry) return false
   const intact = holdsLatestSnapshot(key) && getCheckpoint(entry.conversationId) === undefined
     && saved?.conversationId === entry.conversationId && !!saved.checkpoint
-    && Buffer.compare(saved.checkpoint, entry.checkpoint) === 0 && saved.blobs.length === entry.blobCount
+    && checkpointFingerprint(saved.checkpoint) === entry.checkpointHash && saved.blobs.length === entry.blobCount
     && saved.blobs.reduce((sum, blob) => sum + blob.data.length, 0) === entry.blobBytes
   trace(`conversation memory: ${intact ? "read back" : "could not read back"} sessionKey=${entry.sessionKey} ` +
     `status=${status} blobBytes=${entry.blobBytes}`)
   if (!intact) return false
   restoreConversationBlobs(entry.conversationId, saved.blobs)
-  restoreResumeCheckpoint(entry.conversationId, entry.checkpoint)
-  delete entry.released
+  restoreResumeCheckpoint(entry.conversationId, saved.checkpoint!)
+  entry.checkpoint = saved.checkpoint
   return true
 }
 
@@ -309,13 +333,14 @@ async function restoreReleased(cacheDir: string, key: string): Promise<void> {
   const entry = idleConversations.get(key)
   if (!entry) return
   entry.usedAt = Date.now()
-  if (!entry.released) return
+  if (entry.checkpoint) return
   entry.reading ??= readReleased(cacheDir, key, entry).catch((error) => {
     trace(`conversation memory: could not read back sessionKey=${entry.sessionKey}: ${String(error)}`)
     return false
   }).finally(() => { entry.reading = undefined })
   if (await entry.reading || idleConversations.get(key) !== entry) return
   idleConversations.delete(key)
+  forgetConversation(entry.sessionKey, entry.conversationId)
   existingRecord(key)?.held.delete(copyId)
 }
 
@@ -443,10 +468,8 @@ export async function hydrateConversationState(
   restoreConversationBlobs(persisted.conversationId, persisted.blobs)
   const checkpoint = getCheckpoint(persisted.conversationId)
   if (checkpoint) {
-    idleConversations.set(key, {
-      sessionKey, conversationId: persisted.conversationId, checkpoint, usedAt: Date.now(), blobCount: persisted.blobs.length,
-      blobBytes: persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0),
-    })
+    noteIdleConversation(key, sessionKey, persisted.conversationId, checkpoint, persisted.blobs.length,
+      persisted.blobs.reduce((sum, blob) => sum + blob.data.length, 0))
   } else idleConversations.delete(key)
   if (replacing) clearFrozenRequestContext(persisted.conversationId)
   setFrozenRequestContext(persisted.conversationId, persisted.requestContext)
@@ -545,11 +568,13 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
   const key = snapshotKey(cacheDir, input.sessionKey)
   const checkpoint = getCheckpoint(input.conversationId)
   const idle = idleConversations.get(key)
-  if (idle?.released && idle.conversationId === input.conversationId && !checkpoint) {
+  if (idle && !idle.checkpoint && idle.conversationId === input.conversationId && !checkpoint) {
     trace(`conversation persistence: kept the saved snapshot of a released conversation sessionKey=${input.sessionKey}`)
     return async () => false
   }
   idleConversations.delete(key)
+  const capture = {}
+  newestCaptures.set(key, capture)
   const blobCompaction = compactConversationBlobs(input.conversationId, checkpoint, {
     keepInMemory: input.runInProgress,
     maxBytes: snapshotBlobLimit,
@@ -620,11 +645,11 @@ function captureSnapshotSave(cacheDir: string, input: ConversationStateInput): (
         `blobBytes=${blobCompaction.beforeBytes}->${blobCompaction.afterBytes}` +
         (blobCompaction.fallbackReason ? ` compactionFallback=${blobCompaction.fallbackReason}` : ""),
     )
-    if (checkpoint?.length && !input.runInProgress) {
-      idleConversations.set(key, {
-        sessionKey: input.sessionKey, conversationId: input.conversationId, checkpoint, usedAt: Date.now(),
-        blobCount: blobCompaction.afterCount, blobBytes: blobCompaction.afterBytes,
-      })
+    if (newestCaptures.get(key) === capture) {
+      newestCaptures.delete(key)
+      if (checkpoint?.length && !input.runInProgress) {
+        noteIdleConversation(key, input.sessionKey, input.conversationId, checkpoint, blobCompaction.afterCount, blobCompaction.afterBytes)
+      }
     }
     return true
   }

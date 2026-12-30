@@ -6,6 +6,7 @@ import { queueConversationStateWrite, resetHostHistoryRewritesForTests } from ".
 import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import {
   conversationCacheFilePath, getPersistedConversation, resetConversationPersistenceForTests,
+  setConversationPersistenceHookForTests,
 } from "../src/protocol/conversation-persistence.js"
 import {
   hydrateConversationState, IDLE_CONVERSATION_MS, persistConversationState, releaseIdleConversations,
@@ -21,6 +22,7 @@ import { sessionFixture } from "./session-fixture.js"
 
 const roots: string[] = []
 afterEach(() => {
+  setConversationPersistenceHookForTests()
   setSnapshotBlobLimitForTests()
   resetHostHistoryRewritesForTests()
   resetConversationPersistenceForTests()
@@ -62,7 +64,7 @@ test("an idle saved conversation leaves memory and is back, unchanged, before it
   releaseIdleConversations(unused, later())
   expect(held()).toEqual(released)
   await Promise.all([hydrateConversationState(cache, "idle"), hydrateConversationState(cache, "idle")])
-  expect(held().checkpoint).toBe(before.checkpoint)
+  expect(held()).toEqual(before)
   expect(getConversationBlob(conversationId, id)).toEqual(data)
   releaseIdleConversations(unused, later())
   expect(held()).toEqual(released)
@@ -103,6 +105,46 @@ test("a save in progress, one too large and one that failed release nothing", as
   await failed.save().catch(() => {})
   releaseIdleConversations(unused, later())
   expect(failed.held().blobs).toBe(1)
+})
+
+for (const [name, limit, runInProgress] of [["too large", 100, false], ["of a turn in progress", undefined, true]] as const) {
+  test(`a slow save that ends after a newer one was taken, ${name}, releases nothing`, async () => {
+    const cache = mkdtempSync(join(tmpdir(), "cursor-idle-conversation-"))
+    roots.push(cache)
+    const conversationId = peekConversationId("slow")
+    setConversationBlob(conversationId, id, data)
+    setCheckpoint(conversationId, checkpoint())
+    let finish!: () => void
+    const gate = new Promise<void>((resolve) => { finish = resolve })
+    let writes = 0
+    setConversationPersistenceHookForTests(async (phase) => { if (phase === "before-write" && writes++ === 0) await gate })
+    const save = (inProgress: boolean) => persistConversationState(cache, {
+      sessionKey: "slow", conversationId, requestContext: { rules_info_complete: true }, runInProgress: inProgress,
+    })
+    const slow = save(false)
+    while (writes === 0) await new Promise((resolve) => setTimeout(resolve, 1))
+    setSnapshotBlobLimitForTests(limit)
+    const newer = save(runInProgress)
+    finish()
+    await Promise.all([slow, newer])
+    releaseIdleConversations(unused, later())
+    expect(conversationBlobCount(conversationId)).toBe(1)
+    expect(getCheckpoint(conversationId)).toBeDefined()
+  })
+}
+
+test("after its snapshot record was evicted, a released conversation is read from disk once", async () => {
+  const { cache, conversationId, held } = await saved("evicted")
+  const before = held()
+  releaseIdleConversations(unused, later())
+  resetConversationBindingsForTests()
+  resetSnapshotGenerationsForTests()
+  let reads = 0
+  setConversationPersistenceHookForTests((phase) => { if (phase === "full-decode") reads++ })
+  await hydrateConversationState(cache, "evicted")
+  expect(reads).toBe(1)
+  expect(held()).toEqual(before)
+  expect(getConversationBlob(conversationId, id)).toEqual(data)
 })
 
 test("a queued write holds the release back, and a read-back waits for one", async () => {
