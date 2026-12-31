@@ -167,6 +167,7 @@ CHECK_SWITCH_PATHS=(
   src/host-history-rewrite.ts
   src/host-message-ids.ts
   src/language-model.ts
+  src/memory-log.ts
   src/native-media.ts
   src/opencode2/compaction-hook.ts
   src/opencode2/native-video.ts
