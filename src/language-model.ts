@@ -347,6 +347,7 @@ import {
   SYSTEM_UPDATE_OPEN,
   wrappedHostNote,
 } from "./protocol/host-tail-note.js"
+import { collectAboveLimit } from "./memory-limit.js"
 import { logMemory } from "./memory-log.js"
 import {
   clearPersistedConversationState,
@@ -1238,6 +1239,7 @@ function startIdleConversationSweep(): void {
   if (idleConversationSweep) return
   idleConversationSweep = setInterval(() => {
     releaseIdleConversations(lastConversationUse)
+    collectAboveLimit()
     logMemory()
   }, IDLE_CONVERSATION_SWEEP_MS)
   idleConversationSweep.unref?.()

@@ -5,6 +5,7 @@
 ### Added
 
 - With `CURSOR_PROVIDER_DEBUG` on, the log has a `memory:` line a minute: the process's memory, and the number and size of the conversations held.
+- When the process holds more than 8 GB, swap included, the provider has Bun collect its garbage, at most every five minutes. Bun waits longer the more a process holds, and a busy server could fill several GB with it meanwhile. The log says how much it freed and how long it took.
 - On OpenCode 2.x, each Run accepts up to 16 concurrent subagent waits. The plugin removes cached transcripts when the parent or child session is deleted. Project cache maintenance also expires transcripts after seven days without an update ([#354](https://github.com/oakimov/cursor-opencode-provider/pull/354)).
 - The review-upkeep skill audits the tests, the review harness, the evals and the reviewer instructions against the changelog and merged pull requests, and fixes the gaps it finds. It continues where the previous audit ended. `scripts/review-upkeep.py sync` checks that the Greptile, Bugbot, Cursor-rule and review-skill copies agree ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
 - A failed `bun run test`, `scripts/isolated-check.sh` or `scripts/test-harness.py` keeps bounded, redacted diagnostics in `test-results/` and rotates only completed reports ([#353](https://github.com/oakimov/cursor-opencode-provider/pull/353)).
