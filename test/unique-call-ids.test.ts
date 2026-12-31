@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test"
 import { callScope, hostCallId } from "../src/call-id.js"
-import { preparePriorSessionForFreshTurn } from "../src/language-model.js"
+import { preparePriorSessionForFreshTurn, shouldIsolateInSessionHelper } from "../src/language-model.js"
 import { captureChildLaunch } from "../src/opencode2/child-task.js"
 import { decodeMessage } from "../src/protocol/messages.js"
 import { sessionManager, type CursorSession } from "../src/session.js"
@@ -79,6 +79,14 @@ describe("tool call ids across the Runs of one turn", () => {
     })
     expect(sent()).toContain('"agent_id":"ses_child"')
     expect(sent()).not.toContain("SHELL-OUTPUT")
+  })
+
+  it("takes a call with fewer tools for a helper when only an earlier call's result has the waiting call's exec id", () => {
+    const { session } = twoRuns("helper", ["read_result", "read"], ["read_result", "read"])
+    session.toolCatalog = [{ name: "read" }, { name: "write" }] as never
+    const isolates = (scope: string) => shouldIsolateInSessionHelper(session.openCodeSessionId, [{ name: "read" }], [result(scope, "output")])
+    expect(isolates("helper")).toBe(true)
+    expect(isolates("helper-r2")).toBe(false)
   })
 
   it("finds a lost follow-up Run by the ids of its calls", () => {
