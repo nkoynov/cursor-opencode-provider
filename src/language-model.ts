@@ -5470,6 +5470,8 @@ export async function preparePriorSessionForFreshTurn(
 
   const historicalStep = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId
     && (prior.pending.has(result.execId) || settledExecs.has(result.execId)))
+    // A follow-up Run counts its execs from 0 again, so an earlier call of the turn can have the same id.
+    .filter((result, index, all) => all.map((other) => other.execId).lastIndexOf(result.execId) === index)
   const hasPendingResults = historicalStep.some((result) => prior.pending.has(result.execId))
   if (hasPendingResults) {
     trace(`fresh turn: delivering historical tool results on prior session ${prior.sessionId}`)
