@@ -348,6 +348,21 @@ describe("a lost held Run's queued exec aborts", () => {
     manager.dispose()
   })
 
+  it("tells a lost follow-up Run's queued exec from the first Run's with the same id", () => {
+    const run: LostRun = {
+      ...lostRun(shell(1, "queued")),
+      scope: "run-1-r2",
+      replaySafety: {
+        execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1-r2", id: 0, callId: "second", host: true }],
+        announcedCalls: ["first", "second"],
+      },
+      owedExecIds: new Set([0]),
+    }
+    expect(lostRunUnrebuildable(run, new Set(["run-1:1", "run-1-r2:0"]))).toBeUndefined()
+    // The same id twice on one Run still can't be told apart.
+    expect(lostRunUnrebuildable({ ...run, heldFrames: shell(0, "queued") }, new Set(["run-1:1", "run-1-r2:0"]))).toBe("repeated-exec-id")
+  })
+
   it("refuses an exec control frame of any other shape", () => {
     const extra = { flags: 0, payload: Uint8Array.of(0x2a, 0x06, 0x0a, 0x04, 0x08, 0x01, 0x10, 0x00) }
     expect(lostRunUnrebuildable(lostRun([extra]), new Set(["run-1:1", "run-1:2"]))).toBe("unknown-or-malformed-frame")

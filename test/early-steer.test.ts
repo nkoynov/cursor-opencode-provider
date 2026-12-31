@@ -1321,6 +1321,41 @@ describe("a steer sent while Cursor waits inside a step", () => {
     })
   }, 30_000)
 
+  it("leaves a follow-up Run's waiting call to its own result when a tool-less helper call carries the history", async () => {
+    await withModel("follow-up-helper", async (model, cacheDir) => {
+      const file = probeFile(cacheDir)
+      const sessionKey = "ses_follow_up_helper"
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: readOnSteer(file),
+        next: (run, message) => {
+          const at = runs.indexOf(run)
+          if (message.run_request && at === 1) {
+            run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-2" } } })
+          } else if (message.exec_client_message?.read_result) {
+            if (at === 0) completeRead(run)
+            else run.send({ interaction_update: { tool_call_completed: { call_id: "tc-2" } } })
+            endTurn(run, "Read it.")
+          } else if (message.run_request) endTurn(run, "TITLE")
+        },
+      })
+      const message = announce("Then read probe.txt again.")
+      const step = readStep(readCall(await first), file, message.text)
+      const secondCall = readCall(await collect(model, step, sessionKey))
+      const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
+      const read = () => runs[1]!.received.flatMap((m) => m.exec_client_message?.read_result?.success?.content ?? [])
+
+      expect(textOf(await collect(model, [...step, user("Write a title.")], sessionKey, []))).toBe("TITLE")
+      expect(held.closed).toBe(false)
+      expect(held.pending.size).toBe(1)
+      expect(read()).toEqual([])
+
+      const [, called, answered] = readStep(secondCall, file, "") as [unknown, Prompt[number], Prompt[number]]
+      const second = JSON.parse(JSON.stringify([called, answered]).replace("1: alpha", "1: beta")) as Prompt
+      expect(textOf(await collect(model, [...step, ...second], sessionKey))).toBe("Read it.")
+      expect(read()).toEqual(["beta\n"])
+    })
+  }, 30_000)
+
   it("goes on with a session whose history repeats an id from before ids were unique", async () => {
     await withModel("old-ids", async (model, cacheDir) => {
       const file = probeFile(cacheDir)
