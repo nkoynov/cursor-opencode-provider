@@ -57,7 +57,7 @@ function decodeBase64(value: string, remaining: number): Uint8Array {
   }
   const padding = normalized.endsWith("==") ? 2 : normalized.endsWith("=") ? 1 : 0
   assertImageSize(Math.floor((normalized.length - padding) * 3 / 4), remaining)
-  const data = Uint8Array.from(Buffer.from(normalized, "base64"))
+  const data = new Uint8Array(Buffer.from(normalized, "base64"))
   if (data.length === 0) {
     return unsupported("image input", "Cursor provider received an empty image")
   }
@@ -213,7 +213,7 @@ async function resolveImageData(
 ): Promise<{ data: Uint8Array; mimeType?: string; filename?: string }> {
   if (value instanceof Uint8Array) {
     assertImageSize(value.length, remaining)
-    return { data: Uint8Array.from(value) }
+    return { data: new Uint8Array(value) }
   }
   if (typeof value === "string") {
     return value.startsWith("data:") ? decodeDataUrl(value, remaining) : { data: decodeBase64(value, remaining) }
