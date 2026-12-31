@@ -90,6 +90,7 @@ export type ProviderAnswer =
 const OWNED_ANSWERS: ReadonlySet<ProviderAnswer> = new Set(["edit-handshake", "task-attachment"])
 
 type ReplayExec = {
+  /** `callScope` of its Run. */
   sessionId: string
   id: number
   callId?: string
@@ -308,11 +309,18 @@ export class AttemptReplaySafety {
   private readonly barrierExecs = new Set<unknown>()
 
   constructor(
-    private readonly sessionId: string,
+    private sessionId: string,
     private readonly state: ReplaySafetyState = {},
   ) {
     this.stateful = state.statefulBarrier !== undefined
     state.attempt = {}
+  }
+
+  /** Another Run goes on in this attempt; its execs count from 0 again under its own `callScope`. */
+  startRun(scope: string): void {
+    this.sessionId = scope
+    if (this.barrierExecs.size > 0) this.otherBarrier = true
+    this.barrierExecs.clear()
   }
 
   /** `execId` names the exec of a `non-control-exec` barrier. */

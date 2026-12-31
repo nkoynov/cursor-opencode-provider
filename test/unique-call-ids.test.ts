@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test"
+import { callScope, hostCallId } from "../src/call-id.js"
 import { preparePriorSessionForFreshTurn } from "../src/language-model.js"
+import { captureChildLaunch } from "../src/opencode2/child-task.js"
 import { decodeMessage } from "../src/protocol/messages.js"
 import { sessionManager, type CursorSession } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
@@ -28,17 +30,62 @@ function run(sessionId: string) {
   return { session, stream, sent: () => written.map((frame) => JSON.stringify(decodeMessage("AgentClientMessage", frame))).join("\n") }
 }
 
+const result = (scope: string, output: string, toolName = "read") => ({
+  toolCallId: hostCallId(scope, 3), sessionId: scope, execId: 3, toolName, output,
+})
+
+/** Exec 3 answered on the first Run, then again exec 3 on the follow-up Run, still waiting. */
+function twoRuns(sessionId: string, before: [field: string, tool: string], waiting: [field: string, tool: string]) {
+  const opened = run(sessionId)
+  sessionManager.registerPending(3, opened.session, ...before)
+  sessionManager.resolve(callScope(opened.session), 3)
+  sessionManager.replaceStream(opened.session, opened.stream, "follow-up")
+  sessionManager.registerPending(3, opened.session, ...waiting)
+  return opened
+}
+
 describe("tool call ids across the Runs of one turn", () => {
-  it("answers a pending call with the newest of the results that share its id", async () => {
-    const { session, sent } = run("shared-id")
-    sessionManager.registerPending(3, session, "read_result", "read")
-    const result = (output: string) => ({
-      toolCallId: "cursor_shared-id_3", sessionId: "shared-id", execId: 3, toolName: "read", output,
-    })
+  it("answers the waiting call with its own result", async () => {
+    const { session, sent } = twoRuns("both", ["read_result", "read"], ["read_result", "read"])
     await preparePriorSessionForFreshTurn(session.openCodeSessionId, {
-      timeoutMs: 50, toolResults: [result("OLD-CALL-OUTPUT"), result("NEW-CALL-OUTPUT")],
+      timeoutMs: 50, toolResults: [result("both", "OLD-CALL-OUTPUT"), result("both-r2", "NEW-CALL-OUTPUT")],
     })
     expect(sent()).toContain("NEW-CALL-OUTPUT")
     expect(sent()).not.toContain("OLD-CALL-OUTPUT")
+  })
+
+  it("cancels the waiting call when only the earlier call's result is there", async () => {
+    const { session, sent } = twoRuns("only-old", ["read_result", "read"], ["write_result", "write"])
+    await preparePriorSessionForFreshTurn(session.openCodeSessionId, {
+      timeoutMs: 50, toolResults: [result("only-old", "OLD-CALL-OUTPUT")],
+    })
+    expect(sent()).not.toContain("OLD-CALL-OUTPUT")
+    expect(sent()).not.toContain('"success"')
+    expect(sent()).toContain("Host started a new user turn")
+  })
+
+  it("keeps a subagent's receipt and answer apart from another tool's call", async () => {
+    const receipt = { metadata: { sessionID: "ses_child", status: "running" } }
+    const after = twoRuns("subagent-first", ["subagent_result", "subagent"], ["shell_stream", "shell"])
+    expect(captureChildLaunch(after.session.openCodeSessionId!, "cursor_subagent-first_3", receipt)).toBe(false)
+    expect(sessionManager.classify("subagent-first", 3)).toMatchObject({ kind: "duplicate", reason: "delivered" })
+    expect(sessionManager.classify("subagent-first-r2", 3)).toMatchObject({ kind: "deliverable" })
+
+    const { session, sent } = twoRuns("subagent-second", ["shell_stream", "shell"], ["subagent_result", "subagent"])
+    expect(captureChildLaunch(session.openCodeSessionId!, "cursor_subagent-second_3", receipt)).toBe(false)
+    expect(captureChildLaunch(session.openCodeSessionId!, "cursor_subagent-second-r2_3", receipt)).toBe(true)
+    await preparePriorSessionForFreshTurn(session.openCodeSessionId, {
+      timeoutMs: 50, toolResults: [result("subagent-second", "SHELL-OUTPUT", "shell"), result("subagent-second-r2", "Started", "subagent")],
+    })
+    expect(sent()).toContain('"agent_id":"ses_child"')
+    expect(sent()).not.toContain("SHELL-OUTPUT")
+  })
+
+  it("finds a lost follow-up Run by the ids of its calls", () => {
+    const { session } = twoRuns("lost", ["read_result", "read"], ["read_result", "read"])
+    sessionManager.close(session, "remote-clean-close")
+    expect(sessionManager.lostRun("lost-r2")).toMatchObject({ sessionId: "lost", scope: "lost-r2" })
+    expect(sessionManager.classify("lost-r2", 3)).toMatchObject({ kind: "terminal", reason: "remote-clean-close" })
+    expect(sessionManager.classify("lost", 3)).toMatchObject({ kind: "duplicate" })
   })
 })

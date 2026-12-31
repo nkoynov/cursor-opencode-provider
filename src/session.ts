@@ -1,4 +1,5 @@
 import { releaseRunAwaitShellCalls } from "./shell-completion.js"
+import { callScope, pendingForResult, pendingScope, scopeSessionId } from "./call-id.js"
 import type { BidiStream, BidiTerminalEvent } from "./transport/connect.js"
 import { trace } from "./debug.js"
 import { releaseUnstartedTerminal } from "./terminal-runner.js"
@@ -175,8 +176,10 @@ export type PendingExec = {
   resultMetadata?: Record<string, unknown>
   /** Cursor's tool_call_id for the exec; its tool_call_completed follows Cursor taking the result. */
   displayCallId?: string
-  /** The host's id for this call when an early tool row gave it one other than `cursor_<session>_<exec>`. */
+  /** The host's id for this call when an early tool row gave it one other than `cursor_<scope>_<exec>`. */
   toolCallId?: string
+  /** `callScope` of the Run that asked for it. */
+  scope?: string
   /**
    * True when this pending entry was synthesized from a Cursor display-only
    * tool_call_* frame (no ExecServerMessage). Continuation must not write an
@@ -262,6 +265,8 @@ export type CursorSession = {
    * (Cursor resets them per stream) can't cross-deliver results.
    */
   sessionId: string
+  /** Runs opened on this session so far, absent for one: `replaceStream` counts up. Part of its host call ids (`callScope`). */
+  runsOpened?: number
   /** Bound to the user action, whose id survives resume Runs. */
   videoTurn?: { messageId: string; hashes: readonly string[] }
   /**
@@ -315,8 +320,8 @@ export type CursorSession = {
   planReviewDeclined?: boolean
   /** Delivered CreatePlan write outcome, separate from approval to implement. */
   planWrite?: { saved: true } | { saved: false; reason?: string }
-  /** Execs delivered by the host, promoted only on a terminal finish. */
-  deliveredExecIds?: Set<number>
+  /** Execs delivered by the host (`scope:execId`), promoted only on a terminal finish. */
+  deliveredExecs?: Set<string>
   /** Fingerprints of host notes already handled beside this Run's tool results. */
   continuationNoteHashes?: Set<string>
   /**
@@ -607,6 +612,8 @@ type SettledToolTurn = {
 
 export type LostRun = {
   sessionId: string
+  /** `callScope` of the Run that was lost. */
+  scope: string
   replaySafety?: ReplaySafetyState
   closeError: CursorProviderError | null
   /** Frames the held reader queued unread while the host ran the calls, Cursor's end-of-stream frame included. */
@@ -845,12 +852,12 @@ export class SessionManager {
     for (const [execId, pending] of session.pending) {
       const directory = pending.resultMetadata?.managed_job_directory
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
-      const key = this.key(session.sessionId, execId)
+      const key = this.key(pendingScope(session, pending), execId)
       this.byExecId.delete(key)
       this.putTombstone(key, "host-interrupted", session)
     }
     session.pending.clear()
-    session.deliveredExecIds = undefined
+    session.deliveredExecs = undefined
     this.scheduleHardDeadline(session)
     return dropped
   }
@@ -878,7 +885,7 @@ export class SessionManager {
     for (const [execId, pending] of [...session.pending.entries()]) {
       if (!pending.bridged && !pending.aborted && !pending.answered) continue
       if (pending.state === "claimed") continue
-      const key = this.key(session.sessionId, execId)
+      const key = this.key(pendingScope(session, pending), execId)
       this.putTombstone(key, "delivered", session)
       session.pending.delete(execId)
       this.byExecId.delete(key)
@@ -971,14 +978,18 @@ export class SessionManager {
     this.registerSession(session)
     if (session.closed) throw new CursorProtocolError("Cannot register a pending exec on a closed Cursor session")
     const now = this.now()
-    const key = this.key(session.sessionId, execId)
+    const scope = callScope(session)
+    const key = this.key(scope, execId)
     this.tombstones.delete(key)
+    const replaced = session.pending.get(execId)
+    if (replaced) this.byExecId.delete(this.key(pendingScope(session, replaced), execId))
     session.earlierCheckpointStale = true
     session.pending.set(execId, {
       resultField,
       toolName,
       bridged,
       resultMetadata,
+      scope,
       ...(displayCallId ? { displayCallId } : {}),
       ...(answered ? { answered } : {}),
       state: "pending",
@@ -991,14 +1002,15 @@ export class SessionManager {
 
   /** The pending exec info for an id on a specific session, if still awaiting it. */
   pendingFor(sessionId: string, execId: number): PendingExec | undefined {
-    return this.byExecId.get(this.key(sessionId, execId))?.pending.get(execId)
+    const session = this.byExecId.get(this.key(sessionId, execId))
+    return session && pendingForResult(session, { sessionId, execId })
   }
 
   classify(sessionId: string, execId: number): ContinuationClassification {
     const key = this.key(sessionId, execId)
     const session = this.byExecId.get(key)
     if (session) {
-      const pending = session.pending.get(execId)
+      const pending = pendingForResult(session, { sessionId, execId })
       const legacyExpiresAt = (session as CursorSession & { expiresAt?: number }).expiresAt
       if (
         !pending ||
@@ -1047,7 +1059,8 @@ export class SessionManager {
     options?: { replyDeferred: boolean },
   ): Promise<DeliveryOutcome> {
     const { session, execId, pending } = claim
-    const key = this.key(session.sessionId, execId)
+    const scope = pendingScope(session, pending)
+    const key = this.key(scope, execId)
     const unavailable = (framesWritten: number): DeliveryOutcome | undefined => {
       if (
         !session.closed &&
@@ -1056,7 +1069,7 @@ export class SessionManager {
       ) return undefined
       const lost = framesWritten > 0 ? this.lostRuns.get(session.sessionId) : undefined
       if (lost) lost.ambiguousDelivery = true
-      const current = this.classify(session.sessionId, execId)
+      const current = this.classify(scope, execId)
       if (current.kind === "duplicate" || current.kind === "terminal") return { ...current, framesWritten }
       return { kind: "missing", reason: "missing-process-local-state", framesWritten }
     }
@@ -1109,7 +1122,7 @@ export class SessionManager {
     pending.state = "delivered"
     if (pending.answered) session.answeredContinuation = true
     this.putTombstone(key, "delivered", session)
-    ;(session.deliveredExecIds ??= new Set()).add(execId)
+    ;(session.deliveredExecs ??= new Set()).add(key)
     session.pending.delete(execId)
     this.byExecId.delete(key)
     if (session.pending.size === 0) this.recordRunProgress(session, "tool-result")
@@ -1120,20 +1133,19 @@ export class SessionManager {
   /** Only a terminal Cursor finish proves a locally delivered result is settled. */
   settleTurn(session: CursorSession, notice: string): void {
     const hostSessionId = session.openCodeSessionId
-    if (!hostSessionId || session.pending.size !== 0 || !session.deliveredExecIds?.size) return
+    if (!hostSessionId || session.pending.size !== 0 || !session.deliveredExecs?.size) return
     const settled = {
       hostSessionId,
       conversationId: session.conversationId,
       notice,
       noteHashes: session.continuationNoteHashes ?? new Set<string>(),
     }
-    for (const execId of session.deliveredExecIds) {
-      const key = this.key(session.sessionId, execId)
+    for (const key of session.deliveredExecs) {
       if (this.getTombstone(key)?.reason === "delivered") {
         this.putTombstone(key, "delivered", session, settled)
       }
     }
-    session.deliveredExecIds = undefined
+    session.deliveredExecs = undefined
   }
 
   settledResult(
@@ -1146,7 +1158,7 @@ export class SessionManager {
 
   /** A delayed result must rebuild the helper that requested it, even after its stream closed. */
   wasSideRun(result: { sessionId: string }): boolean {
-    return this.sideRunIds.has(result.sessionId)
+    return this.sideRunIds.has(scopeSessionId(result.sessionId))
   }
 
   /** Find the live session awaiting one of the given exec ids. */
@@ -1243,6 +1255,7 @@ export class SessionManager {
     session.billing.estimatedReasoningTokens = 0
     delete session.billing.ledgerEpoch
     if (runId !== undefined) session.runId = runId
+    session.runsOpened = (session.runsOpened ?? 1) + 1
     session.frames = next.frames()[Symbol.asyncIterator]()
     session.queuedFrame = undefined
     session.heldFrames = undefined
@@ -1301,6 +1314,7 @@ export class SessionManager {
       this.lostRuns.delete(session.sessionId)
       this.lostRuns.set(session.sessionId, {
         sessionId: session.sessionId,
+        scope: callScope(session),
         replaySafety: session.replaySafety,
         closeError: session.closeError,
         heldFrames: [...(session.heldFrames ?? [])],
@@ -1323,17 +1337,17 @@ export class SessionManager {
       // Fork: also the ones Cursor withdrew, since the host finishes those too.
       const owed = [...session.pending].filter(([, pending]) => !pending.bridged && !pending.answered)
       rememberLostRunCalls(session.openCodeSessionId, session.conversationId,
-        owed.map(([id]) => this.key(session.sessionId, id)))
+        owed.map(([id, pending]) => this.key(pendingScope(session, pending), id)))
     }
     for (const [id, pending] of session.pending) {
       const directory = pending.resultMetadata?.managed_job_directory
       if (typeof directory === "string") releaseUnstartedTerminal(directory)
-      const key = this.key(session.sessionId, id)
+      const key = this.key(pendingScope(session, pending), id)
       this.byExecId.delete(key)
       if (this.isTerminalReason(reason)) this.putTombstone(key, reason, session)
     }
     session.pending.clear()
-    session.deliveredExecIds = undefined
+    session.deliveredExecs = undefined
     session.queuedFrame = undefined
     session.heldFrames = undefined
     session.carriedToolStep = undefined
@@ -1416,7 +1430,7 @@ export class SessionManager {
 
   /**
    * The host tool-call id a continuation will send for this exec, when it is
-   * not `cursor_<session>_<execId>` (an early row bound to the real exec).
+   * not `cursor_<scope>_<execId>` (an early row bound to the real exec).
    * The route outlives its Run, like a tombstone, so a result that arrives
    * after the Run closed still names its exec and rebuilds from host history.
    */
@@ -1495,7 +1509,9 @@ export class SessionManager {
     if (typeof unref === "function") unref.call(timer)
   }
 
-  lostRun(sessionId: string): LostRun | undefined {
+  /** By the session's id or by one of its call scopes. */
+  lostRun(scope: string): LostRun | undefined {
+    const sessionId = scopeSessionId(scope)
     const run = this.lostRuns.get(sessionId)
     if (run && this.now() >= run.expiresAt) {
       this.lostRuns.delete(sessionId)

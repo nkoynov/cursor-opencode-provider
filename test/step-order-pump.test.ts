@@ -17,6 +17,7 @@ import { encodeJsonAsValue, readAllFields } from "../src/protocol/struct.js"
 import { OPENCODE_1_TOOL_DIALECT, OPENCODE_2_TOOL_DIALECT, toolsToDescriptors } from "../src/protocol/tools.js"
 import { historyCoverage } from "../src/replay-safety.js"
 import { HELD_CALL_CANCELLED_REASON } from "../src/step-order.js"
+import { callScope } from "../src/call-id.js"
 import { sessionManager, type CursorSession, type Frame } from "../src/session.js"
 import { sessionFixture } from "./session-fixture.js"
 import { withTempHostCache } from "./host-cache.js"
@@ -120,7 +121,7 @@ const replyText = (writes: Uint8Array[], id: number) =>
 
 async function answer(session: CursorSession, call: Extract<Part, { type: "tool-call" }>, execId: number, extra: Record<string, unknown> = {}) {
   expect(await deliverContinuationResults(session, [{
-    sessionId: session.sessionId, execId, toolCallId: call.toolCallId, toolName: call.toolName, output: "done", ...extra,
+    sessionId: callScope(session), execId, toolCallId: call.toolCallId, toolName: call.toolName, output: "done", ...extra,
   }])).toBe(session)
 }
 
@@ -257,6 +258,8 @@ describe("model order in a step that changes a file", () => {
     await answer(f.session, toolCalls(f.parts)[1]!, 3)
     await f.run()
     expect(toolCalls(f.parts).map((call) => call.toolName)).toEqual(["read", "edit", "bash"])
+    // A call keeps the id of the Run that asked for it, also one held back for a later step.
+    expect(toolCalls(f.parts).map((call) => call.toolCallId)).toEqual([1, 3, 2].map((id) => `cursor_${f.session.sessionId}-r2_${id}`))
     await answer(f.session, toolCalls(f.parts)[2]!, 2)
     expect(replyOrder(f.writes)).toEqual([1, 3, 2])
   })

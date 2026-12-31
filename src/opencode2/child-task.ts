@@ -1,3 +1,4 @@
+import { hostCallId, pendingScope } from "../call-id.js"
 import type { ChildTasks } from "../child-task.js"
 import { openChildTranscript, runtimeRootFromContext } from "../runtime-files.js"
 import { sessionManager } from "../session.js"
@@ -32,7 +33,7 @@ export function captureChildLaunch(parent: string, callID: string, value: unknow
   for (const [exec, pending] of session.pending) {
     if (pending.state !== "pending" || pending.bridged || pending.toolName !== "subagent"
       || (pending.resultField !== "subagent_result" && pending.resultField !== "mcp_result")
-      || `cursor_${session.sessionId}_${exec}` !== callID) continue
+      || hostCallId(pendingScope(session, pending), exec) !== callID) continue
     // Repeated notifications cannot redirect an already matched launch.
     if (pending.resultMetadata?.hostChildID !== undefined) return pending.resultMetadata.hostChildID === id
     pending.resultMetadata = {

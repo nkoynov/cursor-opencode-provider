@@ -348,6 +348,7 @@ import {
   wrappedHostNote,
 } from "./protocol/host-tail-note.js"
 import { logMemory } from "./memory-log.js"
+import { callScope, hostCallId, pendingForResult, pendingScope, scopeSessionId } from "./call-id.js"
 import {
   clearPersistedConversationState,
   hydrateConversationState,
@@ -1419,7 +1420,7 @@ export function lostRunUnrebuildable(run: LostRun, completed: ReadonlySet<string
   if (answered) return `provider-answered-exec id=${answered.id}`
   const state = structuredClone(run.replaySafety ?? {})
   const interrupted = state.attempt ?? {}
-  const pass = new AttemptReplaySafety(run.sessionId, state)
+  const pass = new AttemptReplaySafety(run.scope, state)
   state.attempt = interrupted
   for (const frame of run.heldFrames) {
     let payload: Uint8Array
@@ -3018,7 +3019,7 @@ async function doStreamImpl(
         `continuation: ${trailingToolResults.length} interrupted trailing tool result(s) [${ids}] ` +
           `heldRun=${describeHeldRunLoss(trailingToolResults)} — rebasing fresh Run`,
       )
-      const lostRuns = [...new Set(trailingToolResults.map((result) => result.sessionId))]
+      const lostRuns = [...new Set(trailingToolResults.map((result) => scopeSessionId(result.sessionId)))]
         .flatMap((sessionId) => sessionManager.lostRun(sessionId) ?? [])
       for (const run of lostRuns) await settleLostRunFrames(run)
       const now = Date.now()
@@ -3073,7 +3074,7 @@ async function doStreamImpl(
         recovery: { kind: "rebase", ...(steeredPrompt ? { steer: true } : {}) }, isolate: admission.sideRun,
       })
       // The seed holds OpenCode's copy of any promoted steer. A host retry finds the lost Run again, but no record of it.
-      for (const run of new Set(trailingToolResults.map((result) => result.sessionId))) handOverEarlySteers(sessionKey, run, undefined)
+      for (const run of new Set(trailingToolResults.map((result) => scopeSessionId(result.sessionId)))) handOverEarlySteers(sessionKey, run, undefined)
       for (const { replaySafety } of lostRuns) {
         const attempt = replaySafety?.attempt
         if (attempt?.appendedInjections) attempt.appendedInjections = attempt.appendedInjections.filter(({ kind }) => kind !== "steer")
@@ -3100,7 +3101,7 @@ async function doStreamImpl(
       const lifecycleCall = !computeAllowTools(incomingTools.length, callOptions.toolChoice)
         && !isCompactionCall(callOptions, sessionKey)
         && !historicalResults.some((result) =>
-          result.sessionId === busyPrior?.sessionId && busyPrior.pending.has(result.execId))
+          busyPrior !== undefined && pendingForResult(busyPrior, result) !== undefined)
       // The parent can finish while we fetch the credential. Keep the helper
       // decision made at admission and also protect a newly held parent.
       if (reducedHelper || (busyPrior && (
@@ -3946,14 +3947,14 @@ export function applyExecControl(session: CursorSession, control: Record<string,
     return
   }
   if (dropHeldExec(session.stepOrder, id)) {
-    forgetHeldExec(session.replaySafety, session.sessionId, id)
+    forgetHeldExec(session.replaySafety, callScope(session), id)
     trace(`exec control: Cursor aborted held execId=${id} (${where}) sessionId=${session.sessionId} — it will not run`)
     return
   }
   const pending = session.pending.get(id)
   // Interaction answers share the pending map under their own ids, never an exec's.
   const marked = pending !== undefined && isOwedCursorExec(pending) && sessionManager.markExecAborted(session, id)
-  if (marked) markWithdrawnHostExec(session.replaySafety ??= {}, session.sessionId, id)
+  if (marked) markWithdrawnHostExec(session.replaySafety ??= {}, pendingScope(session, pending!), id)
   trace(
     `exec control: Cursor aborted execId=${id} (${where}) sessionId=${session.sessionId} ` +
       `${marked ? "— no result will be written for it" : "— not an exec the host still owes"}`,
@@ -5350,9 +5351,7 @@ export function shouldIsolateInSessionHelper(
   const prior = sessionManager.findOpenByOpenCodeSessionId(openCodeSessionId)
   // A Run the host stopped has no helpers: the next request is the user's.
   if (!prior || prior.closed || prior.hostInterrupted) return false
-  if (historicalResults.some(result =>
-    result.sessionId === prior.sessionId && prior.pending.has(result.execId),
-  )) return false
+  if (historicalResults.some(result => pendingForResult(prior, result) !== undefined)) return false
   return isProperCatalogSubset(incomingTools, prior.toolCatalog ?? [])
 }
 
@@ -5441,9 +5440,9 @@ export async function preparePriorSessionForFreshTurn(
     return "none"
   }
 
-  const stepExecs = new Set(prior.pending.keys())
+  const step = [...prior.pending]
   const settledBridged = sessionManager.settleBridgedPending(prior)
-  const settledExecs = new Set([...stepExecs].filter((execId) => !prior.pending.has(execId)))
+  const settledStep = { sessionId: prior.sessionId, pending: new Map(step.filter(([execId]) => !prior.pending.has(execId))) }
   if (settledBridged > 0) {
     trace(
       `fresh turn: settled ${settledBridged} bridged pending on prior session ${prior.sessionId} ` +
@@ -5468,11 +5467,9 @@ export async function preparePriorSessionForFreshTurn(
 
   if (prior.closed) return "none"
 
-  const historicalStep = (opts?.toolResults ?? []).filter((result) => result.sessionId === prior.sessionId
-    && (prior.pending.has(result.execId) || settledExecs.has(result.execId)))
-    // A follow-up Run counts its execs from 0 again, so an earlier call of the turn can have the same id.
-    .filter((result, index, all) => all.map((other) => other.execId).lastIndexOf(result.execId) === index)
-  const hasPendingResults = historicalStep.some((result) => prior.pending.has(result.execId))
+  const historicalStep = (opts?.toolResults ?? []).filter((result) =>
+    pendingForResult(prior, result) ?? pendingForResult(settledStep, result))
+  const hasPendingResults = historicalStep.some((result) => pendingForResult(prior, result))
   if (hasPendingResults) {
     trace(`fresh turn: delivering historical tool results on prior session ${prior.sessionId}`)
     // Delivery picks the pending results and takes the notes from the whole
@@ -5582,8 +5579,8 @@ export async function cancelPendingExecsForFreshTurn(
     // instead kept the old Run alive beside the new Run on the same
     // conversation, with nothing left to close it.
     synthetic.push({
-      toolCallId: pending.toolCallId ?? `cursor_${session.sessionId}_${execId}`,
-      sessionId: session.sessionId,
+      toolCallId: pending.toolCallId ?? hostCallId(pendingScope(session, pending), execId),
+      sessionId: pendingScope(session, pending),
       execId,
       toolName: pending.toolName ?? "unknown",
       output: reason,
@@ -6585,7 +6582,7 @@ async function deliverContinuationResultsNow(
   } = {},
 ): Promise<CursorSession | undefined> {
   const pendingResults = trailingToolResults.filter(
-    (r) => r.sessionId === session.sessionId && session.pending.has(r.execId),
+    (r) => pendingForResult(session, r) !== undefined,
   )
   trace(
     `continuation: ${trailingToolResults.length} trailing tool result(s), ` +
@@ -6599,7 +6596,7 @@ async function deliverContinuationResultsNow(
   let deliveredResults = 0
   for (const original of pendingResults) {
     const r = original.error === "" ? { ...original, error: "OpenCode tool execution failed" } : original
-    const claim = sessionManager.claim(session.sessionId, r.execId)
+    const claim = sessionManager.claim(r.sessionId, r.execId)
     if ("kind" in claim) {
       if (claim.kind === "deliverable") {
         throw new CursorProtocolError("Cursor continuation claim remained unclaimed")
@@ -6668,7 +6665,7 @@ async function deliverContinuationResultsNow(
           if (typeof interactionId !== "number" || typeof planUri !== "string" || !planUri.trim()) {
             throw new CursorProtocolError("Bridged CreatePlan write lost its interaction identity")
           }
-          const receiptHostCallId = `cursor_${session.sessionId}_${r.execId}`
+          const receiptHostCallId = hostCallId(r.sessionId, r.execId)
           // A parallel refusal can close the execution gate while the host
           // is still writing. Only the writer knows whether the save failed.
           planWrite = r.error !== undefined || r.interrupted || r.refusal
@@ -6943,7 +6940,7 @@ async function deliverContinuationResultsNow(
       // already arrived before the host call. Only a real reply needs an ack.
       if (outcome.framesWritten > 0 || replyDeferred) markCheckpointMissingToolResults(session, true)
       if (outcome.framesWritten > 0) {
-        const exec = session.replaySafety?.execs?.find(exec => exec.sessionId === session.sessionId && exec.id === r.execId)
+        const exec = session.replaySafety?.execs?.find(exec => exec.sessionId === r.sessionId && exec.id === r.execId)
         const metadata = pending.resultMetadata
         const interactionCallId = pending.resultField === ASK_QUESTION_RESULT_FIELD ? metadata?.askQuestionToolCallId
           : pending.resultField === SWITCH_MODE_RESULT_FIELD ? metadata?.switchModeToolCallId
@@ -7954,7 +7951,7 @@ export function continuationAfterEarlySteers(
   // A later call of the step, deferred or still without its exec, would run after a message the model already sees.
   // An exec without a display id is ordered under its own id.
   const answeredCalls = new Set(results.flatMap((result) => {
-    const pending = held.pending.get(result.execId)
+    const pending = pendingForResult(held, result)
     return pending && resultFinishesToolCall(held, pending)
       ? [pending.displayCallId, held.stepOrder?.execs.get(result.execId)?.callId]
       : []
@@ -8385,6 +8382,7 @@ export async function pump(
     order = session.stepOrder ??= createStepOrder()
     toolStep = { listed: undefined, resolved: new Set(), hostCalls: 0, booked: false }
     announcedCalls.clear()
+    replaySafety.startRun(callScope(session))
   }
   /** The held exec whose frame this iteration handles. */
   let released: HeldExec<Frame, ParsedExecRequest> | undefined
@@ -8442,7 +8440,7 @@ export async function pump(
     planTurnCancellationRequested
     || !!session.planReviewDeclined
     || isHostAgentHandoffPending(session.openCodeSessionId, session.sessionId)
-  const replaySafety = new AttemptReplaySafety(session.sessionId, session.replaySafety ??= {})
+  const replaySafety = new AttemptReplaySafety(callScope(session), session.replaySafety ??= {})
   /** The error a Connect end-of-stream frame carries; without one the Run was cut off. */
   const endStreamFailure = (frame: Frame): CursorProviderError => {
     let payload = ""
@@ -9303,7 +9301,7 @@ export async function pump(
             ...(queuedPlan.planPath ? { planPath: queuedPlan.planPath } : {}),
           },
         )
-        const reviewToolCallId = `cursor_${session.sessionId}_${reviewExecId}`
+        const reviewToolCallId = hostCallId(callScope(session), reviewExecId)
         const input = reviewTool === "question"
           ? (queuedPlan.questionInput ?? createPlanApprovalQuestionInput(queuedPlan.planPath))
           : {}
@@ -10031,7 +10029,7 @@ export async function pump(
             )
             if (callId) replaySafety.claimBridgedCall(callId)
             replaySafety.recordHostCall(execId, callId)
-            const toolCallId = `cursor_${session.sessionId}_${execId}`
+            const toolCallId = hostCallId(callScope(session), execId)
             const input = JSON.stringify(bridged.args ?? {})
             trace(
               `display BRIDGED tool-call toolCallId=${toolCallId} toolName=${bridged.toolName} ` +
@@ -10161,7 +10159,7 @@ export async function pump(
         replaySafety.markBarrier("non-control-exec", esmId)
         openModelStep()
         const displayCallId = extractExecDisplayCallId(esm)
-        const orderedCallId = displayCallId ?? `cursor_${session.sessionId}_${esmId}`
+        const orderedCallId = displayCallId ?? hostCallId(callScope(session), esmId)
         // A refused exec is final for its announced row and its ordered call, on every refusal path.
         const rejectExec = async (parsed: ParsedExecRequest, reason: string, label: string) => {
           const row = earlyRows.claim(displayCallId)
@@ -10540,7 +10538,7 @@ export async function pump(
               displayCallId,
               inputImage,
             )
-            const toolCallId = `cursor_${session.sessionId}_${parsed.id}`
+            const toolCallId = hostCallId(callScope(session), parsed.id)
             trace(
               `exec: binary write STAGED toolCallId=${toolCallId} ` +
                 `requested=${JSON.stringify(binaryWrite.path)} target=${JSON.stringify(target)} ` +
@@ -10660,11 +10658,11 @@ export async function pump(
             } else {
               replaySafety.markBarrier("visible-tool-row")
               safeEnqueue({ type: "tool-input-end", id: boundEarly.toolCallId } as V3Part)
-              sessionManager.bindToolCall(boundEarly.toolCallId, session.sessionId, parsed.id)
+              sessionManager.bindToolCall(boundEarly.toolCallId, callScope(session), parsed.id)
               earlyToolCallId = boundEarly.toolCallId
             }
           }
-          const built = buildToolCallPart(parsed, session.sessionId)
+          const built = buildToolCallPart(parsed, callScope(session))
           const tc = earlyToolCallId ? { ...built, toolCallId: earlyToolCallId } : built
           if (
             parsed.resultField === "shell_stream"
@@ -10896,7 +10894,7 @@ export async function pump(
             askQuestionToolCallId: ask.toolCallId,
           },
         )
-        const toolCallId = `cursor_${session.sessionId}_${execId}`
+        const toolCallId = hostCallId(callScope(session), execId)
         const input = JSON.stringify(askQuestionToolInput(ask.args))
         trace(
           `interaction_query: BRIDGED ask_question id=${handled.id} toolCallId=${toolCallId} ` +
@@ -10964,7 +10962,7 @@ export async function pump(
             switchModeBridgeKind: bridgeKind,
           },
         )
-        const toolCallId = `cursor_${session.sessionId}_${execId}`
+        const toolCallId = hostCallId(callScope(session), execId)
         const input = JSON.stringify(switchModeToolInput())
         trace(
           `interaction_query: BRIDGED switch_mode id=${handled.id} toolCallId=${toolCallId} ` +
@@ -10998,7 +10996,7 @@ export async function pump(
           const planPath = typeof plan.planPath === "string" ? plan.planPath.trim() : ""
           const markdown = typeof plan.markdown === "string" ? plan.markdown : ""
           const writeExecId = session.nextBridgedExecId++
-          const writeToolCallId = `cursor_${session.sessionId}_${writeExecId}`
+          const writeToolCallId = hostCallId(callScope(session), writeExecId)
           const after = plan.persistence.afterWrite
           const recorded = recordPlanOperation(session.openCodeSessionId, {
             interactionId: handled.id,
@@ -11107,7 +11105,7 @@ export async function pump(
               : {}),
           },
         )
-        const stageToolCallId = `cursor_${session.sessionId}_${stageExecId}`
+        const stageToolCallId = hostCallId(callScope(session), stageExecId)
         trace(
           `interaction_query: BRIDGED create_plan id=${handled.id} bridge=${plan.bridge.kind} ` +
             `hostTool=${plan.toolName} stageToolCallId=${stageToolCallId} ` +
@@ -11489,7 +11487,7 @@ export async function decodeTrailingToolImages(
   let remaining = Math.min(MAX_CURSOR_IMAGE_INPUT_BYTES, Math.max(0, maxBytes))
   for (const result of results) {
     signal?.throwIfAborted()
-    const pending = result.sessionId === session.sessionId ? session.pending.get(result.execId) : undefined
+    const pending = pendingForResult(session, result)
     if (result.error || !result.media?.length || !pending || pending.bridged
       || (pending.resultField !== "read_result" && pending.resultField !== "mcp_result")) {
       decoded.push(result)
@@ -11553,7 +11551,7 @@ function heldRunTakesSteers(
   if (sessionManager.isActivelyPumping(held) || isProperCatalogSubset(guard.incomingTools, held.toolCatalog ?? [])) return false
   const heldModel = held.cacheDiagnostics?.modelId
   if (heldModel !== undefined && heldModel !== guard.wireModelId) return false
-  if (results.some((r) => r.sessionId !== held.sessionId || held.pending.get(r.execId)?.state !== "pending")) return false
+  if (results.some((r) => pendingForResult(held, r)?.state !== "pending")) return false
   const answered = new Set(results.map((r) => r.execId))
   for (const execId of held.pending.keys()) if (!answered.has(execId)) return false
   return !results.some(isInterruptedToolResult)

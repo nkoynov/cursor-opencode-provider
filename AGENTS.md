@@ -383,6 +383,11 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   delivery or abort. Open prompts and descendant activity renew held leases;
   running tools extend them up to four hours from their own start, never shorten
   a lease. Shared cross-copy state must be versioned plain data.
+- Fork: Cursor counts exec ids from 0 on every Run, and `replaceStream` opens
+  further Runs on one session. Build and match host call ids only through
+  `src/call-id.ts` (`callScope`: `<session>`, then `<session>-r2`), never from
+  `session.sessionId`: a result belongs to a pending call by scope and exec id.
+  A pending call keeps the scope it was registered under.
 - While tools run, `readHeldRun` answers KV/exec control and queues other frames
   in order for the pump. Recheck queued aborts after registering their exec.
   Preserve iterator ownership across timeouts and handoffs.
