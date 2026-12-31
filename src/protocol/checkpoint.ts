@@ -24,7 +24,7 @@ const occupancyGuards = new Map<string, OccupancyGuard>()
 export function setCheckpoint(conversationId: string, bytes: Uint8Array, observation: OccupancyObservation = {}): void {
   if (!conversationId || bytes.length === 0) return
   // Copy so later mutations of the decode buffer can't corrupt the store.
-  byConversationId.set(conversationId, Uint8Array.from(bytes))
+  byConversationId.set(conversationId, new Uint8Array(bytes))
   const current = decodeConversationTokenDetails(bytes)
   if (!current) {
     // A reset this checkpoint consumes must outlive the Run: a resumed Run has no media of its own.

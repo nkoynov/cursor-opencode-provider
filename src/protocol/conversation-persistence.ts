@@ -219,9 +219,9 @@ export function conversationCacheFilePath(cacheDir: string, sessionKey: string):
 function cloneConversation(value: PersistedConversation): PersistedConversation {
   return {
     ...value,
-    checkpoint: value.checkpoint ? Uint8Array.from(value.checkpoint) : undefined,
-    ...(value.occupancyCheckpoint ? { occupancyCheckpoint: Uint8Array.from(value.occupancyCheckpoint) } : {}),
-    blobs: value.blobs.map((blob) => ({ id: blob.id, data: Uint8Array.from(blob.data) })),
+    checkpoint: value.checkpoint ? new Uint8Array(value.checkpoint) : undefined,
+    ...(value.occupancyCheckpoint ? { occupancyCheckpoint: new Uint8Array(value.occupancyCheckpoint) } : {}),
+    blobs: value.blobs.map((blob) => ({ id: blob.id, data: new Uint8Array(blob.data) })),
     requestContext: structuredClone(value.requestContext),
     toolCatalog: structuredClone(value.toolCatalog),
     postCompactionRebase: value.postCompactionRebase,
@@ -288,7 +288,7 @@ function readBlob(encoded: Uint8Array): ConversationBlobSnapshot {
     }
   }
   if (!id || id.length === 0 || !blobData) throw new Error("incomplete blob")
-  return { id: bytesToHex(id), data: Uint8Array.from(blobData) }
+  return { id: bytesToHex(id), data: new Uint8Array(blobData) }
 }
 
 function readTool(data: Uint8Array): OpencodeToolDef {
@@ -436,7 +436,7 @@ function decodeProtobuf(data: Uint8Array): PersistedConversation {
         break
       case 5:
         if (wireType !== 2) throw new Error("invalid checkpoint")
-        checkpoint = Uint8Array.from(reader.bytes())
+        checkpoint = new Uint8Array(reader.bytes())
         break
       case 6:
         if (wireType !== 2) throw new Error("invalid blob")
@@ -492,7 +492,7 @@ function decodeProtobuf(data: Uint8Array): PersistedConversation {
         break
       case 18:
         if (wireType !== 2) throw new Error("invalid occupancy checkpoint")
-        occupancyCheckpoint = Uint8Array.from(reader.bytes())
+        occupancyCheckpoint = new Uint8Array(reader.bytes())
         break
       case 19:
         if (wireType !== 0) throw new Error("invalid session edits deny marker")

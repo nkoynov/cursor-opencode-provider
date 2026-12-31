@@ -66,6 +66,7 @@
 
 ### Fixed
 
+- Conversation data from Cursor and from saved conversations is copied in one go. With `Uint8Array.from`, Bun copied it byte by byte, which stopped every session for up to 50 ms per MB.
 - A conversation whose last turn is saved leaves memory after 15 minutes without a Run and is read back before its next one. Until now every conversation, images included, stayed in memory until the process ended, several GB in a day on a busy OpenCode 2 server. Without its snapshot, which expires 24 hours after the last save, it goes on from host history, as after a restart. A conversation with no checkpoint, or whose last save was of a turn in progress, is kept.
 - OpenCode 2.7: a scheduled turn that ends without a reply is no longer asked for text. OpenCode 2.7 takes the finish used until now for an empty answer
 - A scheduled turn no longer ends without a reply when a background report came in after one of its tool calls and an OpenCode plugin had wrapped it in `<system-update>`. A subagent's question could go unanswered that way
