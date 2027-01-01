@@ -1,7 +1,7 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { scopeSessionId } from "./call-id.js"
 import { errorMessage, trace } from "./debug.js"
-import { hostMessageId, messageSentSince, sentMessageSince } from "./host-message-ids.js"
+import { hostMessageId, sentMessageSince } from "./host-message-ids.js"
 import { earlySteerRecords, forgetEarlySteerOfInbox, type EarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
 import { processShared } from "./process-shared.js"
@@ -181,19 +181,6 @@ export function startsAtStoppedRequest(sessionKey: string | undefined, conversat
   }
 }
 
-/**
- * Whether a Run from the checkpoint of the latest Stop takes along a message the user sent after it: in the text of a
- * failed request (`carried`), or as a picture, which goes out again until a checkpoint holds it.
- */
-export function carriesLaterMessage(sessionKey: string, prompt: Prompt, carried = ""): boolean {
-  const at = stoppedBySession().get(sessionKey)?.at ?? Infinity
-  return prompt.some((message) => {
-    if (message.role !== "user" || !messageSentSince(sessionKey, hostMessageId(message), at)) return false
-    const text = message.content.find((part) => part.type === "text")?.text
-    return filesOf(message).some((file) => file.image) || (!!text && carried.includes(text))
-  })
-}
-
 /** Whether the user stopped the latest turn and has sent nothing since. */
 export function isTurnStopped(sessionKey: string | undefined): boolean {
   const record = sessionKey ? stoppedBySession().get(sessionKey) : undefined
@@ -322,7 +309,9 @@ function openRequestText(before: "message" | "notice"): string {
     + (before === "message"
       ? "Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), "
         + "answers a question about it, or makes no sense without it."
-      : "The user has sent nothing since; what follows is only a notice. Leave it until the user asks for it.")
+      // A failed message can go along with the notice, as text or as a picture. This is true with and without one.
+      : "What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. "
+        + "Only such a message can bring that request back; the notice can't.")
 }
 
 function stoppedMessagesText(messages: StoppedMessages): string {

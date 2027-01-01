@@ -337,7 +337,8 @@ const startsFrom = () => [...requests.at(-1)!.conversation_state!.slice(0, 3)]
 const OPEN = "The user stopped you before you had answered what they last asked above. Do not carry it out just because it is unanswered. "
 const HELD = `${OPEN}Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), `
   + "answers a question about it, or makes no sense without it."
-const HELD_NOTICE = `${OPEN}The user has sent nothing since; what follows is only a notice. Leave it until the user asks for it.`
+const HELD_NOTICE = `${OPEN}What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. `
+  + "Only such a message can bring that request back; the notice can't."
 const block = (text: string) => `<stopped_request>\n${text}\n</stopped_request>\n\n`
 
 describe("a request the user stopped", () => {
@@ -1641,41 +1642,40 @@ describe("a request the user stopped", () => {
       told(/What is two plus two\?/)
     })
 
-    it.each(["text", "picture", "stopped"] as const)("lets a report's Run answer the failed message it carries, unless that was stopped too (%s)", async (what) => {
+    const shot: Message = { role: "user", content: [{ type: "file", mediaType: "image/png", filename: "shot.png", data: PNG }] }
+    const report: Message = { role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: PDF }] }
+    const earlier = user('<background-result kind="shell" id="sh_2" state="completed" command="test">\nTESTS-OK\n</background-result>')
+    it.each([
+      ["a message that failed", sum, "failtext", true],
+      ["a picture that failed", shot, "failtext", true],
+      ["a message sent before the Stop and delivered after it, that failed", sum, "waited", true],
+      ["a message stopped too", sum, "stop", false],
+      ["a message undone", sum, "undone", false],
+      ["a message the safety filter took back", sum, "switch", false],
+      ["a picture the safety filter took back", shot, "switch", true],
+      ["a document that failed", report, "failtext", false],
+      ["an earlier report that failed", earlier, "failtext", true],
+    ] as const)("is named to a report in the same words whatever goes along with it (%s)", async (_, between, does, goesAlong) => {
+      if (does === "switch") modelId = "claude-opus-5-5"
+      if (does === "waited") noteSentMessage(SESSION, hosted(between).id)
       await stopEarly()
-      const next: Message = what === "picture" ? { role: "user", content: [{ type: "file", mediaType: "image/png", filename: "shot.png", data: PNG }] } : sum
-      const asked = [...HELLO, essay, next]
-      if (what === "stopped") await stop(asked, "text")
-      else {
-        runs[2] = "failtext"
-        await turn(asked).catch(() => undefined)
-      }
-      await turn([...asked, assistant("Some text"), NOTE])
-      expect(startsFrom()).toEqual([...checkpoint(102)])
-      told(/BUILD-OK/, what === "stopped" ? HELD_NOTICE : HELD)
-      expect(live().rest.includes("What is two plus two?")).toBe(what === "text")
-      expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length ?? 0).toBe(what === "picture" ? 1 : 0)
-    })
-
-    it.each(["undone", "undone after some text", "taken back", "a document", "another report", "sent elsewhere"] as const)("tells a report to leave it when none of the user's later messages go along (%s)", async (what) => {
-      if (what === "taken back") modelId = "claude-opus-5-5"
-      await stopEarly()
-      const document: Message = { role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: PDF }] }
-      const other = user('<background-result kind="shell" id="sh_2" state="completed" command="test">\nTESTS-OK\n</background-result>')
-      const next = what === "a document" ? document : what === "another report" ? other : sum
-      const asked = [...HELLO, essay, next]
+      const asked = [...HELLO, essay, between]
       let said = ""
-      if (what === "sent elsewhere") noteSentMessage(SESSION, "msg_elsewhere")
-      else runs[2] = what === "undone" ? "fail" : what === "taken back" ? "switch" : "failtext"
-      if (runs[2]) await turn(asked, undefined, (text) => { said += text }).catch(() => undefined)
-      await turn([...(what.startsWith("undone") || what === "sent elsewhere" ? [...HELLO, essay] : [...asked, assistant(said)]), NOTE])
+      if (does === "stop") await stop(asked, "text")
+      else {
+        runs[2] = does === "switch" ? "switch" : "failtext"
+        await turn(asked, undefined, (text) => { said += text }).catch(() => undefined)
+      }
+      await turn([...(does === "undone" ? [...HELLO, essay] : [...asked, assistant(said || "Some text")]), NOTE])
       expect(startsFrom()).toEqual([...checkpoint(102)])
       told(/BUILD-OK/, HELD_NOTICE)
-      expect(live().rest.includes("TESTS-OK")).toBe(what === "another report")
-      expect(live().rest).not.toContain("What is two plus two?")
+      const carried = between === shot
+        ? requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length === 1
+        : /What is two plus two\?|TESTS-OK/.test(live().rest)
+      expect(carried).toBe(goesAlong)
     })
 
-    it("is no message of the user's to a report when its own picture goes along again", async () => {
+    it("is named to a report in the same words when its own picture goes along again", async () => {
       ending = "checkpoint"
       const asked = user("What is this?", { type: "file", mediaType: "image/png", filename: "shot.png", data: PNG })
       await turn([user("Hello")])

@@ -82,6 +82,8 @@ const everStopped = new Map<string, number>()
 const liveAgain = new Set<string>()
 let stops = 0
 const everResumed = new Set<string>()
+/** In the turn that ran when another copy heard of an earlier Stop. */
+const heardLate = new Set<string>()
 /** What the host listed for the latest call. */
 let listed: readonly Entry[] = []
 /** Mid-turn messages the host lists only later. */
@@ -174,13 +176,12 @@ function serve(stream: http2.ServerHttp2Stream): void {
         // One that the host sent again after the Stop, and that then failed, was not stopped there.
         const turn = openTurns.get(key)
         const open = [...turn?.ids ?? []].filter((id) => (everStopped.get(id) ?? 0) > turn!.stops)
-        // A failed message of the user's can go along with a report: its words, or a picture Cursor doesn't have yet.
-        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw"
-          || (!entry.note && (live.has(entry.name!) || (images.includes(entry.name!) && !base?.has(entry.name!)))))
-        const says = !text.includes(OPEN) ? "nothing" : text.includes("what follows is only a notice") ? "a notice follows" : "a message follows"
+        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
+        const says = !text.includes(OPEN) ? "nothing" : text.includes("What follows is a notice") ? "a notice follows" : "a message follows"
         const should = open.length === 0 ? "nothing" : asks ? "a message follows" : "a notice follows"
         if (!unclearTurns.has(key) && (action.summarize_action ? open.length > 0 : asked && says !== should)) {
-          openFaults.push(`OPEN-REQUEST${open.some((id) => everResumed.has(id)) ? "-RESUMED" : ""} run${run.id} open=[${open}] asks=${asks} `
+          const limit = open.some((id) => everResumed.has(id)) ? "-RESUMED" : open.length === 0 && [...turn?.ids ?? []].some((id) => heardLate.has(id)) ? "-LATE" : ""
+          openFaults.push(`OPEN-REQUEST${limit} run${run.id} open=[${open}] asks=${asks} `
             + (action.summarize_action ? "summarized in place" : `says ${says}`))
         }
         if (action.summarize_action && holdsSummary) continue
@@ -249,6 +250,7 @@ beforeEach(() => {
   unclearTurns.clear()
   everStopped.clear()
   everResumed.clear()
+  heardLate.clear()
   early.clear()
   openFaults = []
   liveAgain.clear()
@@ -342,8 +344,6 @@ class Sequence {
   private stoppedAt = 0
   /** Listed again without its answer after an undo. */
   private readonly unanswered = new Set<string>()
-  /** In the turn that ran when another copy heard of an earlier Stop. */
-  private readonly heardLate = new Set<string>()
   /** Sent again when the host delivered it after the Stop, though Cursor may have saved it before. */
   private readonly delivered = new Set<string>()
   /** The host delivers by itself what waited at the Stop. */
@@ -448,7 +448,7 @@ class Sequence {
         if (marks) this.fault("OWN-MARKED", at)
         continue
       }
-      if (marks > stopped + taken + having("forgotten")) this.fault(wanted ? "WANTED-MARKED" : stopped ? "STOPPED-TWICE" : any(this.heardLate) ? "FAILED-MARKED-LATE" : "ANSWERED-OR-FAILED-MARKED", at)
+      if (marks > stopped + taken + having("forgotten")) this.fault(wanted ? "WANTED-MARKED" : stopped ? "STOPPED-TWICE" : any(heardLate) ? "FAILED-MARKED-LATE" : "ANSWERED-OR-FAILED-MARKED", at)
       // Cursor has a picture sent before. A Run that goes on with the turn may have the request in its history.
       const goesFurther = !turn.first || turn.resumed || turn.retried
       if (lives + (goesFurther ? times(seeded, name) : 0) < wanted && !((same[0]!.file || goesFurther) && holds)) {
@@ -463,7 +463,7 @@ class Sequence {
       if (!run.base && times(seeded, name) > same.length - having("stopped")) this.fault("STOPPED-UNMARKED", at)
       if (!turn.asks && times(told, name) && !states.includes("open")) this.fault("WAKE-TOLD", at)
       if (turn.asks && !holds && (pictures || times(run.images, name)) + times(live, name) + times(seeded, name) + marks < having("stopped", "open")) {
-        this.fault(having("open") ? any(this.heardLate) ? "FAILED-LOST-LATE" : "FAILED-LOST" : "STOPPED-MISSING", at)
+        this.fault(having("open") ? any(heardLate) ? "FAILED-LOST-LATE" : "FAILED-LOST" : "STOPPED-MISSING", at)
       }
       // Cursor may hold another message with the same words.
       if (holds && times(told, name) && !this.shared.has(name)) {
@@ -559,7 +559,7 @@ class Sequence {
       const running = call(this.history, undefined, (text) => { said += text }).then((toolCall) => { ended = { toolCall } }, (error) => { ended = { error } })
       // Another copy of the package hears of the Stop before this turn only now.
       if (late && step === 0) {
-        for (const entry of this.history) if (entry.status === "open" || entry.status === "waiting") this.heardLate.add(entry.id)
+        for (const entry of this.history) if (entry.status === "open" || entry.status === "waiting") heardLate.add(entry.id)
         this.kept.clear()
         void notifyHostInterrupt(SESSION, "user", this.stoppedAt)
       }
@@ -895,7 +895,7 @@ const REPORTED: Array<{ why: string; is: RegExp }> = [
   { why: "a compaction stopped after its import leaves Cursor with the stopped request, and it is told once more", is: /^TOLD-THOUGH-HELD-IMPORTED/ },
   { why: "stopped again after a Resume, it is told although Cursor holds it from before", is: /^TOLD-THOUGH-HELD-RESUMED/ },
   { why: "a report's turn left out the stopped request and was answered, and a later Resume doesn't bring it back", is: /^RESUMED-LOST-ANSWERED/ },
-  { why: "limit: another copy hears late of a Stop during a compaction, and a failed request counts as stopped", is: /^FAILED-MARKED-LATE/ },
+  { why: "limit: another copy hears late of a Stop during a compaction, and a failed request counts as stopped", is: /^(FAILED-MARKED|OPEN-REQUEST)-LATE/ },
   { why: "a report's turn left out the stopped request and failed behind some text, and a Resume doesn't bring it back", is: /^RESUMED-LOST-FAILED/ },
 ]
 

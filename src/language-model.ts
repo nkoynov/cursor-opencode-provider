@@ -265,7 +265,6 @@ import {
   resetLostRequestsForTests,
 } from "./lost-request.js"
 import {
-  carriesLaterMessage,
   endTurnMessages,
   isStoppedMessage,
   isStoppedToolStep,
@@ -4668,9 +4667,7 @@ async function startSession(
   const runStart = { liveStart: continueInterruptedTurn ? prompt.length : fallbackReply?.turnStart ?? liveStart, checkpoint: conversationState }
   if (sessionKey && computesLiveTurn && !ephemeralRun && !resuming) {
     // Only now: the request remembered above is saved, and must stay the user's own text.
-    // A wake can carry a message that failed since the Stop, which still wants its answer.
-    const follows = asked.length > 0 || carriesLaterMessage(sessionKey, prompt, carriedRequest) ? "message" : "notice"
-    const open = startsAtStoppedRequest(sessionKey, conversationId, conversationState) ? follows : undefined
+    const open = startsAtStoppedRequest(sessionKey, conversationId, conversationState) ? asked.length > 0 ? "message" : "notice" : undefined
     const note = stoppedRequestNote(takeStoppedMessages(sessionKey, prompt, { ...runStart, tell: asked.length > 0, rebuilds: !!recovery }), open)
     if (note) {
       // "." stands for a message with only a picture or a file, unless the user typed it.
