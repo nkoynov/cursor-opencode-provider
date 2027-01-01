@@ -4672,8 +4672,9 @@ async function startSession(
     const open = startsAtStoppedRequest(sessionKey, conversationId, conversationState) ? follows : undefined
     const note = stoppedRequestNote(takeStoppedMessages(sessionKey, prompt, { ...runStart, tell: asked.length > 0, rebuilds: !!recovery }), open)
     if (note) {
-      // "." stands for a message with only a picture or a file.
-      userText = userText === "." ? note : `${note}\n\n${userText}`
+      // "." stands for a message with only a picture or a file, unless the user typed it.
+      const typed = asked.some(({ content }) => Array.isArray(content) && content.some((part) => part.type === "text" && part.text === "."))
+      userText = userText === "." && !typed ? note : `${note}\n\n${userText}`
       trace(`stopped request: told this Run of it sessionKey=${sessionKey} conversationId=${conversationId} chars=${note.length}`)
     }
     // The reply that accepts another model stands for the request it stopped at.

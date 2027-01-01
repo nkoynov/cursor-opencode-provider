@@ -1705,6 +1705,12 @@ describe("a request the user stopped", () => {
       }
     })
 
+    it("is named before a message that is only a dot, which stays", async () => {
+      await stopEarly()
+      await turn([...HELLO, essay, user(".")])
+      told(/^\.(\s|$)/)
+    })
+
     it.each(["fails", "is stopped"] as const)("is named again when the next message %s before Cursor saved it", async (how) => {
       await stopEarly()
       const next = [...HELLO, essay, sum]
@@ -1756,6 +1762,31 @@ describe("a request the user stopped", () => {
       await stopEarly()
       await turn([...HELLO, essay, sum])
       expect(live().block).toBe(open ? block(HELD) : "")
+    })
+
+    it.each([["next message", sum, undefined], ["side question", user("btw what is 2+2?"), BTW], ["report", NOTE, undefined]] as const)("is none after a Stop during a tool (%s)", async (_, next, cursor) => {
+      ending = "checkpoint"
+      await turn([user("Hello")])
+      const [call, result] = (await holdNotes([...HELLO, user("Read the notes")])).slice(-2)
+      await interrupt()
+      await settleRunSavesForTests()
+      const [part] = result!.content as Array<{ toolCallId: string }>
+      const text = "Tool execution interrupted"
+      const interrupted = { role: "tool", content: [{ ...part, output: { type: "error-text", value: text },
+        providerOptions: { cursor: { opencodeToolResult: { callID: part!.toolCallId, status: "error", failure: { type: "aborted", text } } } } }] } as unknown as Message
+      await turn([...HELLO, user("Read the notes"), call!, interrupted, next], cursor)
+      expect(requests).toHaveLength(3)
+      expect(live()).toMatchObject({ block: "", rest: expect.stringContaining((next.content[0] as { text: string }).text) })
+      const { conversation_state: state, action } = requests[2]!
+      if (cursor) {
+        // A side question behind a tool step gets the host's history, where the request is marked.
+        expect(state?.length ?? 0).toBe(0)
+        expect(seedText(action.user_message_action)).toMatch(/<stopped_request>[^]*<message>\nRead the notes\n<\/message>/)
+        expect(seedText(action.user_message_action)).not.toContain(OPEN)
+      } else {
+        expect(startsFrom()).toEqual([...checkpoint(102)])
+        notTold()
+      }
     })
 
     it("is one also when the checkpoint came before the Stop, and not when the turn can't be read", async () => {
