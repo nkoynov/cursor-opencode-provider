@@ -58,7 +58,7 @@ test("helper isolation contracts accept this tree and flag each missed bug by wh
         "parent-finishes-during-lookup", "Run 1 leaves the parent conversation"],
       [language, languageSource, "const replayHelper = sideRun", "const replayHelper = false",
         "summary-retry-same-seed", "helper retry resends the same seed"],
-      [session, sessionSource, "return this.sideRunIds.has(result.sessionId);",
+      [session, sessionSource, "return this.sideRunIds.has(scopeSessionId(result.sessionId));",
         "return false;", "late-helper-result-isolated", "parent conversation stays bound"],
     ] as const
     for (const [file, source, before, after, scenario, claim] of mutations) {

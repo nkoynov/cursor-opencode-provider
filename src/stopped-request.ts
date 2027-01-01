@@ -1,4 +1,5 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+import { scopeSessionId } from "./call-id.js"
 import { hostMessageId, sentMessageSince } from "./host-message-ids.js"
 import { earlySteerRecords, forgetEarlySteerOfInbox, type EarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
@@ -172,7 +173,7 @@ export function isStoppedMessage(sessionKey: string | undefined, id: string | un
 /** Whether these are results of a turn the user stopped. */
 export function isStoppedToolStep(sessionKey: string | undefined, results: ReadonlyArray<{ sessionId: string }>): boolean {
   const runs = sessionKey ? stoppedBySession().get(sessionKey)?.runs : undefined
-  return !!runs && results.some((result) => runs.includes(result.sessionId))
+  return !!runs && results.some((result) => runs.includes(scopeSessionId(result.sessionId)))
 }
 
 type Located = { id: string; message: Message; live: boolean; sent: Sent }

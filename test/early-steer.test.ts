@@ -1243,6 +1243,143 @@ describe("a steer sent while Cursor waits inside a step", () => {
     }, 30_000)
   }
 
+  for (const ends of ["a compaction", "a new message"] as const) {
+    it(`answers a follow-up Run's waiting call with its own result when ${ends} ends the turn`, async () => {
+      await withModel(`follow-up-ids-${ends.replaceAll(" ", "-")}`, async (model, cacheDir) => {
+        const file = probeFile(cacheDir)
+        const sessionKey = `ses_follow_up_ids_${ends.replaceAll(" ", "_")}`
+        const { first, announce } = await waitingRun(model, sessionKey, {
+          inject: readOnSteer(file),
+          next: (run, message) => {
+            const at = runs.indexOf(run)
+            if (message.run_request && at === 1) {
+              // Cursor counts the follow-up Run's execs from the start again.
+              run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-2" } } })
+            } else if (message.exec_client_message?.read_result) {
+              if (at === 0) completeRead(run)
+              else run.send({ interaction_update: { tool_call_completed: { call_id: "tc-2" } } })
+              endTurn(run, "Read it.")
+            } else if (message.run_request?.action.summarize_action) {
+              run.send({ interaction_update: { summary: { summary: "The user asked to wait for a job and then to read probe.txt twice. It held alpha first and beta later. Nothing else is open." } } })
+              run.send({ conversation_checkpoint_update: Uint8Array.from([0x0a, 0x01, 0x34]) })
+              run.send({ interaction_update: { turn_ended: {} } })
+            } else if (message.run_request) {
+              endTurn(run, "NEXT")
+            }
+          },
+        })
+        const message = announce("Then read probe.txt again.")
+        const firstCall = readCall(await first)
+        const step = readStep(firstCall, file, message.text)
+        const secondCall = readCall(await collect(model, step, sessionKey))
+        expect(secondCall.toolCallId).not.toBe(firstCall.toolCallId)
+        const [, called, answered] = readStep(secondCall, file, "") as [unknown, Prompt[number], Prompt[number]]
+        const second = JSON.parse(JSON.stringify([called, answered]).replace("1: alpha", "1: beta")) as Prompt
+        if (ends === "a compaction") {
+          await model.doGenerate({
+            prompt: [...step, ...second], tools: [], headers: { "x-opencode-session-id": sessionKey },
+            providerOptions: { cursor: { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" } },
+          })
+        } else {
+          await collect(model, [...step, ...second, assistant("Read it."), user("Next?")], sessionKey)
+        }
+        const read = (run: FakeRun) => run.received.flatMap((m) => m.exec_client_message?.read_result?.success?.content ?? [])
+        expect(read(runs[0]!)).toEqual(["alpha\n"])
+        expect(read(runs[1]!)).toEqual(["beta\n"])
+      })
+    }, 30_000)
+  }
+
+  it("rebuilds a turn whose follow-up Run was lost while it waited, with each call's own result", async () => {
+    await withModel("follow-up-lost", async (model, cacheDir) => {
+      const file = probeFile(cacheDir)
+      const sessionKey = "ses_follow_up_lost"
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: readOnSteer(file),
+        next: (run, message) => {
+          const at = runs.indexOf(run)
+          if (message.run_request && at === 1) {
+            run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-2" } } })
+          } else if (message.exec_client_message?.read_result) {
+            completeRead(run)
+            endTurn(run, "Read it.")
+          } else if (message.run_request) endTurn(run, "REBUILT")
+        },
+      })
+      const message = announce("Then read probe.txt again.")
+      const step = readStep(readCall(await first), file, message.text)
+      const secondCall = readCall(await collect(model, step, sessionKey))
+      const lost = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
+      runs[1]!.end()
+      await waitUntil(() => !!lost.closed)
+      const [, called, answered] = readStep(secondCall, file, "") as [unknown, Prompt[number], Prompt[number]]
+      const second = JSON.parse(JSON.stringify([called, answered]).replace("1: alpha", "1: beta")) as Prompt
+      expect(textOf(await collect(model, [...step, ...second], sessionKey))).toBe("REBUILT")
+      const seed = userText(runs[2]!)
+      expect(seed.indexOf("1: alpha")).toBeGreaterThan(-1)
+      expect(seed.indexOf("1: beta")).toBeGreaterThan(seed.indexOf("1: alpha"))
+    })
+  }, 30_000)
+
+  it("leaves a follow-up Run's waiting call to its own result when a tool-less helper call carries the history", async () => {
+    await withModel("follow-up-helper", async (model, cacheDir) => {
+      const file = probeFile(cacheDir)
+      const sessionKey = "ses_follow_up_helper"
+      const { first, announce } = await waitingRun(model, sessionKey, {
+        inject: readOnSteer(file),
+        next: (run, message) => {
+          const at = runs.indexOf(run)
+          if (message.run_request && at === 1) {
+            run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-2" } } })
+          } else if (message.exec_client_message?.read_result) {
+            if (at === 0) completeRead(run)
+            else run.send({ interaction_update: { tool_call_completed: { call_id: "tc-2" } } })
+            endTurn(run, "Read it.")
+          } else if (message.run_request) endTurn(run, "TITLE")
+        },
+      })
+      const message = announce("Then read probe.txt again.")
+      const step = readStep(readCall(await first), file, message.text)
+      const secondCall = readCall(await collect(model, step, sessionKey))
+      const held = sessionManager.findOpenByOpenCodeSessionId(sessionKey)!
+      const read = () => runs[1]!.received.flatMap((m) => m.exec_client_message?.read_result?.success?.content ?? [])
+
+      expect(textOf(await collect(model, [...step, user("Write a title.")], sessionKey, []))).toBe("TITLE")
+      expect(held.closed).toBe(false)
+      expect(held.pending.size).toBe(1)
+      expect(read()).toEqual([])
+
+      const [, called, answered] = readStep(secondCall, file, "") as [unknown, Prompt[number], Prompt[number]]
+      const second = JSON.parse(JSON.stringify([called, answered]).replace("1: alpha", "1: beta")) as Prompt
+      expect(textOf(await collect(model, [...step, ...second], sessionKey))).toBe("Read it.")
+      expect(read()).toEqual(["beta\n"])
+    })
+  }, 30_000)
+
+  it("goes on with a session whose history repeats an id from before ids were unique", async () => {
+    await withModel("old-ids", async (model, cacheDir) => {
+      const file = probeFile(cacheDir)
+      const sessionKey = "ses_old_ids"
+      const call = { toolCallId: "cursor_00000000-0000-4000-8000-000000000001_1", input: JSON.stringify({ path: file }) }
+      const step = readStep(call, file, "Then read it again.")
+      const second = JSON.parse(JSON.stringify(step.slice(1, 3)).replace("1: alpha", "1: beta")) as Prompt
+      const history = [...step, ...second]
+      onRun = (run, message) => {
+        if (message.run_request && runs.indexOf(run) === 0) {
+          run.send({ exec_server_message: { id: 1, exec_id: "exec-1", read_args: { path: file, tool_call_id: "tc-3" } } })
+        } else if (message.exec_client_message?.read_result) endTurn(run, "DONE")
+      }
+      const next = readCall(await collect(model, history, sessionKey))
+      const seed = userText(runs[0]!)
+      expect(seed.indexOf("1: alpha")).toBeGreaterThan(-1)
+      expect(seed.indexOf("1: beta")).toBeGreaterThan(seed.indexOf("1: alpha"))
+      const third = JSON.parse(JSON.stringify(readStep(next, file, "").slice(1, 3)).replace("1: alpha", "1: gamma")) as Prompt
+      expect(textOf(await collect(model, [...history, ...third], sessionKey))).toBe("DONE")
+      expect(runs).toHaveLength(1)
+      expect(runs[0]!.received.flatMap((m) => m.exec_client_message?.read_result?.success?.content ?? [])).toEqual(["gamma\n"])
+    })
+  }, 30_000)
+
   it("rebuilds the next turn from host history when the user stops before Cursor took a promoted steer", async () => {
     await withModel("stop", async (model, cacheDir) => {
       const file = probeFile(cacheDir)

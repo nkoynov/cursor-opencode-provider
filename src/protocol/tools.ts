@@ -27,6 +27,7 @@ import {
 } from "../shell-timeout.js"
 import { normalizeOpencodeQuestionArgs } from "./ask-question.js"
 import { normalizeOpencodeTodoArgs } from "../todo-store.js"
+import { hostCallId } from "../call-id.js"
 
 // Exec variant field number whose reply is the server-initiated request_context
 // probe (ExecServerMessage #10 → ExecClientMessage #10). request/result share a
@@ -4117,13 +4118,13 @@ function encodeShellStream(
 
 export function buildToolCallPart(
   execMsg: ParsedExecRequest,
-  sessionId: string,
+  scope: string,
 ): { toolCallId: string; toolName: string; input: string } {
-  // Tag the toolCallId with the originating session's id so the result-bearing
+  // Tag the toolCallId with the originating Run's `callScope` so the result-bearing
   // doStream call can disambiguate the Run stream — Cursor resets exec ids per
-  // stream, so two concurrent conversations would otherwise collide on `id`.
+  // stream, so two Runs would otherwise collide on `id`.
   return {
-    toolCallId: `cursor_${sessionId}_${execMsg.id}`,
+    toolCallId: hostCallId(scope, execMsg.id),
     toolName: execMsg.toolName,
     // LanguageModelV3ToolCall.input is a *stringified* JSON object. The AI SDK
     // does `input.trim()` before JSON.parse; emitting a plain object crashes
@@ -4138,7 +4139,7 @@ export function buildToolCallPart(
 export function parseExecIdFromToolCallId(
   toolCallId: string,
 ): { sessionId: string; execId: number } | undefined {
-  // Format: cursor_<sessionId>_<execId>. sessionId may itself contain
+  // Format: cursor_<callScope>_<execId>. The scope may itself contain
   // underscores (e.g. UUIDs), so anchor on the trailing _<digits>.
   const match = toolCallId.match(/^cursor_(.+)_(\d+)$/)
   if (!match) return undefined

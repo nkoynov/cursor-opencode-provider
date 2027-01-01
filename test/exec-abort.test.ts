@@ -304,6 +304,7 @@ describe("Cursor's exec abort (ExecServerControlMessage.abort)", () => {
 describe("a lost held Run's queued exec aborts", () => {
   const lostRun = (heldFrames: Frame[]): LostRun => ({
     sessionId: "run-1",
+    scope: "run-1",
     requestContext: {},
     replaySafety: {
       execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1", id: 2, callId: "second", host: true }],
@@ -345,6 +346,21 @@ describe("a lost held Run's queued exec aborts", () => {
     expect(lostRunUnrebuildable({ ...run, heldFrames: [execAbort(2)] }, completed)).toBeUndefined()
     expect(lostRunUnrebuildable({ ...run, heldFrames: [execAbort(1)] }, completed)).toBe("aborted-host-exec")
     manager.dispose()
+  })
+
+  it("tells a lost follow-up Run's queued exec from the first Run's with the same id", () => {
+    const run: LostRun = {
+      ...lostRun(shell(1, "queued")),
+      scope: "run-1-r2",
+      replaySafety: {
+        execs: [{ sessionId: "run-1", id: 1, callId: "first", host: true }, { sessionId: "run-1-r2", id: 0, callId: "second", host: true }],
+        announcedCalls: ["first", "second"],
+      },
+      owedExecIds: new Set([0]),
+    }
+    expect(lostRunUnrebuildable(run, new Set(["run-1:1", "run-1-r2:0"]))).toBeUndefined()
+    // The same id twice on one Run still can't be told apart.
+    expect(lostRunUnrebuildable({ ...run, heldFrames: shell(0, "queued") }, new Set(["run-1:1", "run-1-r2:0"]))).toBe("repeated-exec-id")
   })
 
   it("refuses an exec control frame of any other shape", () => {
