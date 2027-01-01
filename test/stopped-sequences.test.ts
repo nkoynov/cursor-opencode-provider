@@ -172,7 +172,7 @@ function serve(stream: http2.ServerHttp2Stream): void {
         runs.push(run)
         openedAt = stops
         const live = new Set(unmarked(text)), from = liveFrom(listed)
-        const own = listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && live.has(entry.name!))))
+        const own = listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && entry.status !== "stopped" && entry.status !== "carried" && (live.has(entry.name!) || images.includes(entry.name!)))))
         // A report's Run can carry a failed message: its words, or a picture Cursor doesn't have yet.
         const carried = listed.filter((entry) => !entry.note && (live.has(entry.name!) || (images.includes(entry.name!) && !base?.has(entry.name!))))
         run.requested = (own.length > 0 ? own : carried).map(({ id }) => id)
@@ -180,10 +180,10 @@ function serve(stream: http2.ServerHttp2Stream): void {
         // One that the host sent again after the Stop, and that then failed, was not stopped there.
         const turn = lastTurns.get(key), stop = everStopped.get(turn?.id ?? "")?.find((each) => each.stops > turn!.stops)
         const open = !!stop && !stop.answered
-        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
+        const asks = listed.some((entry) => entry.id === "btw") || own.length > 0
         const says = !text.includes(OPEN) ? "nothing" : text.includes("What follows is a notice") ? "a notice follows" : "a message follows"
         // Told with its text instead, where its latest try started from a checkpoint that held it before.
-        const named = open && !!turn!.name && marked(text).includes(turn!.name)
+        const named = open && listed.some((entry) => entry.id === turn!.id) && marked(text).includes(turn!.name!)
         const should = !open || (named && says === "nothing") ? "nothing" : asks ? "a message follows" : "a notice follows"
         if (!unclearTurns.has(key) && (action.summarize_action ? open : asked && says !== should)) {
           const limit = open && turn!.stops < (everResumed.get(turn!.id!) ?? 0) ? "-RESUMED" : !open && heardLate.has(turn?.id ?? "") ? "-LATE" : ""
@@ -780,17 +780,19 @@ class Sequence {
     if (op === "quick") {
       // Two Stops while Cursor still ends the first Run.
       this.request()
-      script = ["hold"]
+      script = [plan.unseen ? "holdtext" : "hold"]
+      let said = ""
       const from = runs.length
       const list = () => ({ entries: [...this.history], states: this.history.map((entry) => entry.status) })
       const turnOf = { asks: true, first: true, resumed: false, afterStop: false, label }
       const asked = list()
-      const first = call(this.history).catch(() => undefined)
-      await waitUntil(() => runs.length > from && !!runs.at(-1)!.acted && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+      const first = call(this.history, undefined, (text) => { said += text }).catch(() => undefined)
+      await waitUntil(() => runs.length > from && !!runs.at(-1)!.acted && (!plan.unseen || said !== "") && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
       drain = 40
       ending = plan.ending
       await this.interrupt()
       await Bun.sleep(2)
+      if (said) this.add(assistant(said))
       this.request()
       this.check(runs[from]!, asked.entries, asked.states, turnOf)
       const then = runs.length

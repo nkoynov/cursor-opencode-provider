@@ -46,7 +46,7 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "thinks"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "heldon" | "thinks" | "blank"> = []
 let toolResults = 0
 let injected = 0
 let modelId = "composer-2.5"
@@ -159,13 +159,14 @@ beforeAll(async () => {
           if (["text", "answer", "failtext", "gated"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           if (does === "saved") void save(id)
+          if (does === "blank") send({ interaction_update: { text_delta: { text: "\n\n" } } })
           if (does === "thinks") for (const update of [{ thinking_delta: { text: "Let me think about it." } }, { thinking_completed: {} }]) send({ interaction_update: update })
           if (does === "savedfail" || does === "savedquiet") void save(id).then(() => {
             if (does === "savedfail") send({ interaction_update: { text_delta: { text: "Some text" } } })
             stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           })
           if (does === "cut") setTimeout(() => stream.end(), 5)
-          if (does === "tool" || does === "held" || does === "heldlate") {
+          if (does === "tool" || does === "held" || does === "heldlate" || does === "heldon") {
             if (does === "heldlate") send({ conversation_checkpoint_update: checkpoint(100 + id) })
             send({ exec_server_message: { id: 1, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes" } } })
             if (does === "tool") setTimeout(() => stream.end(), 60)
@@ -192,6 +193,7 @@ beforeAll(async () => {
           stored.get(message.kv_client_message.id ?? 0)?.()
         } else if (message.exec_client_message) {
           toolResults++
+          if (does === "heldon") send({ interaction_update: { tool_call_completed: { call_id: "notes", tool_call: { tool_call_id: "notes", read_tool_call: { result: { success: { content: "NOTES" } } } } } } })
         } else if (message.conversation_action?.inject_context_action) {
           injected++
           lastInjection = message.conversation_action.inject_context_action.injection_id
@@ -272,6 +274,7 @@ afterAll(async () => {
 })
 
 async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unknown>, onText?: (text: string) => unknown) {
+  got = []
   handledBy.cacheHttp2SessionForTests(ORIGIN, client)
   const model = handledBy.createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     nativeMedia: { pdfModels: ["composer-2.5"] } })
@@ -282,7 +285,6 @@ async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unkno
     tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
   let call: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
-  got = []
   stopReading = () => reader.cancel()
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
     got.push(step.value.type)
@@ -336,6 +338,13 @@ const live = (index = requests.length - 1) => {
 const toolStep = (call: Awaited<ReturnType<typeof turn>>): LanguageModelV3Prompt => [
   { role: "assistant", content: [{ type: "tool-call", toolCallId: call!.toolCallId, toolName: call!.toolName, input: JSON.parse(call!.input) }] },
   { role: "tool", content: [{ type: "tool-result", toolCallId: call!.toolCallId, toolName: call!.toolName, output: { type: "text", value: "NOTES" } }] }]
+/** A tool's result as OpenCode lists it after a Stop during the tool. */
+const interrupted = (result: Message): Message => {
+  const [part] = result.content as Array<{ toolCallId: string }>
+  const text = "Tool execution interrupted"
+  return { role: "tool", content: [{ ...part, output: { type: "error-text", value: text },
+    providerOptions: { cursor: { opencodeToolResult: { callID: part!.toolCallId, status: "error", failure: { type: "aborted", text } } } } }] } as unknown as Message
+}
 const NOTE = user('<background-result kind="shell" id="sh_1" state="completed" command="make">\nBUILD-OK\n</background-result>')
 const COMPACTION = { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }
 const SUMMARIZED = user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`)
@@ -1767,10 +1776,10 @@ describe("a request the user stopped", () => {
       }
     })
 
-    it("is named before a message that is only a dot, which stays", async () => {
+    it.each([".", ". ", " ."])("is named before a message that is only a dot, which stays (%p)", async (dot) => {
       await stopEarly()
-      await turn([...HELLO, essay, user(".")])
-      told(/^\.(\s|$)/)
+      await turn([...HELLO, essay, user(dot)])
+      told(/^\s?\.(\s|$)/)
     })
 
     it.each(["fails", "is stopped"] as const)("is named again when the next message %s before Cursor saved it", async (how) => {
@@ -1837,12 +1846,12 @@ describe("a request the user stopped", () => {
       expect(seedText(requests[2]!.action.user_message_action)).toMatch(/<stopped_request>[^]*<message>\nWrite the essay\n<\/message>/)
     })
 
-    it("is one when the host got only reasoning", async () => {
+    it.each([["thinks", "reasoning-delta"], ["blank", "text-delta"]] as const)("is one when the host got only reasoning or empty lines (%s)", async (does, part) => {
       ending = "checkpoint"
       await turn([user("Hello")])
-      runs[1] = "thinks"
+      runs[1] = does
       const running = turn([...HELLO, essay]).catch(() => undefined)
-      await waitUntil(() => got.includes("reasoning-delta"))
+      await waitUntil(() => got.includes(part))
       await interrupt()
       await running
       await turn([...HELLO, essay, sum])
@@ -1858,7 +1867,7 @@ describe("a request the user stopped", () => {
       await waitUntil(() => requests.length === 2 && !!sessionManager.findOpenByOpenCodeSessionId(SESSION) && (does === "silent" || got.includes("text-delta")))
       await stopReading!()
       await running
-      await interrupt()
+      await settleRunSavesForTests()
       await turn([...HELLO, essay, ...(does === "text" ? [assistant("Some text")] : []), sum])
       expect(startsFrom()).toEqual([...checkpoint(102)])
       expect(live().block).toBe(does === "silent" ? block(HELD) : "")
@@ -1876,17 +1885,19 @@ describe("a request the user stopped", () => {
         await stop(asked, "silent")
       } else {
         fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
-        runs[1] = ending === "eof" ? "heldlate" : "held"
-        asked.push(...toolStep(await turn(asked)))
-        const running = what === "tool before it went on" ? turn(asked).catch(() => undefined) : undefined
+        const goesOn = what === "tool before it went on"
+        runs[1] = ending === "eof" ? "heldlate" : goesOn ? "heldon" : "held"
+        const [call, result] = toolStep(await turn(asked))
+        asked.push(call!, goesOn ? result! : interrupted(result!))
+        const running = goesOn ? turn(asked).catch(() => undefined) : undefined
         if (running) await waitUntil(() => toolResults > 0)
         await interrupt()
         await running
         await settleRunSavesForTests()
       }
       await turn([...asked, sum])
-      expect(live().block).not.toContain(OPEN)
-      expect(seedText(requests.at(-1)!.action.user_message_action)).not.toContain(OPEN)
+      expect(startsFrom()).toEqual([...checkpoint(what === "text of its first try" ? 103 : 102)])
+      notTold()
     })
 
     it.each([["next message", sum, undefined], ["side question", user("btw what is 2+2?"), BTW], ["report", NOTE, undefined]] as const)("is none after a Stop during a tool (%s)", async (_, next, cursor) => {
@@ -1895,11 +1906,7 @@ describe("a request the user stopped", () => {
       const [call, result] = (await holdNotes([...HELLO, user("Read the notes")])).slice(-2)
       await interrupt()
       await settleRunSavesForTests()
-      const [part] = result!.content as Array<{ toolCallId: string }>
-      const text = "Tool execution interrupted"
-      const interrupted = { role: "tool", content: [{ ...part, output: { type: "error-text", value: text },
-        providerOptions: { cursor: { opencodeToolResult: { callID: part!.toolCallId, status: "error", failure: { type: "aborted", text } } } } }] } as unknown as Message
-      await turn([...HELLO, user("Read the notes"), call!, interrupted, next], cursor)
+      await turn([...HELLO, user("Read the notes"), call!, interrupted(result!), next], cursor)
       expect(requests).toHaveLength(3)
       expect(live()).toMatchObject({ block: "", rest: expect.stringContaining((next.content[0] as { text: string }).text) })
       const { conversation_state: state, action } = requests[2]!
@@ -2180,6 +2187,29 @@ describe("a request the user stopped", () => {
       begins([poem], first, true)
       noteCheckpointedMessages(SESSION, second)
       stopTurnMessages(SESSION, 11)
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
+    it("is unanswered when it came after one whose Run had shown some answer and failed", () => {
+      begins([essay], first)
+      noteTurnRun(SESSION, "essay-run")
+      noteAnswered(SESSION, "essay-run")
+      begins([essay, poem], first)
+      noteTurnRun(SESSION, "both-run")
+      stopTurnMessages(SESSION, 11)
+      noteCheckpointedMessages(SESSION, second, "both-run")
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
+    it("is unanswered when sent during a report's Run that came after a failed answer", () => {
+      begins([essay], first)
+      noteTurnRun(SESSION, "essay-run")
+      noteAnswered(SESSION, "essay-run")
+      begins([], first)
+      noteTurnRun(SESSION, "report-run")
+      sent(true)
+      stopTurnMessages(SESSION, 11)
+      noteCheckpointedMessages(SESSION, second, "report-run")
       expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
     })
 

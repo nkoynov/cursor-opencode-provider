@@ -98,7 +98,7 @@ export function noteTurnMessages(sessionKey: string, own: readonly Message[], in
   }
   setBounded(turns(), sessionKey, {
     at: input.at, checkpointKey: key, messages, runs: input.goesOn ? turn?.runs ?? [] : [],
-    ...(turn?.answered && (own.length === 0 || own.some((message) => turn.messages.has(hostMessageId(message) ?? ""))) ? { answered: true } : {}),
+    ...(turn?.answered && (own.length === 0 ? input.goesOn : own.every((message) => turn.messages.has(hostMessageId(message) ?? ""))) ? { answered: true } : {}),
   })
 }
 
