@@ -73,10 +73,10 @@ let checkpoints = 0
 const held = new Map<string, ReadonlySet<string>>()
 /** The newest message of the user's in each checkpoint's last turn, and how many Stops there had been when its Run began. */
 const lastTurns = new Map<string, { id?: string; name?: string; stops: number }>()
-/** Those of a Run that only goes on with a turn from the history: whose request it is isn't clear here. */
+/** Those of a Run that only goes on with a turn from the history, or carries a request the host no longer lists: whose it is isn't clear here. */
 const unclearTurns = new Set<string>()
-/** What the user stopped and has not resumed, undone or not, by the latest Stop that hit it, and whether the host had got some answer. */
-const everStopped = new Map<string, { stops: number; answered: boolean }>()
+/** What the user stopped and has not resumed, undone or not, by each Stop that hit it, and whether the host had got some answer then. */
+const everStopped = new Map<string, Array<{ stops: number; answered: boolean }>>()
 /** Text or a tool call of their turn reached the host. */
 const answered = new Set<string>()
 /** Sent live since that Stop. */
@@ -123,7 +123,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
     latest = Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255)
     const key = Buffer.from(latest).toString("hex")
     held.set(key, new Set(run.knows))
-    if (run.text.startsWith("Continue the interrupted turn") && !listed.some((entry) => entry.status === "waiting")) unclearTurns.add(key)
+    if ((run.text.startsWith("Continue the interrupted turn") && !listed.some((entry) => entry.status === "waiting"))
+      || (run.requested.length === 0 && unmarked(run.text).some((name) => name.startsWith("REQ")))) unclearTurns.add(key)
     if (!run.summarizes && !importing) {
       const id = run.requested.at(-1)
       lastTurns.set(key, { id, name: listed.find((entry) => entry.id === id)?.name ?? [...early].find(([, other]) => other === id)?.[0], stops: openedAt })
@@ -177,8 +178,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
         run.requested = (own.length > 0 ? own : carried).map(({ id }) => id)
         const key = Buffer.from(latest ?? []).toString("hex")
         // One that the host sent again after the Stop, and that then failed, was not stopped there.
-        const turn = lastTurns.get(key), stop = everStopped.get(turn?.id ?? "")
-        const open = !!stop && stop.stops > turn!.stops && !stop.answered
+        const turn = lastTurns.get(key), stop = everStopped.get(turn?.id ?? "")?.find((each) => each.stops > turn!.stops)
+        const open = !!stop && !stop.answered
         const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
         const says = !text.includes(OPEN) ? "nothing" : text.includes("What follows is a notice") ? "a notice follows" : "a message follows"
         // Told with its text instead, where its latest try started from a checkpoint that held it before.
@@ -314,7 +315,7 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
 const noteStopped = (entries: readonly Entry[]) => {
   for (const { id, status, atHost } of entries) {
     if (atHost || status === "stopped" || status === "carried") {
-      if (!everStopped.has(id) || liveAgain.delete(id)) everStopped.set(id, { stops, answered: answered.has(id) })
+      if (!everStopped.has(id) || liveAgain.delete(id)) everStopped.set(id, [...everStopped.get(id) ?? [], { stops, answered: answered.has(id) }])
     } else if (status === "waiting") {
       if (everStopped.has(id) && !liveAgain.has(id)) answered.delete(id)
       liveAgain.add(id)

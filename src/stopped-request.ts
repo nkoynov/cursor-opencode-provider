@@ -43,8 +43,8 @@ type Turn = {
 type Stopped = Turn & {
   /** The model has heard of no message of the user's since the latest Stop. */
   latest: boolean
-  /** Those of them whose turn had answered before the Stop. */
-  answeredRuns: string[]
+  /** Those of them whose turn had a message of the user's and no answer at the Stop. */
+  openRuns: string[]
   /** The checkpoint left by the latest turn with a message of the user's that was stopped before any answer. */
   leftKey?: string
 }
@@ -102,9 +102,10 @@ export function noteTurnMessages(sessionKey: string, own: readonly Message[], in
   })
 }
 
-export function noteAnswered(sessionKey: string): void {
+/** A Run stopped before can still close a row it had opened. */
+export function noteAnswered(sessionKey: string, run: string): void {
   const turn = turns().get(sessionKey)
-  if (turn) turn.answered = true
+  if (turn?.runs.includes(run)) turn.answered = true
 }
 
 /** A turn whose call waits for Cursor to end a stopped Run: a Stop meanwhile is about it. */
@@ -147,7 +148,7 @@ export function stopTurnMessages(sessionKey: string, stoppedAt: number, begunBef
   setBounded(stoppedBySession(), sessionKey, {
     at: stoppedAt, checkpointKey: turn.checkpointKey, messages, latest: true,
     runs: [...before?.runs ?? [], ...turn.runs].slice(-MAX_STOPPED),
-    answeredRuns: [...before?.answeredRuns ?? [], ...turn.answered ? turn.runs : []].slice(-MAX_STOPPED),
+    openRuns: [...before?.openRuns ?? [], ...own.length > 0 && !turn.answered ? turn.runs : []].slice(-MAX_STOPPED),
     ...(leftKey ? { leftKey } : {}),
   })
 }
@@ -165,8 +166,7 @@ export function noteCheckpointedMessages(sessionKey: string | undefined, bytes: 
   if (!sessionKey) return
   const key = checkpointKey(bytes)
   const left = stoppedBySession().get(sessionKey)
-  if (stoppedRun && left && !left.answeredRuns.includes(stoppedRun) && left.checkpointKey !== key
-    && [...left.messages.values()].some((sent) => sent.coming)) left.leftKey = key
+  if (stoppedRun && left?.openRuns.includes(stoppedRun) && left.checkpointKey !== key) left.leftKey = key
   for (const record of [turns().get(sessionKey), left]) {
     if (!record || record.checkpointKey === key) continue
     record.checkpointKey = key
@@ -318,7 +318,7 @@ function openRequestText(before: "message" | "notice"): string {
     + (before === "message"
       ? "Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), "
         + "answers a question about it, or makes no sense without it. "
-        + 'If it could mean either, such as a bare "ok", ask whether they still want it.'
+        + 'If it could mean either, such as a bare "ok", or only a picture or a file that the request had no need of, ask whether they still want it.'
       // A failed message can go along with the notice, as text or as a picture. This is true with and without one.
       : "What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. "
         + "Only such a message can bring that request back; the notice can't.")

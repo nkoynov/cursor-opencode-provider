@@ -345,7 +345,7 @@ const startsFrom = () => [...requests.at(-1)!.conversation_state!.slice(0, 3)]
 const OPEN = "The user stopped you before you had answered what they last asked above. Do not carry it out just because it is unanswered. "
 const HELD = `${OPEN}Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), `
   + "answers a question about it, or makes no sense without it. "
-  + 'If it could mean either, such as a bare "ok", ask whether they still want it.'
+  + 'If it could mean either, such as a bare "ok", or only a picture or a file that the request had no need of, ask whether they still want it.'
 const HELD_NOTICE = `${OPEN}What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. `
   + "Only such a message can bring that request back; the notice can't."
 const block = (text: string) => `<stopped_request>\n${text}\n</stopped_request>\n\n`
@@ -2139,7 +2139,7 @@ describe("a request the user stopped", () => {
       for (const answers of [false, true]) {
         begins([essay], undefined)
         noteTurnRun(SESSION, "essay-run")
-        if (answers) noteAnswered(SESSION)
+        if (answers) noteAnswered(SESSION, "essay-run")
         stopTurnMessages(SESSION, 11)
         noteWaitingTurn(SESSION, [poem], 12)
         stopTurnMessages(SESSION, 13)
@@ -2149,9 +2149,34 @@ describe("a request the user stopped", () => {
       }
     })
 
+    it("is not answered by a part of the Run stopped before it", () => {
+      begins([essay], undefined)
+      noteTurnRun(SESSION, "essay-run")
+      stopTurnMessages(SESSION, 11)
+      noteWaitingTurn(SESSION, [poem], 12)
+      noteAnswered(SESSION, "essay-run")
+      noteTurnMessages(SESSION, [poem], { at: 12, checkpoint: first, goesOn: false })
+      noteTurnRun(SESSION, "poem-run")
+      noteAnswered(SESSION, "essay-run")
+      stopTurnMessages(SESSION, 13)
+      noteCheckpointedMessages(SESSION, second, "poem-run")
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
+    it("is not in a checkpoint of a Run that is none of its turn's", () => {
+      begins([essay], undefined)
+      noteTurnRun(SESSION, "essay-run")
+      stopTurnMessages(SESSION, 11)
+      noteCheckpointedMessages(SESSION, first, "other-run")
+      expect(startsAtStoppedRequest(SESSION, first)).toBe(false)
+      noteCheckpointedMessages(SESSION, second, "essay-run")
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
     it("is unanswered when only the failed message it took along had got some answer", () => {
       begins([essay], first)
-      noteAnswered(SESSION)
+      noteTurnRun(SESSION, "essay-run")
+      noteAnswered(SESSION, "essay-run")
       begins([poem], first, true)
       noteCheckpointedMessages(SESSION, second)
       stopTurnMessages(SESSION, 11)

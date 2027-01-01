@@ -8512,7 +8512,7 @@ export async function pump(
           session.conversationId,
           part as { type: string; delta?: unknown; toolCallId?: unknown },
         )
-        if ((part.type === "text-delta" && part.delta.trim()) || part.type === "tool-input-start" || part.type === "tool-call") noteAnswered(session.openCodeSessionId)
+        if ((part.type === "text-delta" && part.delta.trim()) || part.type === "tool-input-start" || part.type === "tool-call") noteAnswered(session.openCodeSessionId, session.sessionId)
       }
       if (part.type === "tool-call" && switchGuard) {
         openModelStep()
