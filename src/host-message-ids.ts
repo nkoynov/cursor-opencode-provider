@@ -34,6 +34,10 @@ export function sentMessageId(sessionID: string | undefined, id: unknown): strin
   return typeof id === "string" && sessionID && sentMessages().get(sessionID)?.has(id) ? id : undefined
 }
 
+export function messageSentSince(sessionID: string, id: string | undefined, at: number): boolean {
+  return !!id && (sentMessages().get(sessionID)?.get(id) ?? 0) > at
+}
+
 export function sentMessageSince(sessionID: string, at: number): boolean {
   return ([...sentMessages().get(sessionID)?.values() ?? []].at(-1) ?? 0) > at
 }

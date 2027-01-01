@@ -14,6 +14,7 @@ import { peekLostRequest, serializeLostRequest } from "../src/lost-request.js"
 import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
 import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
+import { IDLE_CONVERSATION_MS, isConversationReleased, releaseIdleConversations } from "../src/protocol/conversation-state.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
 import { sessionManager } from "../src/session.js"
@@ -58,7 +59,7 @@ let answer: (() => void) | undefined
 let holdsSummary = false
 /** How long Cursor takes to end a cancelled Run. */
 let slowEnd = 0
-let ending: "eof" | "checkpoint" | "echo" | "ended" = "eof"
+let ending: "eof" | "checkpoint" | "checkpoint+ended" | "echo" | "ended" = "eof"
 /** What the checkpoint of a stopped Run holds of its answer, when not what the Run did. */
 let savedSteps: SavedStep[] | undefined
 /** Cursor never sends the turn the checkpoint names. */
@@ -207,7 +208,10 @@ beforeAll(async () => {
         } else if (message.conversation_action?.cancel_action) {
           if (slowEnd) return void setTimeout(() => stream.end(), slowEnd)
           if (takesLate) send({ interaction_update: { context_injection_state: { injection_id: lastInjection, state: { delivered: { step: 1 } } } } })
-          if (ending === "checkpoint") return void save(100 + id).then(() => stream.end())
+          if (ending.startsWith("checkpoint")) return void save(100 + id).then(() => {
+            if (ending.endsWith("ended")) send({ interaction_update: { turn_ended: {} } })
+            stream.end()
+          })
           if (ending === "ended") send({ interaction_update: { turn_ended: {} } })
           if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
           stream.end()
@@ -1651,6 +1655,55 @@ describe("a request the user stopped", () => {
       told(/BUILD-OK/, what === "stopped" ? HELD_NOTICE : HELD)
       expect(live().rest.includes("What is two plus two?")).toBe(what === "text")
       expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length ?? 0).toBe(what === "picture" ? 1 : 0)
+    })
+
+    it.each(["undone", "undone after some text", "taken back", "a document", "another report", "sent elsewhere"] as const)("tells a report to leave it when none of the user's later messages go along (%s)", async (what) => {
+      if (what === "taken back") modelId = "claude-opus-5-5"
+      await stopEarly()
+      const document: Message = { role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "report.pdf", data: PDF }] }
+      const other = user('<background-result kind="shell" id="sh_2" state="completed" command="test">\nTESTS-OK\n</background-result>')
+      const next = what === "a document" ? document : what === "another report" ? other : sum
+      const asked = [...HELLO, essay, next]
+      let said = ""
+      if (what === "sent elsewhere") noteSentMessage(SESSION, "msg_elsewhere")
+      else runs[2] = what === "undone" ? "fail" : what === "taken back" ? "switch" : "failtext"
+      if (runs[2]) await turn(asked, undefined, (text) => { said += text }).catch(() => undefined)
+      await turn([...(what.startsWith("undone") || what === "sent elsewhere" ? [...HELLO, essay] : [...asked, assistant(said)]), NOTE])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      told(/BUILD-OK/, HELD_NOTICE)
+      expect(live().rest.includes("TESTS-OK")).toBe(what === "another report")
+      expect(live().rest).not.toContain("What is two plus two?")
+    })
+
+    it("is no message of the user's to a report when its own picture goes along again", async () => {
+      ending = "checkpoint"
+      const asked = user("What is this?", { type: "file", mediaType: "image/png", filename: "shot.png", data: PNG })
+      await turn([user("Hello")])
+      await stop([...HELLO, asked], "silent")
+      await turn([...HELLO, asked, NOTE])
+      told(/BUILD-OK/, HELD_NOTICE)
+      expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images).toHaveLength(1)
+    })
+
+    it("is one in a session's first turn too", async () => {
+      ending = "checkpoint"
+      await stop([essay], "silent")
+      await turn([essay, sum])
+      expect(startsFrom()).toEqual([...checkpoint(101)])
+      told(/^What is two plus two\?/)
+    })
+
+    it("is still one when the conversation left memory meanwhile", async () => {
+      ending = "checkpoint+ended"
+      await turn([user("Hello")])
+      await stop([...HELLO, essay], "silent")
+      await settleRunSavesForTests()
+      releaseIdleConversations((key, id) => sessionManager.lastConversationUse(key, id), Date.now() + IDLE_CONVERSATION_MS + 60_000)
+      expect(isConversationReleased(root, SESSION)).toBe(true)
+      expect(getCheckpoint(peekConversationId(SESSION))).toBeUndefined()
+      await turn([...HELLO, essay, sum])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      told(/^What is two plus two\?/)
     })
 
     it("is not what a stopped report's Run left unanswered", async () => {

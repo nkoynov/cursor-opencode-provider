@@ -1,7 +1,7 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { scopeSessionId } from "./call-id.js"
 import { errorMessage, trace } from "./debug.js"
-import { hostMessageId, sentMessageSince } from "./host-message-ids.js"
+import { hostMessageId, messageSentSince, sentMessageSince } from "./host-message-ids.js"
 import { earlySteerRecords, forgetEarlySteerOfInbox, type EarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
 import { processShared } from "./process-shared.js"
@@ -179,6 +179,19 @@ export function startsAtStoppedRequest(sessionKey: string | undefined, conversat
     trace(`stopped request: can't read the last turn sessionKey=${sessionKey} conversationId=${conversationId} err=${errorMessage(error)}`)
     return false
   }
+}
+
+/**
+ * Whether a Run from the checkpoint of the latest Stop takes along a message the user sent after it: in the text of a
+ * failed request (`carried`), or as a picture, which goes out again until a checkpoint holds it.
+ */
+export function carriesLaterMessage(sessionKey: string, prompt: Prompt, carried = ""): boolean {
+  const at = stoppedBySession().get(sessionKey)?.at ?? Infinity
+  return prompt.some((message) => {
+    if (message.role !== "user" || !messageSentSince(sessionKey, hostMessageId(message), at)) return false
+    const text = message.content.find((part) => part.type === "text")?.text
+    return filesOf(message).some((file) => file.image) || (!!text && carried.includes(text))
+  })
 }
 
 /** Whether the user stopped the latest turn and has sent nothing since. */

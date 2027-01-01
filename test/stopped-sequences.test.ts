@@ -82,8 +82,6 @@ const everStopped = new Map<string, number>()
 const liveAgain = new Set<string>()
 let stops = 0
 const everResumed = new Set<string>()
-/** The user has sent a message since the latest Stop of a turn. */
-let sentSince = false
 /** What the host listed for the latest call. */
 let listed: readonly Entry[] = []
 /** Mid-turn messages the host lists only later. */
@@ -176,7 +174,9 @@ function serve(stream: http2.ServerHttp2Stream): void {
         // One that the host sent again after the Stop, and that then failed, was not stopped there.
         const turn = openTurns.get(key)
         const open = [...turn?.ids ?? []].filter((id) => (everStopped.get(id) ?? 0) > turn!.stops)
-        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw") || sentSince
+        // A failed message of the user's can go along with a report: its words, or a picture Cursor doesn't have yet.
+        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw"
+          || (!entry.note && (live.has(entry.name!) || (images.includes(entry.name!) && !base?.has(entry.name!)))))
         const says = !text.includes(OPEN) ? "nothing" : text.includes("what follows is only a notice") ? "a notice follows" : "a message follows"
         const should = open.length === 0 ? "nothing" : asks ? "a message follows" : "a notice follows"
         if (!unclearTurns.has(key) && (action.summarize_action ? open.length > 0 : asked && says !== should)) {
@@ -251,7 +251,6 @@ beforeEach(() => {
   everResumed.clear()
   early.clear()
   openFaults = []
-  sentSince = false
   liveAgain.clear()
   stops = 0
   listed = []
@@ -394,7 +393,6 @@ class Sequence {
     const entry = this.add(file ? { role: "user", content: [{ type: "file", mediaType: "image/png", filename: `${name}.png`, data: Buffer.concat([Buffer.from(PNG, "base64"), Buffer.from(name)]).toString("base64") }] } : user(`Do ${name} now`),
       { name, status: "waiting", file })
     noteSentMessage(SESSION, entry.id)
-    sentSince = true
     return entry
   }
 
@@ -499,13 +497,12 @@ class Sequence {
     this.latest = []
   }
 
-  /** `turn`: not a compaction. */
-  private async interrupt(turn = true): Promise<void> {
+  private async interrupt(): Promise<void> {
     // A Stop counts for the requests made before its millisecond.
     await Bun.sleep(2)
     this.stoppedAt = Date.now()
     this.kept.clear()
-    if (turn) { sentSince = false; stops++ }
+    stops++
     await notifyHostInterrupt(SESSION, "user", this.stoppedAt)
   }
 
@@ -678,7 +675,7 @@ class Sequence {
     importing = holdsSummary = true
     const running = call(this.history.filter((entry) => !entry.atHost), { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).catch(() => undefined).finally(() => { ended = true })
     await waitUntil(() => ended || runs.slice(start).some((run) => run.summarizes))
-    await this.interrupt(false)
+    await this.interrupt()
     await running
     importing = holdsSummary = false
     await settleRunSavesForTests()
