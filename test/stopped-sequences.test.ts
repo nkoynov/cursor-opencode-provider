@@ -73,12 +73,17 @@ let checkpoints = 0
 /** What each checkpoint holds. */
 const held = new Map<string, ReadonlySet<string>>()
 /** The messages of the user's in each checkpoint's last turn, when that has no text and no tool call. */
-const openTurns = new Map<string, ReadonlySet<string>>()
+const openTurns = new Map<string, { ids: ReadonlySet<string>; stops: number }>()
 /** Those of a Run that only goes on with a turn from the history: whose request it is isn't clear here. */
 const unclearTurns = new Set<string>()
-/** What the user stopped and has not resumed, undone or not. */
-const everStopped = new Set<string>()
+/** What the user stopped and has not resumed, undone or not, by the latest Stop that hit it. */
+const everStopped = new Map<string, number>()
+/** Sent live since that Stop. */
+const liveAgain = new Set<string>()
+let stops = 0
 const everResumed = new Set<string>()
+/** The user has sent a message since the latest Stop of a turn. */
+let sentSince = false
 /** What the host listed for the latest call. */
 let listed: readonly Entry[] = []
 /** Mid-turn messages the host lists only later. */
@@ -111,13 +116,15 @@ function serve(stream: http2.ServerHttp2Stream): void {
   let take: (() => void) | undefined
   let steps: SavedStep[] = []
   let requested = new Set<string>()
+  let openedAt = 0
   const save = () => {
     // Short parts are their own ids. The text keeps the turn from being as long as a hash.
-    latest = withTurn(Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255), "A request of the user's, long enough", steps, true).state
+    latest = Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255)
+    if (!run.summarizes) latest = withTurn(latest, "A request of the user's, long enough", steps, true).state
     const key = Buffer.from(latest).toString("hex")
     held.set(key, new Set(run.knows))
     if (run.text.startsWith("Continue the interrupted turn") && !listed.some((entry) => entry.status === "waiting")) unclearTurns.add(key)
-    if (!run.summarizes && !importing && steps.every((step) => step === "reasoning")) openTurns.set(key, new Set(requested))
+    if (!run.summarizes && !importing && steps.every((step) => step === "reasoning")) openTurns.set(key, { ids: new Set(requested), stops: openedAt })
     send({ conversation_checkpoint_update: latest })
   }
   const tell = (text: string) => { steps.push("text"); say(text) }
@@ -162,11 +169,14 @@ function serve(stream: http2.ServerHttp2Stream): void {
         run = { id: runs.length + 1, base, text, seed, images,
           knows: new Set([...base ?? [], ...names(text), ...names(seed), ...images, ...reportsIn(text + seed)]), does: [], injected: 0, acted: false, summarizes: !!action.summarize_action }
         runs.push(run)
+        openedAt = stops
         const live = new Set(unmarked(text)), from = liveFrom(listed)
         requested = new Set(listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && live.has(entry.name!)))).map(({ id }) => id))
         const key = Buffer.from(latest ?? []).toString("hex")
-        const open = [...openTurns.get(key) ?? []].filter((id) => everStopped.has(id))
-        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
+        // One that the host sent again after the Stop, and that then failed, was not stopped there.
+        const turn = openTurns.get(key)
+        const open = [...turn?.ids ?? []].filter((id) => (everStopped.get(id) ?? 0) > turn!.stops)
+        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw") || sentSince
         const says = !text.includes(OPEN) ? "nothing" : text.includes("what follows is only a notice") ? "a notice follows" : "a message follows"
         const should = open.length === 0 ? "nothing" : asks ? "a message follows" : "a notice follows"
         if (!unclearTurns.has(key) && (action.summarize_action ? open.length > 0 : asked && says !== should)) {
@@ -175,7 +185,7 @@ function serve(stream: http2.ServerHttp2Stream): void {
         }
         if (action.summarize_action && holdsSummary) continue
         if (action.summarize_action) { send({ interaction_update: { summary: { summary: SUMMARY } } }); run.knows = new Set(); save(); end() }
-        else if (importing) { say("ok"); save(); end() }
+        else if (importing) { tell("ok"); save(); end() }
         else act()
       } else if (message.exec_client_message) {
         const id = `notes-${run.id}-${execs}`
@@ -241,6 +251,9 @@ beforeEach(() => {
   everResumed.clear()
   early.clear()
   openFaults = []
+  sentSince = false
+  liveAgain.clear()
+  stops = 0
   listed = []
 })
 
@@ -282,7 +295,11 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
 }
 
 const noteStopped = (entries: readonly Entry[]) => {
-  for (const { id, status, atHost } of entries) if (atHost || status === "stopped" || status === "carried") everStopped.add(id)
+  for (const { id, status, atHost } of entries) {
+    if (atHost || status === "stopped" || status === "carried") {
+      if (!everStopped.has(id) || liveAgain.delete(id)) everStopped.set(id, stops)
+    } else if (status === "waiting") liveAgain.add(id)
+  }
 }
 
 /** Where the part of the list begins that has no answer yet. */
@@ -377,6 +394,7 @@ class Sequence {
     const entry = this.add(file ? { role: "user", content: [{ type: "file", mediaType: "image/png", filename: `${name}.png`, data: Buffer.concat([Buffer.from(PNG, "base64"), Buffer.from(name)]).toString("base64") }] } : user(`Do ${name} now`),
       { name, status: "waiting", file })
     noteSentMessage(SESSION, entry.id)
+    sentSince = true
     return entry
   }
 
@@ -459,7 +477,7 @@ class Sequence {
   /** T3's button: an empty message, which the host doesn't list. */
   private resume(): void {
     forgetStoppedMessages(SESSION)
-    for (const id of everStopped) everResumed.add(id)
+    for (const id of everStopped.keys()) everResumed.add(id)
     everStopped.clear()
   }
 
@@ -481,11 +499,13 @@ class Sequence {
     this.latest = []
   }
 
-  private async interrupt(): Promise<void> {
+  /** `turn`: not a compaction. */
+  private async interrupt(turn = true): Promise<void> {
     // A Stop counts for the requests made before its millisecond.
     await Bun.sleep(2)
     this.stoppedAt = Date.now()
     this.kept.clear()
+    if (turn) { sentSince = false; stops++ }
     await notifyHostInterrupt(SESSION, "user", this.stoppedAt)
   }
 
@@ -658,7 +678,7 @@ class Sequence {
     importing = holdsSummary = true
     const running = call(this.history.filter((entry) => !entry.atHost), { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_OPTION]: "hook" }).catch(() => undefined).finally(() => { ended = true })
     await waitUntil(() => ended || runs.slice(start).some((run) => run.summarizes))
-    await this.interrupt()
+    await this.interrupt(false)
     await running
     importing = holdsSummary = false
     await settleRunSavesForTests()

@@ -1637,6 +1637,22 @@ describe("a request the user stopped", () => {
       told(/What is two plus two\?/)
     })
 
+    it.each(["text", "picture", "stopped"] as const)("lets a report's Run answer the failed message it carries, unless that was stopped too (%s)", async (what) => {
+      await stopEarly()
+      const next: Message = what === "picture" ? { role: "user", content: [{ type: "file", mediaType: "image/png", filename: "shot.png", data: PNG }] } : sum
+      const asked = [...HELLO, essay, next]
+      if (what === "stopped") await stop(asked, "text")
+      else {
+        runs[2] = "failtext"
+        await turn(asked).catch(() => undefined)
+      }
+      await turn([...asked, assistant("Some text"), NOTE])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      told(/BUILD-OK/, what === "stopped" ? HELD_NOTICE : HELD)
+      expect(live().rest.includes("What is two plus two?")).toBe(what === "text")
+      expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images?.length ?? 0).toBe(what === "picture" ? 1 : 0)
+    })
+
     it("is not what a stopped report's Run left unanswered", async () => {
       await stopEarly()
       ending = "checkpoint"
