@@ -24,13 +24,15 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { noteSentMessage } from "../src/host-message-ids.js"
 import { hostCall } from "./host-messages.js"
 import { hostReader } from "./host-reader.js"
+import { withTurn, type SavedStep } from "./saved-turns.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
 
 /**
  * Random sequences of what a user, OpenCode and Cursor do around a Stop, against a Cursor that keeps what each
  * checkpoint holds. After every request to it: nothing the user stopped is in the live text, and nothing the user wants
- * is missing from it or marked. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
+ * is missing from it or marked. A Run has the word about a stopped request Cursor holds exactly when it starts from a
+ * checkpoint whose last turn is one without an answer. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
  */
 const SEEDS = Number(process.env.SEEDS ?? 100)
 const FROM = Number(process.env.FROM ?? 1)
@@ -70,6 +72,18 @@ let drain = 0
 let checkpoints = 0
 /** What each checkpoint holds. */
 const held = new Map<string, ReadonlySet<string>>()
+/** The messages of the user's in each checkpoint's last turn, when that has no text and no tool call. */
+const openTurns = new Map<string, ReadonlySet<string>>()
+/** Those of a Run that only goes on with a turn from the history: whose request it is isn't clear here. */
+const unclearTurns = new Set<string>()
+/** What the user stopped and has not resumed, undone or not. */
+const everStopped = new Set<string>()
+const everResumed = new Set<string>()
+/** What the host listed for the latest call. */
+let listed: readonly Entry[] = []
+/** Mid-turn messages the host lists only later. */
+const early = new Map<string, string>()
+let openFaults: string[] = []
 
 const frame = (payload: Uint8Array, flags = 0) => {
   const header = Buffer.alloc(5)
@@ -78,6 +92,7 @@ const frame = (payload: Uint8Array, flags = 0) => {
   return Buffer.concat([header, Buffer.from(payload)])
 }
 const names = (text: string) => [...text.matchAll(/(?:REQ|OWN)\d+/g)].map((match) => match[0])
+const OPEN = "The user stopped you before you had answered what they last asked above."
 const BLOCK = /<stopped_request>[^]*?<\/stopped_request>/g
 const marked = (text: string) => names((text.match(BLOCK) ?? []).join("\n"))
 const unmarked = (text: string) => names(text.replace(BLOCK, ""))
@@ -94,18 +109,27 @@ function serve(stream: http2.ServerHttp2Stream): void {
   let latest: Uint8Array | undefined
   let execs = 0
   let take: (() => void) | undefined
+  let steps: SavedStep[] = []
+  let requested = new Set<string>()
   const save = () => {
-    latest = Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255)
-    held.set(Buffer.from(latest).toString("hex"), new Set(run.knows))
+    // Short parts are their own ids. The text keeps the turn from being as long as a hash.
+    latest = withTurn(Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255), "A request of the user's, long enough", steps, true).state
+    const key = Buffer.from(latest).toString("hex")
+    held.set(key, new Set(run.knows))
+    if (run.text.startsWith("Continue the interrupted turn") && !listed.some((entry) => entry.status === "waiting")) unclearTurns.add(key)
+    if (!run.summarizes && !importing && steps.every((step) => step === "reasoning")) openTurns.set(key, new Set(requested))
     send({ conversation_checkpoint_update: latest })
   }
+  const tell = (text: string) => { steps.push("text"); say(text) }
   const end = () => { send({ interaction_update: { turn_ended: {} } }); stream.end() }
   const act = () => {
     const does = script.shift() ?? "answer"
     run.does.push(does)
+    if (does.includes("think")) steps.push("reasoning")
     if (does.includes("think")) send({ interaction_update: { thinking_delta: { text: "Hmm" } } })
-    if (does.includes("text")) say(`T${run.id} `)
+    if (does.includes("text")) tell(`T${run.id} `)
     if (does.includes("save")) save()
+    if (does.includes("tool")) steps.push("tool")
     if (does.includes("tool")) send({ exec_server_message: { id: ++execs, read_args: { path: path.join(root, "notes.txt"), tool_call_id: `notes-${run.id}-${execs}` } } })
     if (does.includes("fail")) stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
     if (does.includes("switch")) {
@@ -113,8 +137,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
       end()
     }
     if (does.includes("cut")) setTimeout(() => stream.end(), 5)
-    if (does.includes("answer")) { say(`T${run.id} `); save(); end() }
-    if (does.includes("gate")) answer = () => { say(`T${run.id} `); save(); end() }
+    if (does.includes("answer")) { tell(`T${run.id} `); save(); end() }
+    if (does.includes("gate")) answer = () => { tell(`T${run.id} `); save(); end() }
     run.acted = true
   }
   let pending = Buffer.alloc(0)
@@ -138,6 +162,17 @@ function serve(stream: http2.ServerHttp2Stream): void {
         run = { id: runs.length + 1, base, text, seed, images,
           knows: new Set([...base ?? [], ...names(text), ...names(seed), ...images, ...reportsIn(text + seed)]), does: [], injected: 0, acted: false, summarizes: !!action.summarize_action }
         runs.push(run)
+        const live = new Set(unmarked(text)), from = liveFrom(listed)
+        requested = new Set(listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && live.has(entry.name!)))).map(({ id }) => id))
+        const key = Buffer.from(latest ?? []).toString("hex")
+        const open = [...openTurns.get(key) ?? []].filter((id) => everStopped.has(id))
+        const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
+        const says = !text.includes(OPEN) ? "nothing" : text.includes("what follows is only a notice") ? "a notice follows" : "a message follows"
+        const should = open.length === 0 ? "nothing" : asks ? "a message follows" : "a notice follows"
+        if (!unclearTurns.has(key) && (action.summarize_action ? open.length > 0 : asked && says !== should)) {
+          openFaults.push(`OPEN-REQUEST${open.some((id) => everResumed.has(id)) ? "-RESUMED" : ""} run${run.id} open=[${open}] asks=${asks} `
+            + (action.summarize_action ? "summarized in place" : `says ${says}`))
+        }
         if (action.summarize_action && holdsSummary) continue
         if (action.summarize_action) { send({ interaction_update: { summary: { summary: SUMMARY } } }); run.knows = new Set(); save(); end() }
         else if (importing) { say("ok"); save(); end() }
@@ -152,7 +187,12 @@ function serve(stream: http2.ServerHttp2Stream): void {
         const { injection_id, user_context } = message.conversation_action.inject_context_action
         run.injected++
         take = () => {
-          for (const name of names(user_context?.user_message?.text ?? "")) run.knows.add(name)
+          for (const name of names(user_context?.user_message?.text ?? "")) {
+            run.knows.add(name)
+            const id = early.get(name) ?? listed.find((entry) => entry.name === name)?.id
+            // Cursor goes on with it as with a turn of its own.
+            if (id) { requested = new Set([id]); steps = [] }
+          }
           send({ interaction_update: { context_injection_state: { injection_id, state: { delivered: { step: 1 } } } } })
         }
         if (takes === "now") take()
@@ -195,6 +235,13 @@ beforeEach(() => {
   answer = undefined
   checkpoints = 0
   held.clear()
+  openTurns.clear()
+  unclearTurns.clear()
+  everStopped.clear()
+  everResumed.clear()
+  early.clear()
+  openFaults = []
+  listed = []
 })
 
 afterEach(async () => {
@@ -218,6 +265,8 @@ afterAll(async () => {
 })
 
 async function call(entries: readonly Entry[], cursor?: Record<string, unknown>, onText?: (text: string) => void) {
+  noteStopped(entries)
+  listed = entries.map((entry) => ({ ...entry }))
   cacheHttp2SessionForTests(ORIGIN, client)
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     retry: { baseDelayMs: 1, maxDelayMs: 2 } }).languageModel("claude-opus-5-5")
@@ -230,6 +279,10 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
     if (step.value.type === "text-delta") onText?.(step.value.delta)
   }
   return toolCall
+}
+
+const noteStopped = (entries: readonly Entry[]) => {
+  for (const { id, status, atHost } of entries) if (atHost || status === "stopped" || status === "carried") everStopped.add(id)
 }
 
 /** Where the part of the list begins that has no answer yet. */
@@ -406,6 +459,8 @@ class Sequence {
   /** T3's button: an empty message, which the host doesn't list. */
   private resume(): void {
     forgetStoppedMessages(SESSION)
+    for (const id of everStopped) everResumed.add(id)
+    everStopped.clear()
   }
 
   /** What was stopped is as it was before, to the host. */
@@ -435,6 +490,7 @@ class Sequence {
   }
 
   private async turn(plan: Plan, label: string, resumed = false): Promise<void> {
+    noteStopped(this.history)
     const asks = this.history.some((entry) => entry.status === "waiting")
     /** What the host listed for each call. */
     const calls: Array<{ from: number; entries: Entry[]; states: Array<Status | undefined> }> = []
@@ -506,23 +562,24 @@ class Sequence {
       }
       if (!ended) {
         await Bun.sleep(6)
-        const early = plan.early && !during ? { id: `msg_${this.seed}_${++this.count}`, name: `REQ${this.count}` } : undefined
+        const sentEarly = plan.early && !during ? { id: `msg_${this.seed}_${++this.count}`, name: `REQ${this.count}` } : undefined
         takes = plan.takes
-        if (early && own.length === 0) this.latest = []
-        const behind: Entry | undefined = early && plan.delivers && plan.behind === "message"
+        if (sentEarly && own.length === 0) this.latest = []
+        const behind: Entry | undefined = sentEarly && plan.delivers && plan.behind === "message"
           ? { id: `msg_${this.seed}_${++this.count}`, name: `REQ${this.count}`, message: user(`Do REQ${this.count} now`), status: "waiting" } : undefined
-        for (const waits of [early, behind]) if (waits) noteSentMessage(SESSION, waits.id)
-        if (early && announceHostSteer({ sessionID: SESSION, inboxID: early.id, text: `Do ${early.name} now` })) {
-          await waitUntil(() => plan.takes === "now" ? earlySteerRecords(SESSION).some((steer) => steer.inboxID === early.id && steer.delivered) : runs.at(-1)!.injected > 0)
+        for (const waits of [sentEarly, behind]) if (waits) noteSentMessage(SESSION, waits.id)
+        if (sentEarly) early.set(sentEarly.name, sentEarly.id)
+        if (sentEarly && announceHostSteer({ sessionID: SESSION, inboxID: sentEarly.id, text: `Do ${sentEarly.name} now` })) {
+          await waitUntil(() => plan.takes === "now" ? earlySteerRecords(SESSION).some((steer) => steer.inboxID === sentEarly.id && steer.delivered) : runs.at(-1)!.injected > 0)
         }
         await this.interrupt()
         await running
         if (said) this.add(assistant(said))
         settle(true)
-        if (early) {
-          this.history.push({ id: early.id, message: user(`Do ${early.name} now`), name: early.name, status: "waiting", atHost: plan.takes !== "never" })
-          if (plan.takes !== "never" && ending.endsWith("ended")) this.dropped.add(early.id)
-          this.log.push(`   sent mid-turn ${early.name} ${plan.takes}`)
+        if (sentEarly) {
+          this.history.push({ id: sentEarly.id, message: user(`Do ${sentEarly.name} now`), name: sentEarly.name, status: "waiting", atHost: plan.takes !== "never" })
+          if (plan.takes !== "never" && ending.endsWith("ended")) this.dropped.add(sentEarly.id)
+          this.log.push(`   sent mid-turn ${sentEarly.name} ${plan.takes}`)
           this.delivers = plan.delivers
           if (behind) this.history.push(behind)
           else if (plan.delivers && plan.behind === "wake") this.wake(plan.report)
@@ -661,6 +718,7 @@ class Sequence {
   }
 
   private async act(index: number): Promise<void> {
+    noteStopped(this.history)
     const plan = draw(this.seed * 7919 + index)
     const op = index === 0 ? "send" : this.latest.length > 0 && plan.wakes ? "wake" : plan.op
     const label = `#${index} ${op}`
@@ -811,6 +869,7 @@ const ACCEPTED: Array<{ why: string; is: RegExp }> = [
   { why: "a Stop another copy hears late also drops the failed request of the turn after it", is: /^FAILED-LOST-LATE/ },
   { why: "a picture whose turn the safety filter took back, or whose history a stopped compaction replaced, goes along once more", is: /^PICTURE-AGAIN/ },
   { why: "a waiting message goes out when the host delivers it, and is told when that turn is stopped too", is: /^TOLD-THOUGH-HELD-DELIVERED/ },
+  { why: "limit: stopped again after a Resume before Cursor saved anything new, a request it holds is told with its text, and not at all once undone", is: /^OPEN-REQUEST-RESUMED/ },
   { why: "an undo makes the host list a message again without its answer, and Cursor still holds it", is: /^TOLD-THOUGH-HELD-UNANSWERED/ },
 ]
 
@@ -827,7 +886,10 @@ describe("random sequences around a Stop", () => {
   for (let seed = FROM; seed < FROM + SEEDS; seed++) {
     it(`seed ${seed}`, async () => {
       const sequence = new Sequence(seed)
-      for (let index = 0; index < 7; index++) await sequence.step(index)
+      for (let index = 0; index < 7; index++) {
+        await sequence.step(index)
+        sequence.faults.push(...openFaults.splice(0))
+      }
       const faults = sequence.faults.filter((fault) => !ACCEPTED.some(({ is }) => is.test(fault)))
       if (FAULTS) fs.appendFileSync(FAULTS, faults.map((fault) => `${seed} ${fault}\n`).join(""))
       else if (faults.some((fault) => !REPORTED.some(({ is }) => is.test(fault)))) throw new Error([...faults, ...sequence.log,

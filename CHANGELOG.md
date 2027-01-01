@@ -67,6 +67,7 @@
 
 ### Fixed
 
+- OpenCode 2.x: a request you stopped before the model had written or done anything is no longer carried out together with your next message. Cursor usually saves a request within a second, and then answered both. Now the model hears that you stopped it, and carries it out only when you come back to it, also with only a detail, a picture or a file. A background report that arrives first, `/btw`, an undo and a compaction keep to this too. Nothing changes for a Stop after the answer has begun, or for T3's Resume. After a server restart or in a fork, such a request is still carried out.
 - Attached images are copied in one go too. In Bun one of 4 MB stopped every session for about 0.15 s, on each Run whose history holds it.
 - Conversation data from Cursor and from saved conversations is copied in one go. With `Uint8Array.from`, Bun copied it byte by byte, which stopped every session for up to 50 ms per MB.
 - A conversation whose last turn is saved leaves memory after 15 minutes without a Run and is read back before its next one. Until now every conversation, images included, stayed in memory until the process ended, several GB in a day on a busy OpenCode 2 server. Without its snapshot, which expires 24 hours after the last save, it goes on from host history, as after a restart. A conversation with no checkpoint, or whose last save was of a turn in progress, is kept.

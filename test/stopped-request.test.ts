@@ -4,14 +4,15 @@ import http2 from "node:http2"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { setHostCacheDirOverride } from "../src/context/paths.js"
 import { notifyHostInterrupt } from "../src/host-interrupt.js"
 import { createCursor } from "../src/index.js"
 import { resetTurnStateForTests, settleRunSavesForTests } from "../src/language-model.js"
 import { peekLostRequest, serializeLostRequest } from "../src/lost-request.js"
-import { resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
-import { resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
+import { getCheckpoint, resetCheckpointsForTests } from "../src/protocol/checkpoint.js"
+import { peekConversationId, resetConversationBindingsForTests } from "../src/protocol/conversation-bind.js"
 import { resetConversationPersistenceForTests } from "../src/protocol/conversation-persistence.js"
 import { decodeFramePayload } from "../src/protocol/framing.js"
 import { decodeMessage, encodeMessage } from "../src/protocol/messages.js"
@@ -26,6 +27,7 @@ import { noteSentMessage, setHostMessageId } from "../src/host-message-ids.js"
 import { hostTailNote } from "../src/protocol/host-tail-note.js"
 import { forgetSentMessages, hostCall, type HostMessage } from "./host-messages.js"
 import { hostReader } from "./host-reader.js"
+import { withTurn, type SavedStep } from "./saved-turns.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
 
@@ -43,7 +45,7 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail"> = []
 let toolResults = 0
 let injected = 0
 let modelId = "composer-2.5"
@@ -57,6 +59,10 @@ let holdsSummary = false
 /** How long Cursor takes to end a cancelled Run. */
 let slowEnd = 0
 let ending: "eof" | "checkpoint" | "echo" | "ended" = "eof"
+/** What the checkpoint of a stopped Run holds of its answer, when not what the Run did. */
+let savedSteps: SavedStep[] | undefined
+/** Cursor never sends the turn the checkpoint names. */
+let losesTurn = false
 /** Cursor doesn't say that it took what is injected. */
 let ignoresSteers = false
 /** Cursor says that it took what was injected only while it ends the cancelled Run. */
@@ -65,6 +71,9 @@ let takesLate = false
 let savesSteers = false
 /** What the call has in place of the newest message. */
 let replaced: Message | undefined
+/** The copy of the package that handles the call. */
+const thisPackage = { createCursor, cacheHttp2SessionForTests }
+let handledBy = thisPackage
 /** The host sends no ids. */
 let withoutIds = false
 const savedProxy: Record<string, string | undefined> = {}
@@ -111,6 +120,19 @@ beforeAll(async () => {
     let request: Request | undefined
     let id = 0
     let lastInjection = ""
+    let does: (typeof runs)[number] = "answer"
+    let kv = 0
+    const stored = new Map<number, () => void>()
+    /** Checkpoints the turn as Cursor does: its parts first, each once the one before is stored. */
+    const save = async (number: number) => {
+      const { state, blobs } = withTurn(checkpoint(number), request!.action.user_message_action?.user_message.text ?? "",
+        savedSteps ?? (does === "text" ? ["reasoning", "text"] : does === "held" ? ["reasoning", "tool"] : ["reasoning"]))
+      if (!losesTurn) for (const blob of blobs) await new Promise<void>((resolve) => {
+        stored.set(++kv, resolve)
+        send({ kv_server_message: { id: kv, set_blob_args: blob } })
+      })
+      send({ conversation_checkpoint_update: state })
+    }
     stream.on("data", (chunk: Buffer) => {
       pending = Buffer.concat([pending, chunk])
       while (pending.length >= 5) {
@@ -130,9 +152,14 @@ beforeAll(async () => {
             stream.end()
             return
           }
-          const does = runs[id - 1] ?? "answer"
+          does = runs[id - 1] ?? "answer"
           if (["text", "answer", "failtext", "gated"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
+          if (does === "saved") void save(id)
+          if (does === "savedfail") void save(id).then(() => {
+            send({ interaction_update: { text_delta: { text: "Some text" } } })
+            stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
+          })
           if (does === "cut") setTimeout(() => stream.end(), 5)
           if (does === "tool" || does === "held") {
             send({ exec_server_message: { id: 1, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes" } } })
@@ -156,6 +183,8 @@ beforeAll(async () => {
             stream.end()
           }
           if (does === "answer") answer()
+        } else if (message.kv_client_message) {
+          stored.get(message.kv_client_message.id ?? 0)?.()
         } else if (message.exec_client_message) {
           toolResults++
         } else if (message.conversation_action?.inject_context_action) {
@@ -178,7 +207,7 @@ beforeAll(async () => {
         } else if (message.conversation_action?.cancel_action) {
           if (slowEnd) return void setTimeout(() => stream.end(), slowEnd)
           if (takesLate) send({ interaction_update: { context_injection_state: { injection_id: lastInjection, state: { delivered: { step: 1 } } } } })
-          if (ending === "checkpoint") send({ conversation_checkpoint_update: checkpoint(100 + id) })
+          if (ending === "checkpoint") return void save(100 + id).then(() => stream.end())
           if (ending === "ended") send({ interaction_update: { turn_ended: {} } })
           if (ending === "echo" && request?.conversation_state?.length) send({ conversation_checkpoint_update: request.conversation_state })
           stream.end()
@@ -210,6 +239,8 @@ afterEach(async () => {
   leavesSteers = false
   readsAgain = false
   ending = "eof"
+  savedSteps = undefined
+  losesTurn = false
   savesSteers = false
   ignoresSteers = false
   takesLate = false
@@ -217,6 +248,7 @@ afterEach(async () => {
   answer = undefined
   holdsSummary = false
   withoutIds = false
+  handledBy = thisPackage
   replaced = undefined
   resetHostSteersForTests()
   resetNativeShellViews()
@@ -231,8 +263,8 @@ afterAll(async () => {
 })
 
 async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unknown>, onText?: (text: string) => unknown) {
-  cacheHttp2SessionForTests(ORIGIN, client)
-  const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
+  handledBy.cacheHttp2SessionForTests(ORIGIN, client)
+  const model = handledBy.createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     nativeMedia: { pdfModels: ["composer-2.5"] } })
     .languageModel(modelId)
   const request = withoutIds ? { prompt, providerOptions: { cursor } } : hostCall(SESSION, prompt.map(hosted), cursor)
@@ -286,7 +318,7 @@ async function stopWithWaiting(prompt: LanguageModelV3Prompt, message: Message, 
 
 const live = (index = requests.length - 1) => {
   const text = requests[index]!.action.user_message_action!.user_message.text
-  const block = /<stopped_request>[\s\S]*?<\/stopped_request>\n\n/.exec(text)?.[0] ?? ""
+  const block = /<stopped_request>[\s\S]*?<\/stopped_request>(\n\n)?/.exec(text)?.[0] ?? ""
   return { block, rest: text.replace(block, "") }
 }
 const toolStep = (call: Awaited<ReturnType<typeof turn>>): LanguageModelV3Prompt => [
@@ -297,6 +329,12 @@ const COMPACTION = { [CURSOR_COMPACTION_OPTION]: true, [CURSOR_COMPACTION_HOOK_O
 const SUMMARIZED = user(`<conversation-checkpoint>\nHistory.\n\n<summary>\n${SUMMARY}\n</summary>\n</conversation-checkpoint>`)
 const BTW = { [CURSOR_SESSION_GENERATE_OPTION]: true }
 const HELLO = [user("Hello"), assistant("Some text")]
+const startsFrom = () => [...requests.at(-1)!.conversation_state!.slice(0, 3)]
+const OPEN = "The user stopped you before you had answered what they last asked above. Do not carry it out just because it is unanswered. "
+const HELD = `${OPEN}Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), `
+  + "answers a question about it, or makes no sense without it."
+const HELD_NOTICE = `${OPEN}The user has sent nothing since; what follows is only a notice. Leave it until the user asks for it.`
+const block = (text: string) => `<stopped_request>\n${text}\n</stopped_request>\n\n`
 
 describe("a request the user stopped", () => {
   for (const does of ["silent", "text"] as const) {
@@ -316,13 +354,16 @@ describe("a request the user stopped", () => {
       expect(live().rest).not.toContain("Write the essay")
     })
 
-    it(`stays out of the next message when Cursor's checkpoint holds it (${does})`, async () => {
+    it(`is ${does === "silent" ? "named once, without its text," : "not told"} when Cursor's checkpoint holds it (${does})`, async () => {
       ending = "checkpoint"
       await turn([user("Hello")])
       await stop([...HELLO, user("Write the essay")], does)
-      await turn([...HELLO, user("Write the essay"), ...partial, user("What is two plus two?")])
-      expect([...requests.at(-1)!.conversation_state!]).toEqual([...checkpoint(102)])
-      expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^What is two plus two\?/) })
+      const next = [...HELLO, user("Write the essay"), ...partial, user("What is two plus two?")]
+      await turn(next)
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      expect(live()).toMatchObject({ block: does === "silent" ? block(HELD) : "", rest: expect.stringMatching(/^What is two plus two\?/) })
+      await turn([...next, assistant("Some text"), user("Thanks")])
+      expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Thanks/) })
     })
   }
 
@@ -550,7 +591,7 @@ describe("a request the user stopped", () => {
     expect(live().block).toContain("<message>\nWrite the essay\n</message>")
   })
 
-  it("is told with the one before it when Cursor saved neither, and without it when Cursor saved that one", async () => {
+  it("is told with the one before it when Cursor saved neither, and behind a word about it when Cursor saved that one", async () => {
     await turn([user("Hello")])
     ending = "checkpoint"
     await stop([...HELLO, user("Write a poem")], "silent")
@@ -558,8 +599,10 @@ describe("a request the user stopped", () => {
     const two = [...HELLO, user("Write a poem"), user("Write the essay")]
     await stop(two, "silent")
     await turn([...two, user("What is two plus two?")])
+    expect(live().block).toStartWith(`<stopped_request>\n${HELD}\nThe user sent this message earlier and then stopped you.`)
     expect(live().block).toContain("<message>\nWrite the essay\n</message>")
     expect(live().block).not.toContain("Write a poem")
+    expect(live().block.match(/stopped_request>/g)).toHaveLength(2)
   })
 
   it("is not told again after a rollback to a checkpoint that holds it, but one told in the turn rolled back is", async () => {
@@ -630,8 +673,8 @@ describe("a request the user stopped", () => {
     await turn(sensitive, undefined, (text) => { said += text })
     expect(requests).toHaveLength(4)
     await turn([...sensitive, assistant(said), user("What did I ask?")])
-    expect([...requests.at(-1)!.conversation_state!]).toEqual([...checkpoint(102)])
-    expect(live().block).toBe("")
+    expect(startsFrom()).toEqual([...checkpoint(102)])
+    expect(live().block).not.toContain("<message>")
   })
 
   it("brings the failed request its turn carried", async () => {
@@ -914,7 +957,7 @@ describe("a request the user stopped", () => {
     expect(live().block.match(/<message>[^]*<\/message>/)?.[0]).toBe("<message>\nWrite the essay\n</message>")
   })
 
-  it("is told to a side question only when Cursor lacks it, and still to the next message", async () => {
+  it("is told to a side question with its text only when Cursor lacks it, and still to the next message", async () => {
     await turn([user("Hello")])
     await stop([...HELLO, user("Write the essay")], "text")
     await settleRunSavesForTests()
@@ -928,9 +971,9 @@ describe("a request the user stopped", () => {
     await stop([...next, user("Write a poem")], "silent")
     await settleRunSavesForTests()
     await turn([...next, user("Write a poem"), user("btw what is 2+2?")], BTW)
-    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^btw what is 2\+2\?/) })
+    expect(live()).toMatchObject({ block: block(HELD), rest: expect.stringMatching(/^btw what is 2\+2\?/) })
     await turn([...next, user("Write a poem"), user("What is three plus three?")])
-    expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^What is three plus three\?/) })
+    expect(live()).toMatchObject({ block: block(HELD), rest: expect.stringMatching(/^What is three plus three\?/) })
   })
 
   it("keeps its image for the message that tells of it, also when it has no text", async () => {
@@ -1550,6 +1593,237 @@ describe("a request the user stopped", () => {
       await wake
       await turn([...HELLO, essay, NOTE, user("What is two plus two?")])
       expect(live()).toMatchObject({ block: "", rest: expect.stringMatching(/^Write the essay/) })
+    })
+  })
+
+  describe("when Cursor saved it before any answer", () => {
+    const essay = user("Write the essay"), sum = user("What is two plus two?")
+    const stopEarly = async (base: LanguageModelV3Prompt = HELLO) => {
+      ending = "checkpoint"
+      await turn([user("Hello")])
+      await stop([...base, essay], "silent")
+      ending = "eof"
+    }
+    const told = (rest: RegExp, text = HELD) => expect(live()).toMatchObject({ block: block(text), rest: expect.stringMatching(rest) })
+    const notTold = () => expect(live().block + seedText(requests.at(-1)!.action.user_message_action)).not.toContain("<stopped_request>")
+
+    it.each([
+      ["a shell's report", '<background-result kind="shell" id="sh_9" state="completed" command="make">\nBUILD-OK\n</background-result>'],
+      ["a subagent's report", '<background-result kind="subagent" sessionID="ses_child" state="completed" description="Look">\nBUILD-OK\n</background-result>'],
+      ["another note of the host's", "The working directory has changed. BUILD-OK"],
+    ])("tells %s to leave it, and the next message only when that Run saved nothing", async (_, text) => {
+      const note = user(text)
+      if (!text.startsWith("<")) notes.add(note)
+      trackNativeShellNotice({ sessionKey: SESSION, shellId: 9, command: "make", hostShellId: "sh_9" })
+      await stopEarly()
+      await settleRunSavesForTests()
+      const woken = [...HELLO, essay, note]
+      runs[2] = "fail"
+      await turn(woken).catch(() => undefined)
+      told(/BUILD-OK/, HELD_NOTICE)
+      await turn(woken)
+      told(/BUILD-OK/, HELD_NOTICE)
+      expect(live().rest).not.toContain("Write the essay")
+      await turn([...woken, assistant("Some text"), sum])
+      expect(startsFrom()).toEqual([...checkpoint(4)])
+      notTold()
+    })
+
+    it("is named to the next message when the report's Run failed", async () => {
+      await stopEarly()
+      runs[2] = "fail"
+      await turn([...HELLO, essay, NOTE]).catch(() => undefined)
+      await turn([...HELLO, essay, NOTE, sum])
+      told(/What is two plus two\?/)
+    })
+
+    it("is not what a stopped report's Run left unanswered", async () => {
+      await stopEarly()
+      ending = "checkpoint"
+      await stop([...HELLO, essay, NOTE], "silent")
+      told(/BUILD-OK/, HELD_NOTICE)
+      await turn([...HELLO, essay, NOTE, sum])
+      expect(startsFrom()).toEqual([...checkpoint(103)])
+      notTold()
+    })
+
+    it("is named after an undo too, though the host no longer lists it", async () => {
+      await stopEarly()
+      await turn([...HELLO, sum])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      told(/^What is two plus two\?/)
+    })
+
+    it("goes out once behind the note when the same text is sent again after an undo", async () => {
+      await stopEarly()
+      await turn([...HELLO, again(essay)])
+      told(/^Write the essay/)
+      expect(live().rest.match(/Write the essay/g)).toHaveLength(1)
+    })
+
+    it("goes through a compaction by the host's history, which marks it, and is not named afterwards", async () => {
+      await stopEarly()
+      await turn([...HELLO, essay], COMPACTION)
+      expect(requests).toHaveLength(4)
+      expect(seedText(requests[2]!.action.user_message_action)).toMatch(/<stopped_request>[^]*<message>\nWrite the essay\n<\/message>/)
+      await turn([SUMMARIZED, sum])
+      notTold()
+      expect(live().rest).toContain("What is two plus two?")
+    })
+
+    it("is named before a message with only a picture or a file, without a stand-in for its text", async () => {
+      for (const file of [{ type: "file", mediaType: "image/png", filename: "shot.png", data: PNG }, { type: "file", mediaType: "application/pdf", filename: "report.pdf", data: PDF }] as const) {
+        const start = requests.length
+        await stopEarly()
+        await turn([...HELLO, essay, { role: "user", content: [file] }])
+        expect(requests.length - start).toBe(3)
+        expect(requests.at(-1)!.action.user_message_action!.user_message.text).toStartWith(block(HELD).trimEnd())
+        expect(live().rest).not.toMatch(/^\s*\./)
+        const context = requests.at(-1)!.action.user_message_action!.user_message.selected_context
+        expect([...context?.selected_images ?? [], ...context?.selected_documents ?? []]).toHaveLength(1)
+        sessionManager.dispose()
+        await settleRunSavesForTests()
+        resetTurnStateForTests()
+        resetConversationBindingsForTests()
+        resetCheckpointsForTests()
+      }
+    })
+
+    it.each(["fails", "is stopped"] as const)("is named again when the next message %s before Cursor saved it", async (how) => {
+      await stopEarly()
+      const next = [...HELLO, essay, sum]
+      if (how === "fails") {
+        runs[2] = "fail"
+        await turn(next).catch(() => undefined)
+      } else await stop(next, "silent")
+      told(/^What is two plus two\?/)
+      await turn([...next, user("Thanks")])
+      expect(live().block).toStartWith(`<stopped_request>\n${HELD}\n`)
+      expect(live().block.match(/<message>[^]*?<\/message>/g) ?? []).toEqual(how === "fails" ? [] : ["<message>\nWhat is two plus two?\n</message>"])
+      expect(live().rest).toContain("Thanks")
+    })
+
+    it("is named again when the next message's turn was taken back", async () => {
+      modelId = "claude-opus-5-5"
+      await stopEarly()
+      runs[2] = "switch"
+      let said = ""
+      const sensitive = [...HELLO, essay, user("Sensitive task")]
+      await turn(sensitive, undefined, (text) => { said += text })
+      told(/^Sensitive task/)
+      await turn([...sensitive, assistant(said), user("What did I ask?")])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      told(/^What did I ask\?/)
+    })
+
+    it("is the next message when that one was saved and stopped too", async () => {
+      await stopEarly()
+      ending = "checkpoint"
+      await stop([...HELLO, essay, sum], "silent")
+      await turn([...HELLO, essay, sum, user("Thanks")])
+      expect(startsFrom()).toEqual([...checkpoint(103)])
+      told(/^Thanks/)
+    })
+
+    it("is only marked in the history a lost Run is rebuilt from", async () => {
+      await stopEarly()
+      runs[2] = "cut"
+      await turn([...HELLO, essay, sum])
+      expect(requests).toHaveLength(4)
+      expect(requests[3]!.conversation_state?.length ?? 0).toBe(0)
+      expect(live().block).toBe("")
+      expect(seedText(requests[3]!.action.user_message_action).match(/<stopped_request>/g)).toHaveLength(1)
+    })
+
+    it.each([["text", false], ["tool", false], ["reasoning", true], [undefined, true]] as const)("is one only without text or a tool call behind it (%s)", async (step, open) => {
+      savedSteps = step ? ["reasoning", step] : []
+      await stopEarly()
+      await turn([...HELLO, essay, sum])
+      expect(live().block).toBe(open ? block(HELD) : "")
+    })
+
+    it("is one also when the checkpoint came before the Stop, and not when the turn can't be read", async () => {
+      for (const lost of [false, true]) {
+        losesTurn = lost
+        const start = requests.length
+        await turn([user("Hello")])
+        runs[start + 1] = "saved"
+        const before = getCheckpoint(peekConversationId(SESSION))
+        const running = turn([...HELLO, essay]).catch(() => undefined)
+        await waitUntil(() => getCheckpoint(peekConversationId(SESSION)) !== before && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+        await interrupt()
+        await running
+        await turn([...HELLO, essay, sum])
+        expect(requests.at(-1)!.conversation_state!.length).toBeGreaterThan(3)
+        expect(live().block).toBe(lost ? "" : block(HELD))
+        sessionManager.dispose()
+        await settleRunSavesForTests()
+        resetTurnStateForTests()
+        resetConversationBindingsForTests()
+        resetCheckpointsForTests()
+      }
+    })
+
+    it("is an ordinary request again when the user resumes it", async () => {
+      await stopEarly()
+      forgetStoppedMessages(SESSION)
+      await turn([...HELLO, essay])
+      notTold()
+      expect(live().rest).toStartWith("Write the essay")
+    })
+
+    it("is never one that failed by itself, also when the next one is stopped", async () => {
+      await turn([user("Hello")])
+      runs[1] = "savedfail"
+      await turn([...HELLO, essay]).catch(() => undefined)
+      const failed = [...HELLO, essay, assistant("Some text")]
+      await stop([...failed, sum], "silent")
+      expect(startsFrom()).toEqual([...checkpoint(2)])
+      notTold()
+      await turn([...failed, sum, user("Thanks")])
+      expect(startsFrom()).toEqual([...checkpoint(2)])
+      expect(live().block).toContain("<message>\nWhat is two plus two?\n</message>")
+      expect(live().block).not.toContain(OPEN)
+    })
+
+    it("is one when it was stopped on the host's second try, whose Run saved nothing new", async () => {
+      await turn([user("Hello")])
+      runs[1] = "savedfail"
+      await turn([...HELLO, essay]).catch(() => undefined)
+      await stop([...HELLO, essay], "silent")
+      await turn([...HELLO, essay, sum])
+      expect(startsFrom()).toEqual([...checkpoint(2)])
+      told(/^What is two plus two\?/)
+    })
+
+    it("is known to another copy of the package that handles the next message", async () => {
+      const globals = globalThis as unknown as Record<symbol, Set<unknown> & Map<string, unknown>>
+      const listeners = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
+      const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")]!
+      const own = new Set([...listeners, ...handoffs.keys()])
+      const graph = path.join(root, "copy")
+      fs.cpSync(path.resolve(import.meta.dir, "../src"), path.join(graph, "src"), { recursive: true })
+      fs.symlinkSync(path.resolve(import.meta.dir, "../node_modules"), path.join(graph, "node_modules"), process.platform === "win32" ? "junction" : "dir")
+      const load = (file: string) => import(pathToFileURL(path.join(graph, "src", file)).href)
+      const { createCursor: otherCursor } = await load("index.ts") as typeof import("../src/index.js")
+      const { cacheHttp2SessionForTests: otherCache } = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
+      const other = await load("language-model.ts") as typeof import("../src/language-model.js")
+      const { resetConversationPersistenceForTests: resetOther } = await load("protocol/conversation-persistence.ts") as typeof import("../src/protocol/conversation-persistence.js")
+      try {
+        await stopEarly()
+        await settleRunSavesForTests()
+        handledBy = { createCursor: otherCursor, cacheHttp2SessionForTests: otherCache }
+        await turn([...HELLO, essay, sum])
+        expect(startsFrom()).toEqual([...checkpoint(102)])
+        told(/^What is two plus two\?/)
+        await turn([...HELLO, essay, sum, assistant("Some text"), user("Thanks")])
+        notTold()
+      } finally {
+        await other.settleRunSavesForTests()
+        resetOther()
+        for (const listener of [...listeners]) if (!own.has(listener)) listeners.delete(listener)
+        for (const id of [...handoffs.keys()]) if (!own.has(id)) handoffs.delete(id)
+      }
     })
   })
 

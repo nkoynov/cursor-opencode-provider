@@ -278,6 +278,7 @@ import {
   noteTurnRun,
   noteWaitingTurn,
   resetStoppedMessagesForTests,
+  startsAtStoppedRequest,
   stoppedLiveMessages,
   stoppedRequestNote,
   stopTurnMessages,
@@ -2322,8 +2323,10 @@ async function compactHostHistory(
     // The next turn rebuilds from host history over a steer Cursor never answered
     // (`needsHostHistory`); a summary made in place would be dropped.
     const unansweredSteer = needsHostHistory(sessionKey, undefined)
+    // The host's history marks it; a summary in place would take it for the open task.
+    const stoppedRequest = startsAtStoppedRequest(sessionKey, liveId, checkpoint)
     if (checkpoint?.length && !historyReplaced && !unfinished && !checkpointIncomplete
-      && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer && !stopNeedsHistory) {
+      && !foreign && !owesResults && !hostSaysForeign && !lostRequest && !unansweredSteer && !stoppedRequest && !stopNeedsHistory) {
       const idleShellNotices = !heldAtStart && !input.recordStep
         ? liveTail(input.history).notes.filter(isShellCompletionNote)
         : undefined
@@ -2343,7 +2346,7 @@ async function compactHostHistory(
       `reason=${historyReplaced ? "host-history-rewrite" : unfinished ? "unfinished-held-turn"
         : checkpointIncomplete ? "incomplete-checkpoint" : foreign ? `foreign-history:${foreign}`
         : owesResults ? "unanswered-tool-calls" : hostSaysForeign ? `latest-answer:${String(latestAnswer)}`
-        : lostRequest ? "lost-request" : unansweredSteer ? "unanswered-steer"
+        : lostRequest ? "lost-request" : unansweredSteer ? "unanswered-steer" : stoppedRequest ? "stopped-request"
         : stopNeedsHistory ? "model-switch-stop" : "no-checkpoint"}`)
   }
 
@@ -4561,7 +4564,7 @@ async function startSession(
     ? "Continue the interrupted turn from the conversation history above. Do not repeat completed work."
       + shownReplyNote
     : summaryContinuation ?? ((liveTurn ? liveTurn.text
-      : (warmGenerate && unansweredUserText(prompt, sessionKey, conversationState, omitSummary)) || extractUserText(lastUser)) || ".")
+      : (warmGenerate && unansweredUserText(prompt, sessionKey, conversationId, conversationState, omitSummary)) || extractUserText(lastUser)) || ".")
   if (summaryCopy !== undefined) trace(`compaction: left the host's summary copy out of the resumed turn sessionKey=${sessionKey}`)
   // The reply to a turn stopped on a model switch. That stop already bound the
   // conversation to the checkpoint before the switch, so only the request changes.
@@ -4664,9 +4667,11 @@ async function startSession(
   const runStart = { liveStart: continueInterruptedTurn ? prompt.length : fallbackReply?.turnStart ?? liveStart, checkpoint: conversationState }
   if (sessionKey && computesLiveTurn && !ephemeralRun && !resuming) {
     // Only now: the request remembered above is saved, and must stay the user's own text.
-    const note = stoppedRequestNote(takeStoppedMessages(sessionKey, prompt, { ...runStart, tell: asked.length > 0, rebuilds: !!recovery }))
+    const open = startsAtStoppedRequest(sessionKey, conversationId, conversationState) ? asked.length > 0 ? "message" : "notice" : undefined
+    const note = stoppedRequestNote(takeStoppedMessages(sessionKey, prompt, { ...runStart, tell: asked.length > 0, rebuilds: !!recovery }), open)
     if (note) {
-      userText = `${note}\n\n${userText}`
+      // "." stands for a message with only a picture or a file.
+      userText = userText === "." ? note : `${note}\n\n${userText}`
       trace(`stopped request: told this Run of it sessionKey=${sessionKey} conversationId=${conversationId} chars=${note.length}`)
     }
     // The reply that accepts another model stands for the request it stopped at.
@@ -6237,7 +6242,7 @@ export async function drainSessionUntilTurnEnded(
           acceptResumeCheckpoint(session, bytes, frame)
           noteRunImageCheckpoint(session, bytes, frame)
           markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-          noteCheckpointedMessages(session.openCodeSessionId, bytes)
+          noteCheckpointedMessages(session.openCodeSessionId, bytes, !!session.hostInterrupted && !session.historyImport)
           const rawTokenDetails = decodeConversationTokenDetails(bytes)
           if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined
           const tokenDetails = rawTokenDetails?.usedTokens === 0 ? rawTokenDetails : checkpointTokenDetails(session.conversationId, bytes)
@@ -7806,6 +7811,7 @@ function answeredSteerCopies(
 function unansweredUserText(
   prompt: LanguageModelV3CallOptions["prompt"],
   sessionKey: string | undefined,
+  conversationId: string,
   checkpoint: Uint8Array | undefined,
   omitSummary: (text: string) => boolean,
 ): string | undefined {
@@ -7818,7 +7824,8 @@ function unansweredUserText(
   // OpenCode 2 session/generate.ts puts an optional instruction update before
   // the question. Keep it in order without consuming the ordinary turn's notes.
   // Only the history can contain host notes. The final request is literal.
-  const missing = stoppedRequestNote(missingStoppedMessages(sessionKey, prompt, { liveStart: tail.start, checkpoint }))
+  const missing = stoppedRequestNote(missingStoppedMessages(sessionKey, prompt, { liveStart: tail.start, checkpoint }),
+    startsAtStoppedRequest(sessionKey, conversationId, checkpoint) ? "message" : undefined)
   return [...(missing ? [missing] : []), ...prompt.slice(tail.start).flatMap((message, offset) => {
     const index = tail.start + offset
     if (message.role !== "user" || answered.has(index)) return []
@@ -9606,7 +9613,7 @@ export async function pump(
         noteRunImageCheckpoint(session, bytes, frame)
         if (accepted) session.resultsAfterCheckpoint = undefined
         markEarlySteersCheckpointed(session.openCodeSessionId, session.sessionId)
-        noteCheckpointedMessages(session.openCodeSessionId, bytes)
+        noteCheckpointedMessages(session.openCodeSessionId, bytes, !!session.hostInterrupted && !session.historyImport)
         const rawTokenDetails = decodeConversationTokenDetails(bytes)
         // A zero reading leaves the reset on the guard until the next positive one.
         if (observation.bypass && rawTokenDetails) session.occupancyMediaAfterFrame = undefined

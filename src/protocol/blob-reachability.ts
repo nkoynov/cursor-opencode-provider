@@ -37,6 +37,21 @@ function mapValue(entry: Uint8Array): Uint8Array | undefined {
   return bytesFields(entry).find((field) => field.number === 2)?.bytes
 }
 
+/** Whether the last turn is a user message with at most reasoning (step kind 3) behind it: no text (1), no tool call (2). */
+export function isLastTurnUnanswered(checkpoint: Uint8Array, resolveBlob: ResolveBlob): boolean {
+  const read = (id: Uint8Array) => {
+    const value = resolveBlob(id)
+    if (!value) throw new Error(`missing referenced blob ${hex(id)}`)
+    return bytesFields(value)
+  }
+  const turn = bytesFields(checkpoint).filter((field) => field.number === 8).at(-1)
+  const agentTurn = turn && read(turn.bytes).find((field) => field.number === 1)
+  if (!agentTurn) return false
+  const parts = bytesFields(agentTurn.bytes)
+  return parts.some((part) => part.number === 1)
+    && parts.every((part) => part.number !== 2 || read(part.bytes)[0]?.number === 3)
+}
+
 /**
  * Return the blob ids reachable from Cursor's latest ConversationStateStructure.
  *

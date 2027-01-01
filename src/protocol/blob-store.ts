@@ -11,7 +11,7 @@
  */
 
 import { errorMessage } from "../debug.js"
-import { collectReachableConversationBlobIds } from "./blob-reachability.js"
+import { collectReachableConversationBlobIds, isLastTurnUnanswered } from "./blob-reachability.js"
 
 function hex(b: Uint8Array): string {
   let s = ""
@@ -52,6 +52,11 @@ export function getConversationBlob(
   blobId: Uint8Array,
 ): Uint8Array | undefined {
   return byConversation.get(conversationId)?.get(hex(blobId))
+}
+
+/** Throws when the store lacks a part of the turn. */
+export function lastTurnUnanswered(conversationId: string, checkpoint: Uint8Array): boolean {
+  return isLastTurnUnanswered(checkpoint, (id) => getConversationBlob(conversationId, id) ?? (isBlobIdHash(id) ? undefined : id))
 }
 
 /** What this module copy holds for all conversations. */
