@@ -24,7 +24,6 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { noteSentMessage } from "../src/host-message-ids.js"
 import { hostCall } from "./host-messages.js"
 import { hostReader } from "./host-reader.js"
-import { withTurn, type SavedStep } from "./saved-turns.js"
 import { seedText } from "./seed-text.js"
 import { waitUntil } from "./wait-until.js"
 
@@ -32,7 +31,7 @@ import { waitUntil } from "./wait-until.js"
  * Random sequences of what a user, OpenCode and Cursor do around a Stop, against a Cursor that keeps what each
  * checkpoint holds. After every request to it: nothing the user stopped is in the live text, and nothing the user wants
  * is missing from it or marked. A Run has the word about a stopped request Cursor holds exactly when it starts from a
- * checkpoint whose last turn is one without an answer. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
+ * checkpoint whose last turn is one of which the host had got no answer. More seeds: SEEDS=3000 FROM=1000; FAULTS=<file> collects the faults instead of failing.
  */
 const SEEDS = Number(process.env.SEEDS ?? 100)
 const FROM = Number(process.env.FROM ?? 1)
@@ -53,7 +52,7 @@ type Message = LanguageModelV3Prompt[number]
 type Status = "waiting" | "open" | "stopped" | "carried" | "done" | "loose" | "forgotten"
 /** `atHost`: Cursor took it mid-turn, and it still waited at the host when the Stop came. */
 type Entry = { id: string; message: Message; note?: boolean; name?: string; status?: Status; file?: boolean; atHost?: boolean }
-type Run = { id: number; base?: ReadonlySet<string>; text: string; seed: string; images: string[]; knows: Set<string>; does: string[]; injected: number; acted: boolean; summarizes: boolean }
+type Run = { id: number; base?: ReadonlySet<string>; text: string; seed: string; images: string[]; knows: Set<string>; does: string[]; injected: number; acted: boolean; summarizes: boolean; requested: string[]; answered?: boolean }
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -72,16 +71,19 @@ let drain = 0
 let checkpoints = 0
 /** What each checkpoint holds. */
 const held = new Map<string, ReadonlySet<string>>()
-/** The messages of the user's in each checkpoint's last turn, when that has no text and no tool call. */
-const openTurns = new Map<string, { ids: ReadonlySet<string>; stops: number }>()
+/** The newest message of the user's in each checkpoint's last turn, and how many Stops there had been when its Run began. */
+const lastTurns = new Map<string, { id?: string; name?: string; stops: number }>()
 /** Those of a Run that only goes on with a turn from the history: whose request it is isn't clear here. */
 const unclearTurns = new Set<string>()
-/** What the user stopped and has not resumed, undone or not, by the latest Stop that hit it. */
-const everStopped = new Map<string, number>()
+/** What the user stopped and has not resumed, undone or not, by the latest Stop that hit it, and whether the host had got some answer. */
+const everStopped = new Map<string, { stops: number; answered: boolean }>()
+/** Text or a tool call of their turn reached the host. */
+const answered = new Set<string>()
 /** Sent live since that Stop. */
 const liveAgain = new Set<string>()
 let stops = 0
-const everResumed = new Set<string>()
+/** How many Stops there had been at the latest Resume. */
+const everResumed = new Map<string, number>()
 /** In the turn that ran when another copy heard of an earlier Stop. */
 const heardLate = new Set<string>()
 /** What the host listed for the latest call. */
@@ -89,6 +91,8 @@ let listed: readonly Entry[] = []
 /** Mid-turn messages the host lists only later. */
 const early = new Map<string, string>()
 let openFaults: string[] = []
+/** Cursor saves text that comes too late for the host. */
+let unseen = false
 
 const frame = (payload: Uint8Array, flags = 0) => {
   const header = Buffer.alloc(5)
@@ -114,29 +118,25 @@ function serve(stream: http2.ServerHttp2Stream): void {
   let latest: Uint8Array | undefined
   let execs = 0
   let take: (() => void) | undefined
-  let steps: SavedStep[] = []
-  let requested = new Set<string>()
   let openedAt = 0
   const save = () => {
-    // Short parts are their own ids. The text keeps the turn from being as long as a hash.
     latest = Uint8Array.of(10, 2, ++checkpoints >> 8, checkpoints & 255)
-    if (!run.summarizes) latest = withTurn(latest, "A request of the user's, long enough", steps, true).state
     const key = Buffer.from(latest).toString("hex")
     held.set(key, new Set(run.knows))
     if (run.text.startsWith("Continue the interrupted turn") && !listed.some((entry) => entry.status === "waiting")) unclearTurns.add(key)
-    if (!run.summarizes && !importing && steps.every((step) => step === "reasoning")) openTurns.set(key, { ids: new Set(requested), stops: openedAt })
+    if (!run.summarizes && !importing) {
+      const id = run.requested.at(-1)
+      lastTurns.set(key, { id, name: listed.find((entry) => entry.id === id)?.name ?? [...early].find(([, other]) => other === id)?.[0], stops: openedAt })
+    }
     send({ conversation_checkpoint_update: latest })
   }
-  const tell = (text: string) => { steps.push("text"); say(text) }
   const end = () => { send({ interaction_update: { turn_ended: {} } }); stream.end() }
   const act = () => {
     const does = script.shift() ?? "answer"
     run.does.push(does)
-    if (does.includes("think")) steps.push("reasoning")
     if (does.includes("think")) send({ interaction_update: { thinking_delta: { text: "Hmm" } } })
-    if (does.includes("text")) tell(`T${run.id} `)
+    if (does.includes("text")) say(`T${run.id} `)
     if (does.includes("save")) save()
-    if (does.includes("tool")) steps.push("tool")
     if (does.includes("tool")) send({ exec_server_message: { id: ++execs, read_args: { path: path.join(root, "notes.txt"), tool_call_id: `notes-${run.id}-${execs}` } } })
     if (does.includes("fail")) stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
     if (does.includes("switch")) {
@@ -144,8 +144,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
       end()
     }
     if (does.includes("cut")) setTimeout(() => stream.end(), 5)
-    if (does.includes("answer")) { tell(`T${run.id} `); save(); end() }
-    if (does.includes("gate")) answer = () => { tell(`T${run.id} `); save(); end() }
+    if (does.includes("answer")) { say(`T${run.id} `); save(); end() }
+    if (does.includes("gate")) answer = () => { say(`T${run.id} `); save(); end() }
     run.acted = true
   }
   let pending = Buffer.alloc(0)
@@ -167,26 +167,31 @@ function serve(stream: http2.ServerHttp2Stream): void {
         const images = (asked?.user_message.selected_context?.selected_images ?? []).flatMap((image: object) =>
           [...new Set(Object.values(image).flatMap((value) => value instanceof Uint8Array ? names(Buffer.from(value).toString("latin1")) : []))])
         run = { id: runs.length + 1, base, text, seed, images,
-          knows: new Set([...base ?? [], ...names(text), ...names(seed), ...images, ...reportsIn(text + seed)]), does: [], injected: 0, acted: false, summarizes: !!action.summarize_action }
+          knows: new Set([...base ?? [], ...names(text), ...names(seed), ...images, ...reportsIn(text + seed)]), does: [], injected: 0, acted: false, summarizes: !!action.summarize_action, requested: [] }
         runs.push(run)
         openedAt = stops
         const live = new Set(unmarked(text)), from = liveFrom(listed)
-        requested = new Set(listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && live.has(entry.name!)))).map(({ id }) => id))
+        const own = listed.filter((entry, index) => !entry.note && (entry.status === "waiting" || (index >= from && live.has(entry.name!))))
+        // A report's Run can carry a failed message: its words, or a picture Cursor doesn't have yet.
+        const carried = listed.filter((entry) => !entry.note && (live.has(entry.name!) || (images.includes(entry.name!) && !base?.has(entry.name!))))
+        run.requested = (own.length > 0 ? own : carried).map(({ id }) => id)
         const key = Buffer.from(latest ?? []).toString("hex")
         // One that the host sent again after the Stop, and that then failed, was not stopped there.
-        const turn = openTurns.get(key)
-        const open = [...turn?.ids ?? []].filter((id) => (everStopped.get(id) ?? 0) > turn!.stops)
+        const turn = lastTurns.get(key), stop = everStopped.get(turn?.id ?? "")
+        const open = !!stop && stop.stops > turn!.stops && !stop.answered
         const asks = listed.some((entry) => entry.status === "waiting" || entry.id === "btw")
         const says = !text.includes(OPEN) ? "nothing" : text.includes("What follows is a notice") ? "a notice follows" : "a message follows"
-        const should = open.length === 0 ? "nothing" : asks ? "a message follows" : "a notice follows"
-        if (!unclearTurns.has(key) && (action.summarize_action ? open.length > 0 : asked && says !== should)) {
-          const limit = open.some((id) => everResumed.has(id)) ? "-RESUMED" : open.length === 0 && [...turn?.ids ?? []].some((id) => heardLate.has(id)) ? "-LATE" : ""
-          openFaults.push(`OPEN-REQUEST${limit} run${run.id} open=[${open}] asks=${asks} `
+        // Told with its text instead, where its latest try started from a checkpoint that held it before.
+        const named = open && !!turn!.name && marked(text).includes(turn!.name)
+        const should = !open || (named && says === "nothing") ? "nothing" : asks ? "a message follows" : "a notice follows"
+        if (!unclearTurns.has(key) && (action.summarize_action ? open : asked && says !== should)) {
+          const limit = open && turn!.stops < (everResumed.get(turn!.id!) ?? 0) ? "-RESUMED" : !open && heardLate.has(turn?.id ?? "") ? "-LATE" : ""
+          openFaults.push(`OPEN-REQUEST${limit} run${run.id} ${turn?.id} open=${open} asks=${asks} `
             + (action.summarize_action ? "summarized in place" : `says ${says}`))
         }
         if (action.summarize_action && holdsSummary) continue
         if (action.summarize_action) { send({ interaction_update: { summary: { summary: SUMMARY } } }); run.knows = new Set(); save(); end() }
-        else if (importing) { tell("ok"); save(); end() }
+        else if (importing) { say("ok"); save(); end() }
         else act()
       } else if (message.exec_client_message) {
         const id = `notes-${run.id}-${execs}`
@@ -202,7 +207,10 @@ function serve(stream: http2.ServerHttp2Stream): void {
             run.knows.add(name)
             const id = early.get(name) ?? listed.find((entry) => entry.name === name)?.id
             // Cursor goes on with it as with a turn of its own.
-            if (id) { requested = new Set([id]); steps = [] }
+            if (id) {
+              if (run.answered || run.requested.some((other) => answered.has(other))) answered.add(id)
+              run.requested = [id]
+            }
           }
           send({ interaction_update: { context_injection_state: { injection_id, state: { delivered: { step: 1 } } } } })
         }
@@ -211,6 +219,7 @@ function serve(stream: http2.ServerHttp2Stream): void {
         const how = ending
         const finish = () => {
           if (takes === "at the end") take?.()
+          if (unseen && how.startsWith("checkpoint")) say(`Late${run.id} `)
           if (how.startsWith("checkpoint")) save()
           if (how.startsWith("echo") && latest) send({ conversation_checkpoint_update: latest })
           if (how.endsWith("ended")) send({ interaction_update: { turn_ended: {} } })
@@ -246,7 +255,9 @@ beforeEach(() => {
   answer = undefined
   checkpoints = 0
   held.clear()
-  openTurns.clear()
+  lastTurns.clear()
+  answered.clear()
+  unseen = false
   unclearTurns.clear()
   everStopped.clear()
   everResumed.clear()
@@ -289,6 +300,11 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
   let toolCall: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
+    if (!cursor && ((step.value.type === "text-delta" && step.value.delta.trim()) || step.value.type === "tool-call")) {
+      const run = runs.at(-1)!
+      run.answered = true
+      for (const id of run.requested) answered.add(id)
+    }
     if (step.value.type === "tool-call") toolCall = step.value
     if (step.value.type === "text-delta") onText?.(step.value.delta)
   }
@@ -298,8 +314,11 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
 const noteStopped = (entries: readonly Entry[]) => {
   for (const { id, status, atHost } of entries) {
     if (atHost || status === "stopped" || status === "carried") {
-      if (!everStopped.has(id) || liveAgain.delete(id)) everStopped.set(id, stops)
-    } else if (status === "waiting") liveAgain.add(id)
+      if (!everStopped.has(id) || liveAgain.delete(id)) everStopped.set(id, { stops, answered: answered.has(id) })
+    } else if (status === "waiting") {
+      if (everStopped.has(id) && !liveAgain.has(id)) answered.delete(id)
+      liveAgain.add(id)
+    }
   }
 }
 
@@ -332,6 +351,7 @@ function draw(seed: number) {
     resumes: chance(0.35), reported: chance(0.4), gap: Math.floor(next() * 6),
     during: chance(0.3), undone: chance(0.2), retries: chance(0.4), stopsCompaction: chance(0.3), wakes: chance(0.35), wakeFails: chance(0.25),
     report: pick(["", "", "", "seen", "waiting"] as const),
+    unseen: chance(0.4),
   }
 }
 type Plan = ReturnType<typeof draw>
@@ -475,7 +495,7 @@ class Sequence {
   /** T3's button: an empty message, which the host doesn't list. */
   private resume(): void {
     forgetStoppedMessages(SESSION)
-    for (const id of everStopped.keys()) everResumed.add(id)
+    for (const id of everStopped.keys()) everResumed.set(id, stops)
     everStopped.clear()
   }
 
@@ -529,6 +549,7 @@ class Sequence {
     script = during && plan.outcome === "answer" ? ["gate"] : [...plan.script]
     answer = undefined
     ending = plan.ending
+    unseen = plan.unseen
     takes = "now"
     this.log.push(`${label} does=[${script}] ${plan.outcome} ending=${ending}${plan.stopsTool ? " during the tool" : ""}`)
     const settle = (stopped: boolean) => {

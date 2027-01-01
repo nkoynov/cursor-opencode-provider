@@ -594,13 +594,15 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   waits for Cursor to end a stopped Run counts as the turn in progress; stopped too, it
   ends without a Run. After a safety-filter rollback only what the restored checkpoint
   lacks is told again.
-  Cursor answers a request its checkpoint holds without an answer along with the next
-  message. So every Run that starts from the checkpoint a stopped Run left (`leftKey`),
-  `/btw` included, begins with a word about it while that checkpoint's last turn has no
-  text and no tool call (`startsAtStoppedRequest`), and a compaction imports the host's
-  history then. A Run without a message of the user's in its live turn gets one text,
-  true whatever goes along with it: don't choose by what it carries. Keep no record of what was shown or told: a newer checkpoint ends it, and
-  a rollback or a Run that saved nothing brings it back.
+  Cursor carries out a request its checkpoint holds along with the next message, when it
+  was stopped before any answer. So every Run that starts from the checkpoint such a turn
+  left (`leftKey`), `/btw` included, begins with a word about it, and a compaction imports
+  the host's history then. "No answer" means that no text and no tool call of the turn had
+  gone out to the host by the Stop (`noteAnswered`, in `safeEnqueue`); reasoning is none.
+  Don't judge it by the checkpoint: Cursor also saves text the host never got. Keep no
+  record of what was told: a newer checkpoint ends it, and a rollback or a Run that saved
+  nothing brings it back. A Run without a message of the user's in its live turn gets one
+  text, true whatever goes along with it: don't choose by what it carries.
   Memory only, and never part of the remembered request: an older build would send
   what a snapshot holds as a live request.
 - Fork: such a message is known by OpenCode 2's id alone, never by its text, place or

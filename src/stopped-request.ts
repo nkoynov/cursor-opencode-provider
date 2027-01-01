@@ -1,11 +1,9 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { scopeSessionId } from "./call-id.js"
-import { errorMessage, trace } from "./debug.js"
 import { hostMessageId, sentMessageSince } from "./host-message-ids.js"
 import { earlySteerRecords, forgetEarlySteerOfInbox, type EarlySteer } from "./host-steer.js"
 import { checkpointKey } from "./lost-request.js"
 import { processShared } from "./process-shared.js"
-import { lastTurnUnanswered } from "./protocol/blob-store.js"
 import { isSystemReminder } from "./protocol/host-tail-note.js"
 
 type Prompt = LanguageModelV3CallOptions["prompt"]
@@ -37,13 +35,17 @@ type Turn = {
   messages: Map<string, Sent>
   /** `CursorSession.sessionId` of the Runs that worked on it. */
   runs: string[]
+  /** Text or a tool call has gone out to the host since its newest message. */
+  answered?: true
 }
 
 /** `at`: the time of the latest Stop. */
 type Stopped = Turn & {
   /** The model has heard of no message of the user's since the latest Stop. */
   latest: boolean
-  /** The checkpoint the latest stopped Run with a message of the user's left. */
+  /** Those of them whose turn had answered before the Stop. */
+  answeredRuns: string[]
+  /** The checkpoint left by the latest turn with a message of the user's that was stopped before any answer. */
   leftKey?: string
 }
 
@@ -89,14 +91,20 @@ export function noteTurnMessages(sessionKey: string, own: readonly Message[], in
   const stillHeld = (id: string) => !!before.get(id)?.held && turn?.checkpointKey === key
   const messages = new Map<string, Sent>()
   // One that waits at the host is in no history yet.
-  if (input.goesOn) for (const [id, sent] of before) if (sent.waitingAt === undefined) messages.set(id, { ...sent, coming: true })
+  if (input.goesOn) for (const [id, sent] of before) if (sent.waitingAt === undefined) messages.set(id, { ...sent, held: stillHeld(id), coming: true })
   for (const message of [...own, ...input.unnamed ?? []]) {
     const id = hostMessageId(message)
     if (id) messages.set(id, { held: stillHeld(id), coming: true, files: filesOf(message), ...(own.includes(message) ? {} : { unnamed: true }) })
   }
   setBounded(turns(), sessionKey, {
     at: input.at, checkpointKey: key, messages, runs: input.goesOn ? turn?.runs ?? [] : [],
+    ...(turn?.answered && (own.length === 0 || own.some((message) => turn.messages.has(hostMessageId(message) ?? ""))) ? { answered: true } : {}),
   })
+}
+
+export function noteAnswered(sessionKey: string): void {
+  const turn = turns().get(sessionKey)
+  if (turn) turn.answered = true
 }
 
 /** A turn whose call waits for Cursor to end a stopped Run: a Stop meanwhile is about it. */
@@ -118,7 +126,9 @@ export function noteTurnRun(sessionKey: string, run: string): void {
 /** Cursor ended the turn by itself. A message it did not take is still to be answered, by a follow-up Run. */
 export function endTurnMessages(sessionKey: string | undefined): void {
   if (!sessionKey) return
-  turns().get(sessionKey)?.messages.clear()
+  const turn = turns().get(sessionKey)
+  turn?.messages.clear()
+  delete turn?.answered
   if (openSteers(sessionKey).length === 0) turns().delete(sessionKey)
 }
 
@@ -130,13 +140,14 @@ export function stopTurnMessages(sessionKey: string, stoppedAt: number, begunBef
   const before = stoppedBySession().get(sessionKey)
   const messages = before?.messages ?? new Map<string, Sent>()
   const own = [...openSteers(sessionKey), ...turn.messages]
-  const leftKey = own.some(([, sent]) => sent.held) ? turn.checkpointKey : before?.leftKey
+  const leftKey = !turn.answered && own.some(([, sent]) => sent.held) ? turn.checkpointKey : before?.leftKey
   for (const [id, sent] of own) {
     setBounded(messages, id, sent.waitingAt === undefined ? sent : { ...sent, waitingAt: stoppedAt }, MAX_STOPPED)
   }
   setBounded(stoppedBySession(), sessionKey, {
     at: stoppedAt, checkpointKey: turn.checkpointKey, messages, latest: true,
     runs: [...before?.runs ?? [], ...turn.runs].slice(-MAX_STOPPED),
+    answeredRuns: [...before?.answeredRuns ?? [], ...turn.answered ? turn.runs : []].slice(-MAX_STOPPED),
     ...(leftKey ? { leftKey } : {}),
   })
 }
@@ -149,12 +160,13 @@ export function noteSteerOfStoppedRun(sessionKey: string, steer: EarlySteer): vo
   setBounded(record.messages, steer.inboxID, { ...sent, coming: true }, MAX_STOPPED)
 }
 
-/** `stopped`: it comes from a turn's Run that the user stopped. */
-export function noteCheckpointedMessages(sessionKey: string | undefined, bytes: Uint8Array, stopped = false): void {
+/** `stoppedRun`: it comes from this Run of a turn, which the user stopped. */
+export function noteCheckpointedMessages(sessionKey: string | undefined, bytes: Uint8Array, stoppedRun?: string): void {
   if (!sessionKey) return
   const key = checkpointKey(bytes)
   const left = stoppedBySession().get(sessionKey)
-  if (stopped && left && left.checkpointKey !== key && [...left.messages.values()].some((sent) => sent.coming)) left.leftKey = key
+  if (stoppedRun && left && !left.answeredRuns.includes(stoppedRun) && left.checkpointKey !== key
+    && [...left.messages.values()].some((sent) => sent.coming)) left.leftKey = key
   for (const record of [turns().get(sessionKey), left]) {
     if (!record || record.checkpointKey === key) continue
     record.checkpointKey = key
@@ -170,15 +182,12 @@ export function noteStoppedRollback(sessionKey: string, checkpoint: Uint8Array |
   if (!holdsTurn) for (const sent of record.messages.values()) sent.held = !!sent.heldAtStart
 }
 
-/** Whether a Run from this checkpoint would find the request the user stopped as one still to be answered. */
-export function startsAtStoppedRequest(sessionKey: string | undefined, conversationId: string, checkpoint: Uint8Array | undefined): boolean {
-  if (!sessionKey || !checkpoint?.length || stoppedBySession().get(sessionKey)?.leftKey !== checkpointKey(checkpoint)) return false
-  try {
-    return lastTurnUnanswered(conversationId, checkpoint)
-  } catch (error) {
-    trace(`stopped request: can't read the last turn sessionKey=${sessionKey} conversationId=${conversationId} err=${errorMessage(error)}`)
-    return false
-  }
+/**
+ * Whether a Run from this checkpoint finds a request the user stopped before any answer had gone out. Cursor would carry
+ * it out with the next message, or after a mere "ok", even when it had saved the beginning of an answer.
+ */
+export function startsAtStoppedRequest(sessionKey: string | undefined, checkpoint: Uint8Array | undefined): boolean {
+  return !!sessionKey && !!checkpoint?.length && stoppedBySession().get(sessionKey)?.leftKey === checkpointKey(checkpoint)
 }
 
 /** Whether the user stopped the latest turn and has sent nothing since. */
@@ -308,7 +317,8 @@ function openRequestText(before: "message" | "notice"): string {
   return "The user stopped you before you had answered what they last asked above. Do not carry it out just because it is unanswered. "
     + (before === "message"
       ? "Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), "
-        + "answers a question about it, or makes no sense without it."
+        + "answers a question about it, or makes no sense without it. "
+        + 'If it could mean either, such as a bare "ok", ask whether they still want it.'
       // A failed message can go along with the notice, as text or as a picture. This is true with and without one.
       : "What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. "
         + "Only such a message can bring that request back; the notice can't.")

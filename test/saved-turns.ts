@@ -18,11 +18,10 @@ const STEPS: Record<SavedStep, () => Uint8Array> = {
   reasoning: () => field(3, text("Hmm")),
 }
 
-/** Cursor's state with one more turn: each turn (8), its user message and its steps by blob id, as Cursor sends them. `inline`: each part is its own id. */
-export function withTurn(state: Uint8Array, user: string, steps: readonly SavedStep[], inline = false): { state: Uint8Array; blobs: Array<{ blob_id: Uint8Array; blob_data: Uint8Array }> } {
+/** Cursor's state with one more turn: each turn (8), its user message and its steps by blob id, as Cursor sends them. */
+export function withTurn(state: Uint8Array, user: string, steps: readonly SavedStep[]): { state: Uint8Array; blobs: Array<{ blob_id: Uint8Array; blob_data: Uint8Array }> } {
   const blobs: Array<{ blob_id: Uint8Array; blob_data: Uint8Array }> = []
   const save = (blob_data: Uint8Array) => {
-    if (inline) return blob_data
     const blob_id = Uint8Array.from(createHash("sha256").update(blob_data).digest())
     blob_id[0] = 0xff
     blobs.push({ blob_id, blob_data })

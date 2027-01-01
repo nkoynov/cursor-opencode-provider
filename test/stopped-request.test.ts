@@ -22,7 +22,7 @@ import { cacheHttp2SessionForTests, closeCachedHttp2SessionsForTests } from "../
 import { CURSOR_COMPACTION_HOOK_OPTION, CURSOR_COMPACTION_OPTION, CURSOR_SESSION_GENERATE_OPTION } from "../src/shared.js"
 import { beginShellKillCall, endShellKillCall, markShellCompletionSeen, trackNativeShellNotice } from "../src/shell-completion.js"
 import { recordNativeShellExit, registerNativeBackgroundedShell, resetNativeShellViews } from "../src/shell-native.js"
-import { endTurnMessages, forgetStoppedMessages, isStoppedMessage, isStoppedToolStep, isTurnStopped, missingStoppedMessages, noteCheckpointedMessages, noteSteerOfStoppedRun, noteStoppedRollback, noteTurnMessages, noteTurnRun, noteWaitingTurn, resetStoppedMessagesForTests, stoppedLiveMessages, stopTurnMessages, takeStoppedMessages } from "../src/stopped-request.js"
+import { endTurnMessages, forgetStoppedMessages, isStoppedMessage, isStoppedToolStep, isTurnStopped, missingStoppedMessages, noteAnswered, noteCheckpointedMessages, noteSteerOfStoppedRun, noteStoppedRollback, noteTurnMessages, noteTurnRun, noteWaitingTurn, resetStoppedMessagesForTests, startsAtStoppedRequest, stoppedLiveMessages, stopTurnMessages, takeStoppedMessages } from "../src/stopped-request.js"
 import { announceHostSteer, earlySteerRecords, recordEarlySteer, resetHostSteersForTests, type EarlySteer } from "../src/host-steer.js"
 import { noteSentMessage, setHostMessageId } from "../src/host-message-ids.js"
 import { hostTailNote } from "../src/protocol/host-tail-note.js"
@@ -46,7 +46,7 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "thinks"> = []
 let toolResults = 0
 let injected = 0
 let modelId = "composer-2.5"
@@ -62,8 +62,10 @@ let slowEnd = 0
 let ending: "eof" | "checkpoint" | "checkpoint+ended" | "echo" | "ended" = "eof"
 /** What the checkpoint of a stopped Run holds of its answer, when not what the Run did. */
 let savedSteps: SavedStep[] | undefined
-/** Cursor never sends the turn the checkpoint names. */
-let losesTurn = false
+/** The kinds of parts the host got from the latest call. */
+let got: string[] = []
+/** OpenCode cancels the stream on a Stop, a moment before it reports it. */
+let stopReading: (() => Promise<unknown>) | undefined
 /** Cursor doesn't say that it took what is injected. */
 let ignoresSteers = false
 /** Cursor says that it took what was injected only while it ends the cancelled Run. */
@@ -128,7 +130,7 @@ beforeAll(async () => {
     const save = async (number: number) => {
       const { state, blobs } = withTurn(checkpoint(number), request!.action.user_message_action?.user_message.text ?? "",
         savedSteps ?? (does === "text" ? ["reasoning", "text"] : does === "held" ? ["reasoning", "tool"] : ["reasoning"]))
-      if (!losesTurn) for (const blob of blobs) await new Promise<void>((resolve) => {
+      for (const blob of blobs) await new Promise<void>((resolve) => {
         stored.set(++kv, resolve)
         send({ kv_server_message: { id: kv, set_blob_args: blob } })
       })
@@ -157,12 +159,14 @@ beforeAll(async () => {
           if (["text", "answer", "failtext", "gated"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           if (does === "saved") void save(id)
-          if (does === "savedfail") void save(id).then(() => {
-            send({ interaction_update: { text_delta: { text: "Some text" } } })
+          if (does === "thinks") for (const update of [{ thinking_delta: { text: "Let me think about it." } }, { thinking_completed: {} }]) send({ interaction_update: update })
+          if (does === "savedfail" || does === "savedquiet") void save(id).then(() => {
+            if (does === "savedfail") send({ interaction_update: { text_delta: { text: "Some text" } } })
             stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           })
           if (does === "cut") setTimeout(() => stream.end(), 5)
-          if (does === "tool" || does === "held") {
+          if (does === "tool" || does === "held" || does === "heldlate") {
+            if (does === "heldlate") send({ conversation_checkpoint_update: checkpoint(100 + id) })
             send({ exec_server_message: { id: 1, read_args: { path: path.join(root, "notes.txt"), tool_call_id: "notes" } } })
             if (does === "tool") setTimeout(() => stream.end(), 60)
           }
@@ -244,7 +248,8 @@ afterEach(async () => {
   readsAgain = false
   ending = "eof"
   savedSteps = undefined
-  losesTurn = false
+  got = []
+  stopReading = undefined
   savesSteers = false
   ignoresSteers = false
   takesLate = false
@@ -277,7 +282,10 @@ async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unkno
     tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
   let call: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
+  got = []
+  stopReading = () => reader.cancel()
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
+    got.push(step.value.type)
     if (step.value.type === "tool-call") call = step.value
     // OpenCode cancels the stream on a Stop, a moment before it reports it.
     if (step.value.type === "text-delta" && onText?.(step.value.delta) === "stop") return void await reader.cancel()
@@ -322,7 +330,7 @@ async function stopWithWaiting(prompt: LanguageModelV3Prompt, message: Message, 
 
 const live = (index = requests.length - 1) => {
   const text = requests[index]!.action.user_message_action!.user_message.text
-  const block = /<stopped_request>[\s\S]*?<\/stopped_request>(\n\n)?/.exec(text)?.[0] ?? ""
+  const block = /^<stopped_request>[\s\S]*?<\/stopped_request>(\n\n)?/.exec(text)?.[0] ?? ""
   return { block, rest: text.replace(block, "") }
 }
 const toolStep = (call: Awaited<ReturnType<typeof turn>>): LanguageModelV3Prompt => [
@@ -336,7 +344,8 @@ const HELLO = [user("Hello"), assistant("Some text")]
 const startsFrom = () => [...requests.at(-1)!.conversation_state!.slice(0, 3)]
 const OPEN = "The user stopped you before you had answered what they last asked above. Do not carry it out just because it is unanswered. "
 const HELD = `${OPEN}Do so only if the user's message below asks for it, changes it, adds to it (even with only a detail, a picture or a file), `
-  + "answers a question about it, or makes no sense without it."
+  + "answers a question about it, or makes no sense without it. "
+  + 'If it could mean either, such as a bare "ok", ask whether they still want it.'
 const HELD_NOTICE = `${OPEN}What follows is a notice, perhaps together with a message that the user sent after that request and that still needs its answer. `
   + "Only such a message can bring that request back; the notice can't."
 const block = (text: string) => `<stopped_request>\n${text}\n</stopped_request>\n\n`
@@ -1810,11 +1819,74 @@ describe("a request the user stopped", () => {
       expect(seedText(requests[3]!.action.user_message_action).match(/<stopped_request>/g)).toHaveLength(1)
     })
 
-    it.each([["text", false], ["tool", false], ["reasoning", true], [undefined, true]] as const)("is one only without text or a tool call behind it (%s)", async (step, open) => {
-      savedSteps = step ? ["reasoning", step] : []
+    it.each([["text", ["text"]], ["a tool call", ["tool"]], ["reasoning", ["reasoning"]], ["nothing", []]] as Array<[string, SavedStep[]]>)("is one whatever Cursor saved of an answer the host never got (%s)", async (_, saved) => {
+      savedSteps = saved
       await stopEarly()
+      await settleRunSavesForTests()
+      await turn([...HELLO, essay, user("ok")], BTW)
+      told(/^ok/)
+      await turn([...HELLO, essay, user("ok")])
+      told(/^ok/)
+    })
+
+    it("goes through a compaction by the host's history too when Cursor saved some text the host never got", async () => {
+      savedSteps = ["text"]
+      await stopEarly()
+      await turn([...HELLO, essay], COMPACTION)
+      expect(requests).toHaveLength(4)
+      expect(seedText(requests[2]!.action.user_message_action)).toMatch(/<stopped_request>[^]*<message>\nWrite the essay\n<\/message>/)
+    })
+
+    it("is one when the host got only reasoning", async () => {
+      ending = "checkpoint"
+      await turn([user("Hello")])
+      runs[1] = "thinks"
+      const running = turn([...HELLO, essay]).catch(() => undefined)
+      await waitUntil(() => got.includes("reasoning-delta"))
+      await interrupt()
+      await running
       await turn([...HELLO, essay, sum])
-      expect(live().block).toBe(open ? block(HELD) : "")
+      told(/^What is two plus two\?/)
+    })
+
+    it.each(["silent", "text"] as const)("is the same when the host stops reading before it reports the Stop (%s)", async (does) => {
+      savedSteps = ["reasoning"]
+      ending = "checkpoint"
+      await turn([user("Hello")])
+      runs[1] = does
+      const running = turn([...HELLO, essay]).catch(() => undefined)
+      await waitUntil(() => requests.length === 2 && !!sessionManager.findOpenByOpenCodeSessionId(SESSION) && (does === "silent" || got.includes("text-delta")))
+      await stopReading!()
+      await running
+      await interrupt()
+      await turn([...HELLO, essay, ...(does === "text" ? [assistant("Some text")] : []), sum])
+      expect(startsFrom()).toEqual([...checkpoint(102)])
+      expect(live().block).toBe(does === "silent" ? block(HELD) : "")
+    })
+
+    it.each(["text", "tool", "tool, saved before it", "text of its first try", "tool before it went on"] as const)("is none once the host had got some answer, though Cursor saved only reasoning (%s)", async (what) => {
+      savedSteps = ["reasoning"]
+      ending = what === "tool, saved before it" ? "eof" : "checkpoint"
+      await turn([user("Hello")])
+      const asked: LanguageModelV3Prompt = [...HELLO, essay]
+      if (what === "text") await stop(asked, "text")
+      else if (what === "text of its first try") {
+        runs[1] = "savedfail"
+        await turn(asked).catch(() => undefined)
+        await stop(asked, "silent")
+      } else {
+        fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+        runs[1] = ending === "eof" ? "heldlate" : "held"
+        asked.push(...toolStep(await turn(asked)))
+        const running = what === "tool before it went on" ? turn(asked).catch(() => undefined) : undefined
+        if (running) await waitUntil(() => toolResults > 0)
+        await interrupt()
+        await running
+        await settleRunSavesForTests()
+      }
+      await turn([...asked, sum])
+      expect(live().block).not.toContain(OPEN)
+      expect(seedText(requests.at(-1)!.action.user_message_action)).not.toContain(OPEN)
     })
 
     it.each([["next message", sum, undefined], ["side question", user("btw what is 2+2?"), BTW], ["report", NOTE, undefined]] as const)("is none after a Stop during a tool (%s)", async (_, next, cursor) => {
@@ -1842,26 +1914,17 @@ describe("a request the user stopped", () => {
       }
     })
 
-    it("is one also when the checkpoint came before the Stop, and not when the turn can't be read", async () => {
-      for (const lost of [false, true]) {
-        losesTurn = lost
-        const start = requests.length
-        await turn([user("Hello")])
-        runs[start + 1] = "saved"
-        const before = getCheckpoint(peekConversationId(SESSION))
-        const running = turn([...HELLO, essay]).catch(() => undefined)
-        await waitUntil(() => getCheckpoint(peekConversationId(SESSION)) !== before && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
-        await interrupt()
-        await running
-        await turn([...HELLO, essay, sum])
-        expect(requests.at(-1)!.conversation_state!.length).toBeGreaterThan(3)
-        expect(live().block).toBe(lost ? "" : block(HELD))
-        sessionManager.dispose()
-        await settleRunSavesForTests()
-        resetTurnStateForTests()
-        resetConversationBindingsForTests()
-        resetCheckpointsForTests()
-      }
+    it("is one also when the checkpoint came before the Stop", async () => {
+      await turn([user("Hello")])
+      runs[1] = "saved"
+      const before = getCheckpoint(peekConversationId(SESSION))
+      const running = turn([...HELLO, essay]).catch(() => undefined)
+      await waitUntil(() => getCheckpoint(peekConversationId(SESSION)) !== before && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+      await interrupt()
+      await running
+      await turn([...HELLO, essay, sum])
+      expect(startsFrom()).toEqual([...checkpoint(2)])
+      told(/^What is two plus two\?/)
     })
 
     it("is an ordinary request again when the user resumes it", async () => {
@@ -1888,7 +1951,7 @@ describe("a request the user stopped", () => {
 
     it("is one when it was stopped on the host's second try, whose Run saved nothing new", async () => {
       await turn([user("Hello")])
-      runs[1] = "savedfail"
+      runs[1] = "savedquiet"
       await turn([...HELLO, essay]).catch(() => undefined)
       await stop([...HELLO, essay], "silent")
       await turn([...HELLO, essay, sum])
@@ -1896,7 +1959,7 @@ describe("a request the user stopped", () => {
       told(/^What is two plus two\?/)
     })
 
-    it("is known to another copy of the package that handles the next message", async () => {
+    it.each(["silent", "text"] as const)("is known to another copy of the package that hears of the Stop first and handles the next message (%s)", async (does) => {
       const globals = globalThis as unknown as Record<symbol, Set<unknown> & Map<string, unknown>>
       const listeners = globals[Symbol.for("cursor-opencode-provider.host-interrupt-listeners")]!
       const handoffs = globals[Symbol.for("cursor-opencode-provider.run-handoff-listeners.v1")]!
@@ -1909,14 +1972,20 @@ describe("a request the user stopped", () => {
       const { cacheHttp2SessionForTests: otherCache } = await load("transport/connect.ts") as typeof import("../src/transport/connect.js")
       const other = await load("language-model.ts") as typeof import("../src/language-model.js")
       const { resetConversationPersistenceForTests: resetOther } = await load("protocol/conversation-persistence.ts") as typeof import("../src/protocol/conversation-persistence.js")
+      for (const listener of [...listeners]) if (own.has(listener)) { listeners.delete(listener); listeners.add(listener) }
       try {
-        await stopEarly()
+        ending = "checkpoint"
+        await turn([user("Hello")])
+        await stop([...HELLO, essay], does)
+        ending = "eof"
         await settleRunSavesForTests()
+        const asked = [...HELLO, essay, ...(does === "text" ? [assistant("Some text")] : []), sum]
         handledBy = { createCursor: otherCursor, cacheHttp2SessionForTests: otherCache }
-        await turn([...HELLO, essay, sum])
+        await turn(asked)
         expect(startsFrom()).toEqual([...checkpoint(102)])
-        told(/^What is two plus two\?/)
-        await turn([...HELLO, essay, sum, assistant("Some text"), user("Thanks")])
+        if (does === "silent") told(/^What is two plus two\?/)
+        else notTold()
+        await turn([...asked, assistant("Some text"), user("Thanks")])
         notTold()
       } finally {
         await other.settleRunSavesForTests()
@@ -2064,6 +2133,37 @@ describe("a request the user stopped", () => {
         expect(isTurnStopped(SESSION)).toBe(false)
         forgetSentMessages()
       }
+    })
+
+    it("was answered by its own Run, not by the turn stopped while that one still ends", () => {
+      for (const answers of [false, true]) {
+        begins([essay], undefined)
+        noteTurnRun(SESSION, "essay-run")
+        if (answers) noteAnswered(SESSION)
+        stopTurnMessages(SESSION, 11)
+        noteWaitingTurn(SESSION, [poem], 12)
+        stopTurnMessages(SESSION, 13)
+        noteCheckpointedMessages(SESSION, first, "essay-run")
+        expect(startsAtStoppedRequest(SESSION, first)).toBe(!answers)
+        resetStoppedMessagesForTests()
+      }
+    })
+
+    it("is unanswered when only the failed message it took along had got some answer", () => {
+      begins([essay], first)
+      noteAnswered(SESSION)
+      begins([poem], first, true)
+      noteCheckpointedMessages(SESSION, second)
+      stopTurnMessages(SESSION, 11)
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
+    it("is not in the checkpoint of a summary because an older one held it", () => {
+      begins([essay], undefined)
+      noteCheckpointedMessages(SESSION, first)
+      begins([poem], second, true)
+      stopTurnMessages(SESSION, 11)
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(false)
     })
 
     it("is the turn that waits, also behind a call without a message", () => {
