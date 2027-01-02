@@ -52,7 +52,7 @@ type Message = LanguageModelV3Prompt[number]
 type Status = "waiting" | "open" | "stopped" | "carried" | "done" | "loose" | "forgotten"
 /** `atHost`: Cursor took it mid-turn, and it still waited at the host when the Stop came. */
 type Entry = { id: string; message: Message; note?: boolean; name?: string; status?: Status; file?: boolean; atHost?: boolean }
-type Run = { id: number; base?: ReadonlySet<string>; text: string; seed: string; images: string[]; knows: Set<string>; does: string[]; injected: number; acted: boolean; summarizes: boolean; requested: string[]; answered?: boolean }
+type Run = { id: number; base?: ReadonlySet<string>; text: string; seed: string; images: string[]; knows: Set<string>; does: string[]; injected: number; acted: boolean; summarizes: boolean; requested: string[]; answered?: boolean; picture?: Uint8Array }
 
 let server: http2.Http2Server
 let client: http2.ClientHttp2Session
@@ -93,6 +93,9 @@ const early = new Map<string, string>()
 let openFaults: string[] = []
 /** Cursor saves text that comes too late for the host. */
 let unseen = false
+/** Cursor asks for a copy of a picture it was sent. */
+let copies = false
+const COPY = 500
 
 const frame = (payload: Uint8Array, flags = 0) => {
   const header = Buffer.alloc(5)
@@ -134,6 +137,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
   const end = () => { send({ interaction_update: { turn_ended: {} } }); stream.end() }
   const act = () => {
     const does = script.shift() ?? "answer"
+    // Cursor has a copy of a picture written and doesn't wait for it.
+    if (copies && !run.acted && run.picture) send({ exec_server_message: { id: COPY, write_args: { path: path.join(root, "copy.png"), file_bytes: run.picture } } })
     run.does.push(does)
     if (does.includes("think")) send({ interaction_update: { thinking_delta: { text: "Hmm" } } })
     if (does.includes("text")) say(`T${run.id} `)
@@ -167,7 +172,9 @@ function serve(stream: http2.ServerHttp2Stream): void {
         // Each picture ends in its message's name.
         const images = (asked?.user_message.selected_context?.selected_images ?? []).flatMap((image: object) =>
           [...new Set(Object.values(image).flatMap((value) => value instanceof Uint8Array ? names(Buffer.from(value).toString("latin1")) : []))])
-        run = { id: runs.length + 1, base, text, seed, images,
+        const picture = (asked?.user_message.selected_context?.selected_images ?? []).flatMap((image: object) => Object.values(image))
+          .find((value: unknown) => value instanceof Uint8Array && names(Buffer.from(value).toString("latin1")).length > 0)
+        run = { id: runs.length + 1, base, text, seed, images, picture,
           knows: new Set([...base ?? [], ...names(text), ...names(seed), ...images, ...reportsIn(text + seed)]), does: [], injected: 0, acted: false, summarizes: !!action.summarize_action, requested: [] }
         runs.push(run)
         openedAt = stops
@@ -194,6 +201,8 @@ function serve(stream: http2.ServerHttp2Stream): void {
         if (action.summarize_action) { send({ interaction_update: { summary: { summary: SUMMARY } } }); run.knows = new Set(); save(); end() }
         else if (importing) { say("ok"); save(); end() }
         else act()
+      } else if (message.exec_client_message?.id === COPY) {
+        continue
       } else if (message.exec_client_message) {
         const id = `notes-${run.id}-${execs}`
         setTimeout(() => {
@@ -259,6 +268,7 @@ beforeEach(() => {
   lastTurns.clear()
   answered.clear()
   unseen = false
+  copies = false
   unclearTurns.clear()
   everStopped.clear()
   everResumed.clear()
@@ -297,11 +307,11 @@ async function call(entries: readonly Entry[], cursor?: Record<string, unknown>,
   const model = createCursor({ name: "cursor", accessToken: "example-token", agentBaseURL: ORIGIN, cacheDir: root, workspaceRoot: root,
     retry: { baseDelayMs: 1, maxDelayMs: 2 } }).languageModel("claude-opus-5-5")
   const { stream } = await model.doStream({ ...hostCall(SESSION, entries, cursor), headers: { "x-opencode-session-id": SESSION },
-    tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
+    tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : ["read", "cursor_image_save"].map((name) => ({ type: "function", name, inputSchema: { type: "object", properties: {} } })) } as LanguageModelV3CallOptions)
   let toolCall: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
   for (let step = await reader.read(); !step.done; step = await reader.read()) {
-    if (!cursor && ((step.value.type === "text-delta" && step.value.delta.trim()) || step.value.type === "tool-call")) {
+    if (!cursor && ((step.value.type === "text-delta" && step.value.delta.trim()) || (step.value.type === "tool-call" && step.value.toolName !== "cursor_image_save"))) {
       const run = runs.at(-1)!
       run.answered = true
       for (const id of run.requested) answered.add(id)
@@ -352,7 +362,7 @@ function draw(seed: number) {
     resumes: chance(0.35), reported: chance(0.4), gap: Math.floor(next() * 6),
     during: chance(0.3), undone: chance(0.2), retries: chance(0.4), stopsCompaction: chance(0.3), wakes: chance(0.35), wakeFails: chance(0.25),
     report: pick(["", "", "", "seen", "waiting"] as const),
-    unseen: chance(0.4),
+    unseen: chance(0.4), copies: chance(0.5),
   }
 }
 type Plan = ReturnType<typeof draw>
@@ -551,6 +561,7 @@ class Sequence {
     answer = undefined
     ending = plan.ending
     unseen = plan.unseen
+    copies = plan.copies
     takes = "now"
     this.log.push(`${label} does=[${script}] ${plan.outcome} ending=${ending}${plan.stopsTool ? " during the tool" : ""}`)
     const settle = (stopped: boolean) => {
@@ -779,6 +790,7 @@ class Sequence {
     }
     if (op === "quick") {
       // Two Stops while Cursor still ends the first Run.
+      copies = false
       this.request()
       script = [plan.unseen ? "holdtext" : "hold"]
       let said = ""

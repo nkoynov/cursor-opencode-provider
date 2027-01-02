@@ -598,7 +598,9 @@ The **1.18 v2** API and **OpenCode 2.x** are source-incompatible:
   was stopped before any answer. So every Run that starts from the checkpoint such a turn
   left (`leftKey`), `/btw` included, begins with a word about it, and a compaction imports
   the host's history then. "No answer" means that no text and no tool call of the turn had
-  gone out to the host by the Stop (`noteAnswered`, in `safeEnqueue`); reasoning is none.
+  gone out to the host by the Stop (`noteAnswered`, in `safeEnqueue`); reasoning is none,
+  nor is the save of Cursor's copy of the user's own picture, which goes out before the
+  model has done anything.
   Don't judge it by the checkpoint: Cursor also saves text the host never got. Keep no
   record of what was told: a newer checkpoint ends it, and a rollback or a Run that saved
   nothing brings it back. A Run without a message of the user's in its live turn gets one

@@ -46,7 +46,7 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "heldon" | "thinks" | "blank" | "row"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "heldon" | "thinks" | "blank" | "row" | "copies" | "copiestext" | "generates"> = []
 let toolResults = 0
 let injected = 0
 let modelId = "composer-2.5"
@@ -160,6 +160,12 @@ beforeAll(async () => {
           if (["text", "answer", "failtext", "gated"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           if (does === "saved") void save(id)
+          // Cursor's copy of a picture it was sent, and a generated image's write, both name no call.
+          if (does === "generates") send({ interaction_update: { tool_call_started: { call_id: "fox", tool_call: { generate_image_tool_call: { args: { description: "a red fox" } } } } } })
+          if (does === "copies" || does === "copiestext" || does === "generates") {
+            send({ exec_server_message: { id: 1, write_args: { path: path.join(root, "picture.png"), file_bytes: Buffer.from(PNG, "base64") } } })
+          }
+          if (does === "copiestext") send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "row") send({ interaction_update: { partial_tool_call: { call_id: "row", tool_call: { edit_tool_call: { args: { path: path.join(root, "new.txt") } } } } } })
           if (does === "blank") send({ interaction_update: { text_delta: { text: "\n\n" } } })
           if (does === "thinks") for (const update of [{ thinking_delta: { text: "Let me think about it." } }, { thinking_completed: {} }]) send({ interaction_update: update })
@@ -1714,6 +1720,58 @@ describe("a request the user stopped", () => {
       await turn([...HELLO, asked, NOTE])
       told(/BUILD-OK/, HELD_NOTICE)
       expect(requests.at(-1)!.action.user_message_action!.user_message.selected_context?.selected_images).toHaveLength(1)
+    })
+
+    describe("with a picture, of which Cursor has a copy saved", () => {
+      const asked: LanguageModelV3Prompt = [...HELLO, user("What is this?", { type: "file", mediaType: "image/png", filename: "shot.png", data: PNG })]
+      /** Stops the turn while the host still saves the picture, or after that, once the host has got the text if there is any. */
+      const stopAt = async (does: "copies" | "copiestext" | "generates", when: "saving" | "saved"): Promise<LanguageModelV3Prompt> => {
+        toolNames = ["read", "cursor_image_save"]
+        ending = "checkpoint"
+        await turn([user("Hello")])
+        runs[1] = does
+        const saves = await turn(asked)
+        expect(saves).toMatchObject({ toolName: "cursor_image_save" })
+        const [call, result] = toolStep(saves)
+        const listed = [...asked, call!, when === "saved" ? result! : interrupted(result!)]
+        const running = when === "saved" ? turn(listed).catch(() => undefined) : undefined
+        if (running) await waitUntil(() => {
+          const run = sessionManager.findOpenByOpenCodeSessionId(SESSION)
+          return !!run && sessionManager.isActivelyPumping(run) && (does !== "copiestext" || got.includes("text-delta"))
+        })
+        await interrupt()
+        await running
+        await settleRunSavesForTests()
+        return listed
+      }
+
+      it.each([
+        ["saving", sum, HELD], ["saving", user("ok"), HELD], ["saving", NOTE, HELD_NOTICE],
+        ["saved", sum, HELD], ["saved", user("ok"), HELD], ["saved", NOTE, HELD_NOTICE],
+      ] as Array<["saving" | "saved", Message, string]>)("is one while nothing but the copy had gone out (%s, then %j)", async (when, next, text) => {
+        await turn([...await stopAt("copies", when), next])
+        expect(requests).toHaveLength(3)
+        expect(startsFrom()).toEqual([...checkpoint(102)])
+        told(new RegExp(`^${(next.content[0] as { text: string }).text.slice(0, 15).replace(/[?.]/g, "\\$&")}`), text)
+      })
+
+      it("is none once a word of an answer had gone out after the copy", async () => {
+        await turn([...await stopAt("copiestext", "saved"), assistant("Some text"), sum])
+        expect(startsFrom()).toEqual([...checkpoint(102)])
+        notTold()
+      })
+
+      it("is none when the picture saved is one the model generated", async () => {
+        await turn([...await stopAt("generates", "saving"), sum])
+        expect(startsFrom()).toEqual([...checkpoint(102)])
+        notTold()
+      })
+
+      it("is marked in the host's history for a side question", async () => {
+        await turn([...await stopAt("copies", "saved"), user("btw what is 2+2?")], BTW)
+        expect(requests.at(-1)!.conversation_state?.length ?? 0).toBe(0)
+        expect(seedText(requests.at(-1)!.action.user_message_action)).toMatch(/<stopped_request>[^]*<message>\nWhat is this\?/)
+      })
     })
 
     it("is one in a session's first turn too", async () => {

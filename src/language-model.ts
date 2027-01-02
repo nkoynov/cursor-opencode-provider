@@ -8512,7 +8512,7 @@ export async function pump(
           session.conversationId,
           part as { type: string; delta?: unknown; toolCallId?: unknown },
         )
-        if ((part.type === "text-delta" && part.delta.trim()) || part.type === "tool-input-start" || part.type === "tool-call") noteAnswered(session.openCodeSessionId, session.sessionId)
+        if (modelOutput && ((part.type === "text-delta" && part.delta.trim()) || part.type === "tool-input-start" || part.type === "tool-call")) noteAnswered(session.openCodeSessionId, session.sessionId)
       }
       if (part.type === "tool-call" && switchGuard) {
         openModelStep()
@@ -10563,7 +10563,8 @@ export async function pump(
               toolCallId,
               toolName: CURSOR_IMAGE_SAVE_TOOL,
               input: JSON.stringify({ image_id: imageId }),
-            } as V3Part)
+              // Cursor files the user's own picture before the model has done anything.
+            } as V3Part, !inputImage)
             if (endsToolStep()) {
               finishToolStep()
               return
