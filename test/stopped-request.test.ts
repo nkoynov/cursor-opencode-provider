@@ -1767,6 +1767,36 @@ describe("a request the user stopped", () => {
         notTold()
       })
 
+      // The next Run starts from the checkpoint only behind a step the host keeps, such as this save.
+      it.each(["the request", "a message sent mid-turn"] as const)("is none when a tool call had gone out after %s, before the Run was lost and rebuilt", async (what) => {
+        fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+        toolNames = ["read", "cursor_image_save"]
+        ending = "checkpoint"
+        await turn([user("Hello")])
+        const listed = [...asked]
+        readsAgain = what !== "the request"
+        runs[1] = readsAgain ? "silent" : "tool"
+        const reading = turn(asked)
+        if (readsAgain) {
+          await waitUntil(() => requests.length === 2 && !!sessionManager.findOpenByOpenCodeSessionId(SESSION))
+          const { id } = hosted(sum)
+          noteSentMessage(SESSION, id)
+          await waitUntil(() => announceHostSteer({ sessionID: SESSION, inboxID: id, text: "What is two plus two?" }) !== false)
+        }
+        listed.push(...toolStep(await reading), ...(readsAgain ? [sum] : []))
+        await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(SESSION))
+        runs[2] = "copies"
+        const saves = await turn(listed)
+        expect(saves).toMatchObject({ toolName: "cursor_image_save" })
+        expect(seedText(requests[2]!.action.user_message_action)).toContain("NOTES")
+        await interrupt()
+        await settleRunSavesForTests()
+        const [call, result] = toolStep(saves)
+        await turn([...listed, call!, interrupted(result!), user("ok")])
+        expect(startsFrom()).toEqual([...checkpoint(103)])
+        notTold()
+      })
+
       it("is marked in the host's history for a side question", async () => {
         await turn([...await stopAt("copies", "saved"), user("btw what is 2+2?")], BTW)
         expect(requests.at(-1)!.conversation_state?.length ?? 0).toBe(0)
@@ -1944,7 +1974,7 @@ describe("a request the user stopped", () => {
       expect(live().block).toBe(does === "silent" ? block(HELD) : "")
     })
 
-    it.each(["text", "tool", "tool, saved before it", "text of its first try", "tool before it went on", "tool before its Run was lost", "only an open edit row"] as const)("is none once the host had got some answer, though Cursor saved only reasoning (%s)", async (what) => {
+    it.each(["text", "tool", "tool, saved before it", "text of its first try", "tool before it went on", "only an open edit row"] as const)("is none once the host had got some answer, though Cursor saved only reasoning (%s)", async (what) => {
       savedSteps = ["reasoning"]
       ending = what === "tool, saved before it" ? "eof" : "checkpoint"
       await turn([user("Hello")])
@@ -1954,19 +1984,6 @@ describe("a request the user stopped", () => {
         runs[1] = "savedfail"
         await turn(asked).catch(() => undefined)
         await stop(asked, "silent")
-      } else if (what === "tool before its Run was lost") {
-        fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
-        runs[1] = "tool"
-        asked.push(...toolStep(await turn(asked)))
-        await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(SESSION))
-        // Without any part of the rebuilt Run, the next one would start from the host's history.
-        runs[2] = "thinks"
-        const running = turn(asked).catch(() => undefined)
-        await waitUntil(() => got.includes("reasoning-delta"))
-        await interrupt()
-        await running
-        expect(seedText(requests[2]!.action.user_message_action)).toContain("NOTES")
-        asked.push({ role: "assistant", content: [{ type: "reasoning", text: "Let me think about it." }] })
       } else if (what === "only an open edit row") {
         toolNames = ["read", "edit", "write"]
         runs[1] = "row"
@@ -1988,7 +2005,7 @@ describe("a request the user stopped", () => {
         await settleRunSavesForTests()
       }
       await turn([...asked, sum])
-      expect(startsFrom()).toEqual([...checkpoint(what === "text of its first try" || what === "tool before its Run was lost" ? 103 : 102)])
+      expect(startsFrom()).toEqual([...checkpoint(what === "text of its first try" ? 103 : 102)])
       notTold()
     })
 
@@ -2312,6 +2329,18 @@ describe("a request the user stopped", () => {
       stopTurnMessages(SESSION, 11)
       noteCheckpointedMessages(SESSION, second, "report-run")
       expect(startsAtStoppedRequest(SESSION, second)).toBe(true)
+    })
+
+    it("is answered by what had gone out after it was taken mid-turn, also once its Run was rebuilt with it", () => {
+      begins([essay], first)
+      noteTurnRun(SESSION, "run")
+      sent(true)
+      noteAnswered(SESSION, "run")
+      begins([poem], undefined, true)
+      noteTurnRun(SESSION, "rebuilt-run")
+      stopTurnMessages(SESSION, 11)
+      noteCheckpointedMessages(SESSION, second, "rebuilt-run")
+      expect(startsAtStoppedRequest(SESSION, second)).toBe(false)
     })
 
     it("is not in the checkpoint of a summary because an older one held it", () => {
