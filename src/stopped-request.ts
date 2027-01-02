@@ -43,7 +43,7 @@ type Turn = {
 type Stopped = Turn & {
   /** The model has heard of no message of the user's since the latest Stop. */
   latest: boolean
-  /** Those of them whose turn had a message of the user's and no answer at the Stop. */
+  /** Those of `runs` whose turn had a message of the user's and no answer at the Stop. */
   openRuns: string[]
   /** The checkpoint left by the latest turn with a message of the user's that was stopped before any answer. */
   leftKey?: string

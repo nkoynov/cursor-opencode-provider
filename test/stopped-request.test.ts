@@ -46,7 +46,7 @@ let client: http2.ClientHttp2Session
 let root: string
 let requests: Request[] = []
 /** What each Run does: `hold` says something or nothing and waits for the Stop; anything else answers. */
-let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "heldon" | "thinks" | "blank"> = []
+let runs: Array<"answer" | "silent" | "text" | "fail" | "failtext" | "tool" | "held" | "switch" | "progress" | "cut" | "gated" | "saved" | "savedfail" | "savedquiet" | "heldlate" | "heldon" | "thinks" | "blank" | "row"> = []
 let toolResults = 0
 let injected = 0
 let modelId = "composer-2.5"
@@ -62,6 +62,7 @@ let slowEnd = 0
 let ending: "eof" | "checkpoint" | "checkpoint+ended" | "echo" | "ended" = "eof"
 /** What the checkpoint of a stopped Run holds of its answer, when not what the Run did. */
 let savedSteps: SavedStep[] | undefined
+let toolNames = ["read"]
 /** The kinds of parts the host got from the latest call. */
 let got: string[] = []
 /** OpenCode cancels the stream on a Stop, a moment before it reports it. */
@@ -159,6 +160,7 @@ beforeAll(async () => {
           if (["text", "answer", "failtext", "gated"].includes(does)) send({ interaction_update: { text_delta: { text: "Some text" } } })
           if (does === "fail" || does === "failtext") stream.end(frame(Buffer.from('{"error":{"code":"invalid_argument"}}'), 2))
           if (does === "saved") void save(id)
+          if (does === "row") send({ interaction_update: { partial_tool_call: { call_id: "row", tool_call: { edit_tool_call: { args: { path: path.join(root, "new.txt") } } } } } })
           if (does === "blank") send({ interaction_update: { text_delta: { text: "\n\n" } } })
           if (does === "thinks") for (const update of [{ thinking_delta: { text: "Let me think about it." } }, { thinking_completed: {} }]) send({ interaction_update: update })
           if (does === "savedfail" || does === "savedquiet") void save(id).then(() => {
@@ -250,6 +252,7 @@ afterEach(async () => {
   readsAgain = false
   ending = "eof"
   savedSteps = undefined
+  toolNames = ["read"]
   got = []
   stopReading = undefined
   savesSteers = false
@@ -282,7 +285,7 @@ async function turn(prompt: LanguageModelV3Prompt, cursor?: Record<string, unkno
   const request = withoutIds ? { prompt, providerOptions: { cursor } } : hostCall(SESSION, prompt.map(hosted), cursor)
   if (replaced) request.prompt.splice(-1, 1, replaced)
   const { stream } = await model.doStream({ ...request, headers: { "x-opencode-session-id": SESSION },
-    tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }] } as LanguageModelV3CallOptions)
+    tools: cursor?.[CURSOR_SESSION_GENERATE_OPTION] ? [] : toolNames.map((name) => ({ type: "function", name, inputSchema: { type: "object", properties: {} } })) } as LanguageModelV3CallOptions)
   let call: { toolCallId: string; toolName: string; input: string } | undefined
   const reader = hostReader(stream)
   stopReading = () => reader.cancel()
@@ -997,6 +1000,16 @@ describe("a request the user stopped", () => {
     expect(live()).toMatchObject({ block: block(HELD), rest: expect.stringMatching(/^btw what is 2\+2\?/) })
     await turn([...next, user("Write a poem"), user("What is three plus three?")])
     expect(live()).toMatchObject({ block: block(HELD), rest: expect.stringMatching(/^What is three plus three\?/) })
+  })
+
+  it.each([
+    ["a picture", { role: "user", content: [{ type: "file", mediaType: "image/png", filename: "shot.png", data: PNG }] }, /^(?!\s*\.)/],
+    ["a typed dot", user("."), /^\.(\s|$)/],
+  ] as Array<[string, Message, RegExp]>)("is told with its text before a message that is only %s, without a stand-in for that one's", async (_, next, rest) => {
+    await turn([user("Hello")])
+    await stop([...HELLO, user("Write the essay")], "silent")
+    await turn([...HELLO, user("Write the essay"), next])
+    expect(live()).toMatchObject({ block: expect.stringContaining("<message>\nWrite the essay\n</message>"), rest: expect.stringMatching(rest) })
   })
 
   it("keeps its image for the message that tells of it, also when it has no text", async () => {
@@ -1873,7 +1886,7 @@ describe("a request the user stopped", () => {
       expect(live().block).toBe(does === "silent" ? block(HELD) : "")
     })
 
-    it.each(["text", "tool", "tool, saved before it", "text of its first try", "tool before it went on"] as const)("is none once the host had got some answer, though Cursor saved only reasoning (%s)", async (what) => {
+    it.each(["text", "tool", "tool, saved before it", "text of its first try", "tool before it went on", "tool before its Run was lost", "only an open edit row"] as const)("is none once the host had got some answer, though Cursor saved only reasoning (%s)", async (what) => {
       savedSteps = ["reasoning"]
       ending = what === "tool, saved before it" ? "eof" : "checkpoint"
       await turn([user("Hello")])
@@ -1883,6 +1896,27 @@ describe("a request the user stopped", () => {
         runs[1] = "savedfail"
         await turn(asked).catch(() => undefined)
         await stop(asked, "silent")
+      } else if (what === "tool before its Run was lost") {
+        fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
+        runs[1] = "tool"
+        asked.push(...toolStep(await turn(asked)))
+        await waitUntil(() => !sessionManager.findOpenByOpenCodeSessionId(SESSION))
+        // Without any part of the rebuilt Run, the next one would start from the host's history.
+        runs[2] = "thinks"
+        const running = turn(asked).catch(() => undefined)
+        await waitUntil(() => got.includes("reasoning-delta"))
+        await interrupt()
+        await running
+        expect(seedText(requests[2]!.action.user_message_action)).toContain("NOTES")
+        asked.push({ role: "assistant", content: [{ type: "reasoning", text: "Let me think about it." }] })
+      } else if (what === "only an open edit row") {
+        toolNames = ["read", "edit", "write"]
+        runs[1] = "row"
+        const running = turn(asked).catch(() => undefined)
+        await waitUntil(() => got.includes("tool-input-start"))
+        expect(got).not.toContain("tool-call")
+        await interrupt()
+        await running
       } else {
         fs.writeFileSync(path.join(root, "notes.txt"), "NOTES\n")
         const goesOn = what === "tool before it went on"
@@ -1896,7 +1930,7 @@ describe("a request the user stopped", () => {
         await settleRunSavesForTests()
       }
       await turn([...asked, sum])
-      expect(startsFrom()).toEqual([...checkpoint(what === "text of its first try" ? 103 : 102)])
+      expect(startsFrom()).toEqual([...checkpoint(what === "text of its first try" || what === "tool before its Run was lost" ? 103 : 102)])
       notTold()
     })
 
@@ -1940,6 +1974,15 @@ describe("a request the user stopped", () => {
       await turn([...HELLO, essay])
       notTold()
       expect(live().rest).toStartWith("Write the essay")
+    })
+
+    it("is never one that failed by itself before any answer", async () => {
+      await turn([user("Hello")])
+      runs[1] = "savedquiet"
+      await turn([...HELLO, essay]).catch(() => undefined)
+      await turn([...HELLO, essay, sum])
+      expect(startsFrom()).toEqual([...checkpoint(2)])
+      notTold()
     })
 
     it("is never one that failed by itself, also when the next one is stopped", async () => {
